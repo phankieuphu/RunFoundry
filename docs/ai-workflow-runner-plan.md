@@ -3,6 +3,41 @@
 **Status:** Draft for review · 9 December 2026  
 **Repository:** `ai-workflow-runner` · **Target:** Single-user macOS app
 
+## Run the app on macOS
+
+From the repository root, start the bundled workflow with demo responses:
+
+~~~sh
+go run ./cmd/server
+~~~
+
+Open `http://127.0.0.1:7340`, enter a lesson brief, and select **Start run**. The run page updates while the steps execute. After success, use **Download Markdown** to export the outline, script, and scene prompts for manual use in Google Flow.
+
+To generate live responses, install the three CLIs listed below and sign in using `codex login`, `claude auth login`, and an interactive `agy` session. Then run:
+
+~~~sh
+go run ./cmd/server -check-providers
+go run ./cmd/server -live
+~~~
+
+The provider check reports installed versions and available login status. Antigravity confirms authentication when a live request runs. Codex uses its CLI defaults and the existing sign-in. Live prompts and previous step outputs are sent to the selected provider. Demo and live history use separate SQLite files under `~/Library/Application Support/ai-workflow-runner` by default.
+
+Use `-workflows ./workflows` to load YAML files from disk, `-db /path/to/runs.sqlite` to choose a database, or `-port 7341` to change the local port. Restart the app after editing workflow files. Existing runs retain their original snapshots. An optional per-step `timeout` accepts Go durations such as `45s` or `3m`. The default is two minutes.
+
+Build the standalone binary with `CGO_ENABLED=0 go build -o ai-workflow-runner ./cmd/server`. The binary includes the local UI and the example workflow.
+
+## Feature-to-PR workflow
+
+Use the terminal workflow for a repository where you want Claude to implement the backend and migrations, Antigravity to implement the frontend, and Codex to review the resulting diff. It runs in a dedicated Git worktree. The frontend stage follows Claude so it can use the API contract produced by the backend stage.
+
+~~~sh
+bash scripts/feature-pr.sh /path/to/repo main feature/notes workflows/notes-feature.md scripts/check.sh
+~~~
+
+Pass a feature brief and a shell check script that already exists in the base commit. The script runs from the root of the feature worktree. The workflow commits the backend and frontend separately, stops if checks fail, and prints the worktree and review locations. Append `--publish` to fetch the GitHub base branch, push the feature branch to `origin`, and open a PR before running the Codex review. The review is saved locally as `review.md`.
+
+This terminal workflow requires authenticated `claude`, `agy`, and `codex` CLIs. Publishing also requires `gh` authentication and write access to the GitHub repository.
+
 ## 1. Goal
 
 Run a repeatable sequence of AI tasks from one local app. The Go runner invokes official CLIs using the user's existing sign-ins, passes outputs between steps, and records progress so a failed step can be retried. The app and run history stay on the Mac. Each CLI sends its prompt and supplied context to its cloud provider.
@@ -27,14 +62,19 @@ Later candidates include scheduling, parallel branches, a visual editor and a se
 
 ~~~mermaid
 flowchart TD
-    UI["Local web UI"] --> R["Go workflow runner"]
-    Y["YAML workflow"] --> R
-    R --> DB["SQLite run history"]
-    R --> A["Provider adapters"]
-    A --> C["Codex CLI"]
-    A --> CL["Claude Code CLI"]
-    A --> G["Antigravity CLI"]
+    M["internal/application · composition root"] --> UI["Local HTTP adapter"]
+    M --> Y["YAML adapter"]
+    M --> DB["SQLite adapter"]
+    M --> A["CLI provider adapters"]
+    UI --> R["Workflow core"]
+    Y --> R
+    DB --> R
+    A --> R
 ~~~
+
+The arrows show Go package dependencies. The layout follows a hexagonal (ports and adapters) structure. `internal/domain/entity` holds definitions, runs, attempts and domain errors. `internal/domain/ports` declares the `Provider`, `RunRepository` and `RunService` interfaces. `internal/domain/services` implements the workflow use cases. The domain depends only on the standard library.
+
+`cmd/server` parses flags through `config` and calls `internal/application`, which wires the adapters to the domain. Adapters live under `internal/adapters`: `http` (server and handlers), `yaml` (workflow loading), `database/provider` and `repository` (SQLite storage), and `aiprovider` (CLI and demo providers). Bundled workflows are embedded by the `workflows` package. The HTTP server listens on IPv4 loopback and uses a host check and Go's cross-origin protection on state-changing requests.
 
 Use one Go binary with `net/http`, embedded HTML templates and small amounts of JavaScript. Poll run status in the first release. Keep parsing, execution and provider-specific output handling in separate packages. Use a pure-Go SQLite driver if it passes the macOS packaging check.
 
@@ -44,13 +84,23 @@ The HTTP server binds to loopback. Protect run-changing requests against cross-o
 
 ## 4. Provider verification
 
+The single-step runner can exercise the Codex and Claude Code adapters on macOS. Install the CLIs on `PATH` and check your existing sessions with `codex login status` and `claude auth status`. Use `codex login` or `claude auth login` if you need to sign in.
+
+~~~sh
+printf '%s\n' 'Reply with only OK.' | go run ./cmd/server -provider codex
+printf '%s\n' 'Reply with only OK.' | go run ./cmd/server -provider claude -timeout 30s
+go run ./cmd/server -provider claude < prompt.txt > response.txt
+~~~
+
+The command reads one prompt from stdin and writes the generated text to stdout. Provider failures go to stderr. Each invocation uses a temporary working directory and defaults to a two-minute provider timeout.
+
 | Step | CLI entry point to test | What to verify |
 | --- | --- | --- |
 | Outline | `codex exec` | ChatGPT sign-in is reused and final text can be captured independently of event logs |
 | Script | `claude -p` | Personal Claude Code sign-in works for unattended local use under the applicable plan and terms |
-| Scene prompts | `agy -p` | Google sign-in is reused and print mode returns the final answer in the expected format |
+| Scene prompts | `agy --input-format stream-json --output-format stream-json --mode default --sandbox` | Google sign-in is reused and the final result event contains the response |
 
-These are proposed integrations. The plan does not assume that the user's installed versions, sign-ins or allowances have been tested. If a provider fails the account or permission check, record the blocker and keep its adapter disabled until resolved. Use synthetic responses to continue testing the runner itself.
+On this Mac, Codex CLI 0.172.0 returned `OK` through the Go adapter using the existing ChatGPT sign-in. Claude Code 2.1.332 was installed and reported that sign-in was required. The Antigravity binary `agy` was absent from `PATH`. The bundled demo completed all three steps and exported Markdown. A full live boxing-lesson run still requires working Claude Code and Antigravity sessions.
 
 - [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 - [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)

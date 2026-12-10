@@ -1,0 +1,141 @@
+package repository
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"ai-workflow-runner/internal/adapters/database/models"
+	"ai-workflow-runner/internal/domain/entity"
+	"ai-workflow-runner/internal/domain/ports"
+)
+
+type RunRepository struct {
+	db *sql.DB
+}
+
+func NewRunRepository(db *sql.DB) ports.RunRepository {
+	return &RunRepository{db: db}
+}
+
+// Save implements ports.RunRepository.
+func (r *RunRepository) Save(run entity.Run) error {
+	data, err := json.Marshal(toRunModel(run))
+	if err != nil {
+		return err
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO runs (id, created, data) VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data`, run.ID, run.Created.Format("2006-01-02T15:04:05.000000000Z"), data); err != nil {
+		return err
+	}
+	// Only the most recent attempt can change. Earlier attempts are immutable.
+	if len(run.Attempts) > 0 {
+		data, err := json.Marshal(toAttemptModel(run.Attempts[len(run.Attempts)-1]))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO attempts (run_id, sequence, data) VALUES (?, ?, ?)
+            ON CONFLICT(run_id, sequence) DO UPDATE SET data=excluded.data`, run.ID, len(run.Attempts), data); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Get implements ports.RunRepository.
+func (r *RunRepository) Get(id string) (entity.Run, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return entity.Run{}, err
+	}
+	defer tx.Rollback()
+	var model models.Run
+	err = scanJSON(tx.QueryRow("SELECT data FROM runs WHERE id = ?", id), &model)
+	if errors.Is(err, sql.ErrNoRows) {
+		return entity.Run{}, entity.ErrNotFound
+	}
+	if err != nil {
+		return entity.Run{}, err
+	}
+	run := toRunDomain(model)
+	rows, err := tx.Query("SELECT data FROM attempts WHERE run_id = ? ORDER BY sequence", id)
+	if err != nil {
+		return run, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var attempt models.Attempt
+		if err := scanJSON(rows, &attempt); err != nil {
+			return run, err
+		}
+		run.Attempts = append(run.Attempts, toAttemptDomain(attempt))
+	}
+	return run, rows.Err()
+}
+
+// List implements ports.RunRepository.
+func (r *RunRepository) List() ([]entity.Run, error) {
+	rows, err := r.db.Query("SELECT data FROM runs ORDER BY created DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []entity.Run
+	for rows.Next() {
+		var model models.Run
+		if err := scanJSON(rows, &model); err != nil {
+			return nil, err
+		}
+		runs = append(runs, toRunDomain(model))
+	}
+	return runs, rows.Err()
+}
+
+func scanJSON(row interface{ Scan(...any) error }, value any) error {
+	var data []byte
+	if err := row.Scan(&data); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func toRunModel(run entity.Run) models.Run {
+	steps := make([]models.Step, len(run.Definition.Steps))
+	for i, step := range run.Definition.Steps {
+		steps[i] = models.Step(step)
+	}
+	return models.Run{
+		ID:         run.ID,
+		Definition: models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Steps: steps},
+		Brief:      run.Brief,
+		State:      string(run.State),
+		Created:    run.Created,
+	}
+}
+
+func toRunDomain(model models.Run) entity.Run {
+	steps := make([]entity.Step, len(model.Definition.Steps))
+	for i, step := range model.Definition.Steps {
+		steps[i] = entity.Step(step)
+	}
+	return entity.Run{
+		ID:         model.ID,
+		Definition: entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Steps: steps},
+		Brief:      model.Brief,
+		State:      entity.State(model.State),
+		Created:    model.Created,
+	}
+}
+
+func toAttemptModel(attempt entity.Attempt) models.Attempt {
+	return models.Attempt{Step: attempt.Step, State: string(attempt.State), Output: attempt.Output, Error: attempt.Error}
+}
+
+func toAttemptDomain(model models.Attempt) entity.Attempt {
+	return entity.Attempt{Step: model.Step, State: entity.State(model.State), Output: model.Output, Error: model.Error}
+}

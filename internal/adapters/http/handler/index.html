@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{{if .Run}}{{if eq .Run.State "running"}}<meta http-equiv="refresh" content="2">{{end}}{{end}}
+<title>AI Workflow Runner</title>
+<style>
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0 auto; max-width: 52rem; padding: 2rem 1rem; }
+h1, h2, h3 { line-height: 1.2; }
+a { color: LinkText; }
+label { display: block; margin: 1rem 0 .3rem; font-weight: 600; }
+textarea { display: block; width: 100%; box-sizing: border-box; min-height: 9rem; }
+button, select, textarea { font: inherit; padding: .45rem .7rem; }
+button { margin-top: .75rem; cursor: pointer; }
+section { border-top: 1px solid GrayText; margin-top: 1.5rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; border: 1px solid GrayText; border-radius: .3rem; }
+li { margin: .4rem 0; }
+</style>
+</head>
+<body>
+<main>
+{{if not .Live}}<p>Demo mode · sample responses</p>{{end}}
+{{if .Run}}
+{{$run := .Run}}
+<nav><a href="/">Workflows and run history</a></nav>
+<h1>{{$run.Definition.ID}}</h1>
+<p>Status <strong>{{$run.State}}</strong></p>
+{{if eq $run.State "running"}}
+<form method="post" action="/runs/{{$run.ID}}/cancel"><button>Cancel run</button></form>
+{{else if or (eq $run.State "failed") (eq $run.State "interrupted")}}
+<form method="post" action="/runs/{{$run.ID}}/retry"><button>{{if eq $run.State "failed"}}Retry failed step{{else}}Resume run{{end}}</button></form>
+{{else if eq $run.State "succeeded"}}
+<p><a href="/runs/{{$run.ID}}/export">Download Markdown</a></p>
+{{end}}
+<details><summary>Original brief</summary><pre>{{$run.Brief}}</pre></details>
+{{range $index, $step := $run.Definition.Steps}}
+<section>
+<h2>{{$step.ID}}</h2>
+<p>{{$step.Provider}}</p>
+{{$attempted := false}}
+{{range $run.Attempts}}
+{{if eq .Step $index}}
+{{$attempted = true}}
+<h3>{{.State}}</h3>
+{{if .Output}}<pre>{{.Output}}</pre>{{end}}
+{{if .Error}}<pre>{{.Error}}</pre>{{end}}
+{{end}}
+{{end}}
+{{if not $attempted}}<p>Pending</p>{{end}}
+</section>
+{{end}}
+{{else}}
+<h1>AI Workflow Runner</h1>
+{{if .Workflows}}
+<form method="post" action="/runs">
+<label for="workflow">Workflow</label>
+<select id="workflow" name="workflow" required>{{range .Workflows}}<option>{{.}}</option>{{end}}</select>
+<label for="brief">Brief</label>
+<textarea id="brief" name="brief" required></textarea>
+<button>Start run</button>
+</form>
+{{else}}<p>Add a YAML definition to your workflows directory and restart the app.</p>{{end}}
+<section>
+<h2>Run history</h2>
+<ul>
+{{range .History}}
+<li><a href="/runs/{{.ID}}">{{.Definition.ID}}</a> · {{.State}} · <time>{{.Created.Format "2006-01-02 15:04 UTC"}}</time></li>
+{{else}}<li>No runs yet</li>{{end}}
+</ul>
+</section>
+{{end}}
+</main>
+</body>
+</html>
