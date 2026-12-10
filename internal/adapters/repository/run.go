@@ -29,8 +29,8 @@ func (r *RunRepository) Save(run entity.Run) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO runs (id, created, data) VALUES (?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET data=excluded.data`, run.ID, run.Created.Format("2006-01-02T15:04:05.000000000Z"), data); err != nil {
+	if _, err := tx.Exec(`INSERT INTO runs (id, created, data) VALUES ($1, $2, $3)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data`, run.ID, run.Created, data); err != nil {
 		return err
 	}
 	// Only the most recent attempt can change. Earlier attempts are immutable.
@@ -39,7 +39,7 @@ func (r *RunRepository) Save(run entity.Run) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO attempts (run_id, sequence, data) VALUES (?, ?, ?)
+		if _, err := tx.Exec(`INSERT INTO attempts (run_id, sequence, data) VALUES ($1, $2, $3)
             ON CONFLICT(run_id, sequence) DO UPDATE SET data=excluded.data`, run.ID, len(run.Attempts), data); err != nil {
 			return err
 		}
@@ -55,7 +55,7 @@ func (r *RunRepository) Get(id string) (entity.Run, error) {
 	}
 	defer tx.Rollback()
 	var model models.Run
-	err = scanJSON(tx.QueryRow("SELECT data FROM runs WHERE id = ?", id), &model)
+	err = scanJSON(tx.QueryRow("SELECT data FROM runs WHERE id = $1", id), &model)
 	if errors.Is(err, sql.ErrNoRows) {
 		return entity.Run{}, entity.ErrNotFound
 	}
@@ -63,7 +63,7 @@ func (r *RunRepository) Get(id string) (entity.Run, error) {
 		return entity.Run{}, err
 	}
 	run := toRunDomain(model)
-	rows, err := tx.Query("SELECT data FROM attempts WHERE run_id = ? ORDER BY sequence", id)
+	rows, err := tx.Query("SELECT data FROM attempts WHERE run_id = $1 ORDER BY sequence", id)
 	if err != nil {
 		return run, err
 	}

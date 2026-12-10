@@ -31,7 +31,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	flags.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "maximum time for the provider step")
 	flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
 	flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
-	flags.StringVar(&cfg.Database, "db", "", "path to the SQLite run database")
+	flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $DATABASE_URL, then postgres://localhost:5432/ai_workflow_runner)")
 	flags.BoolVar(&cfg.Live, "live", false, "use signed-in provider CLIs in the web app")
 	flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
 	flags.Usage = func() {

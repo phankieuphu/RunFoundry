@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"ai-workflow-runner/internal/adapters/http/handler"
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
 )
 
 type Server struct {
@@ -19,7 +17,7 @@ type Server struct {
 }
 
 // NewServer binds to IPv4 loopback. Port 0 picks a free port.
-func NewServer(port int, service ports.RunService, definitions map[string]entity.Definition, live bool) (*Server, error) {
+func NewServer(port int, options handler.Options) (*Server, error) {
 	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return nil, err
@@ -27,7 +25,7 @@ func NewServer(port int, service ports.RunService, definitions map[string]entity
 	return &Server{
 		listener: listener,
 		httpServer: &http.Server{
-			Handler:           handler.New(service, definitions, listener.Addr().String(), live),
+			Handler:           handler.New(listener.Addr().String(), options),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      30 * time.Second,

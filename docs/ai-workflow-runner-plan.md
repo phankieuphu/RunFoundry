@@ -20,9 +20,9 @@ go run ./cmd/server -check-providers
 go run ./cmd/server -live
 ~~~
 
-The provider check reports installed versions and available login status. Antigravity confirms authentication when a live request runs. Codex uses its CLI defaults and the existing sign-in. Live prompts and previous step outputs are sent to the selected provider. Demo and live history use separate SQLite files under `~/Library/Application Support/ai-workflow-runner` by default.
+The provider check reports installed versions and available login status. Antigravity confirms authentication when a live request runs. Codex uses its CLI defaults and the existing sign-in. Live prompts and previous step outputs are sent to the selected provider. Run history is stored in Postgres. Create the database once with `make db-create`. Demo and live history use separate schemas, `demo` and `live`, in the same database.
 
-Use `-workflows ./workflows` to load YAML files from disk, `-db /path/to/runs.sqlite` to choose a database, or `-port 7341` to change the local port. Restart the app after editing workflow files. Existing runs retain their original snapshots. An optional per-step `timeout` accepts Go durations such as `45s` or `3m`. The default is two minutes.
+Use `-workflows ./workflows` to load YAML files from disk, `-db postgres://user@host:5432/dbname` (or the `DATABASE_URL` environment variable) to choose a database, or `-port 7341` to change the local port. Restart the app after editing workflow files. Existing runs retain their original snapshots. An optional per-step `timeout` accepts Go durations such as `45s` or `3m`. The default is two minutes.
 
 Build the standalone binary with `CGO_ENABLED=0 go build -o ai-workflow-runner ./cmd/server`. The binary includes the local UI and the example workflow.
 
@@ -53,7 +53,7 @@ The first workflow takes a boxing lesson brief and produces a script and scene p
 | Providers | Codex, Claude Code, Antigravity CLI |
 | Execution | One active run at a time. Steps run sequentially. Each has a timeout. |
 | UI | Select a workflow, enter a brief, run, cancel, inspect outputs, retry from the failed step |
-| Persistence | SQLite stores workflow snapshots, step attempts, final outputs and errors |
+| Persistence | Postgres stores workflow snapshots, step attempts, final outputs and errors |
 | Final deliverable | One Markdown export with the outline, script and scene prompts |
 
 Later candidates include scheduling, parallel branches, a visual editor and a separate Google Flow video-generation integration. The first release ends at scene prompts.
@@ -64,7 +64,7 @@ Later candidates include scheduling, parallel branches, a visual editor and a se
 flowchart TD
     M["internal/application · composition root"] --> UI["Local HTTP adapter"]
     M --> Y["YAML adapter"]
-    M --> DB["SQLite adapter"]
+    M --> DB["Postgres adapter"]
     M --> A["CLI provider adapters"]
     UI --> R["Workflow core"]
     Y --> R
@@ -74,9 +74,9 @@ flowchart TD
 
 The arrows show Go package dependencies. The layout follows a hexagonal (ports and adapters) structure. `internal/domain/entity` holds definitions, runs, attempts and domain errors. `internal/domain/ports` declares the `Provider`, `RunRepository` and `RunService` interfaces. `internal/domain/services` implements the workflow use cases. The domain depends only on the standard library.
 
-`cmd/server` parses flags through `config` and calls `internal/application`, which wires the adapters to the domain. Adapters live under `internal/adapters`: `http` (server and handlers), `yaml` (workflow loading), `database/provider` and `repository` (SQLite storage), and `aiprovider` (CLI and demo providers). Bundled workflows are embedded by the `workflows` package. The HTTP server listens on IPv4 loopback and uses a host check and Go's cross-origin protection on state-changing requests.
+`cmd/server` parses flags through `config` and calls `internal/application`, which wires the adapters to the domain. Adapters live under `internal/adapters`: `http` (server and handlers), `yaml` (workflow loading), `database/provider` and `repository` (Postgres storage), and `aiprovider` (CLI and demo providers). Bundled workflows are embedded by the `workflows` package. The HTTP server listens on IPv4 loopback and uses a host check and Go's cross-origin protection on state-changing requests.
 
-Use one Go binary with `net/http`, embedded HTML templates and small amounts of JavaScript. Poll run status in the first release. Keep parsing, execution and provider-specific output handling in separate packages. Use a pure-Go SQLite driver if it passes the macOS packaging check.
+Use one Go binary with `net/http`, embedded HTML templates and small amounts of JavaScript. Poll run status in the first release. Keep parsing, execution and provider-specific output handling in separate packages. Use the pure-Go pgx driver so the binary still builds with `CGO_ENABLED=0`.
 
 Each adapter resolves its binary, checks installed version and available login status, invokes a fixed argument list, and returns final text, exit status and a concise error. Use stdin where the provider supports it. Validate workflow fields before starting. Treat outputs as data passed to the next prompt, never as shell arguments to interpret or execute. Run each text-generation step from a dedicated working directory with provider-supported tool restrictions. Keep credentials managed by the official CLIs.
 
@@ -141,14 +141,14 @@ The syntax is proposed. Validation rejects duplicate step IDs, unknown providers
 | User cancels | Stop the active CLI process and its child processes, then mark the run canceled |
 | App restarts mid-run | Mark the active run interrupted. Allow manual resume from the first unfinished step. |
 
-Store one row per run and one row per step attempt. Status updates must account for cancel and completion arriving at the same time. A crash after a provider responds but before SQLite commits can cause a second provider invocation on resume. Preserve completed attempts and require manual resume so the user controls possible duplicate quota usage.
+Store one row per run and one row per step attempt. Status updates must account for cancel and completion arriving at the same time. A crash after a provider responds but before Postgres commits can cause a second provider invocation on resume. Preserve completed attempts and require manual resume so the user controls possible duplicate quota usage.
 
 ## 7. Delivery plan
 
 | Milestone | Work | Exit criteria |
 | --- | --- | --- |
 | 0 — CLI verification | Test each installed CLI with a short prompt, inspect output and exercise timeout/cancellation | Record working command, version, auth mode and output format for each provider |
-| 1 — Runner | Load YAML, validate references, execute with fake adapters, persist attempts in SQLite | Automated tests cover handoff, failure, retry, cancel and restart recovery |
+| 1 — Runner | Load YAML, validate references, execute with fake adapters, persist attempts in Postgres | Automated tests cover handoff, failure, retry, cancel and restart recovery |
 | 2 — Local app | Implement real adapters and localhost UI | Run the same workflow from the UI, inspect step output and retry a failed step without rerunning earlier successful steps |
 | 3 — First real workflow | Add the boxing lesson template, Markdown export and macOS setup instructions | On the target Mac, run brief → outline → script → scene prompts and verify the exported file |
 
