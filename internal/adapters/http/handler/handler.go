@@ -4,9 +4,11 @@ package handler
 
 import (
 	"io/fs"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 
 	"ai-workflow-runner/internal/domain/entity"
 	"ai-workflow-runner/internal/domain/ports"
@@ -18,8 +20,9 @@ const contentSecurityPolicy = "default-src 'self'; img-src 'self' data:; connect
 
 // Options holds what the handler serves.
 type Options struct {
-	Runs        ports.RunService
-	Definitions map[string]entity.Definition
+	Runs         ports.RunService
+	Definitions  map[string]entity.Definition
+	SaveWorkflow func(entity.Definition) error
 	// Chats is optional; nil leaves out the /api/chats endpoints.
 	Chats ports.ChatService
 	Live  bool
@@ -28,16 +31,19 @@ type Options struct {
 }
 
 type handler struct {
-	service     ports.RunService
-	chats       ports.ChatService
-	definitions map[string]entity.Definition
-	names       []string
-	live        bool
+	mu           sync.RWMutex
+	saveWorkflow func(entity.Definition) error
+	service      ports.RunService
+	chats        ports.ChatService
+	definitions  map[string]entity.Definition
+	names        []string
+	live         bool
 }
 
 // New returns the app handler. Requests must use host as their Host header.
 func New(host string, options Options) http.Handler {
-	h := handler{service: options.Runs, chats: options.Chats, definitions: options.Definitions, live: options.Live}
+	h := &handler{service: options.Runs, chats: options.Chats, definitions: make(map[string]entity.Definition), saveWorkflow: options.SaveWorkflow, live: options.Live}
+	maps.Copy(h.definitions, options.Definitions)
 	for name := range h.definitions {
 		h.names = append(h.names, name)
 	}
@@ -46,6 +52,7 @@ func New(host string, options Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/info", h.info)
 	mux.HandleFunc("GET /api/workflows", h.listWorkflows)
+	mux.HandleFunc("POST /api/workflows", h.createWorkflow)
 	mux.HandleFunc("GET /api/workflows/{id}", h.getWorkflow)
 	mux.HandleFunc("GET /api/runs", h.listRuns)
 	mux.HandleFunc("POST /api/runs", h.startRun)

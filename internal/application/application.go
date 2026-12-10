@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -47,6 +48,29 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 
+	workflowDirectory := cfg.WorkflowsDir
+	if workflowDirectory == "" {
+		configDirectory, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		workflowDirectory = filepath.Join(configDirectory, "ai-workflow-runner", "workflows")
+		if _, err := os.Stat(workflowDirectory); err == nil {
+			custom, err := loadDefinitions(workflowDirectory)
+			if err != nil {
+				return err
+			}
+			for id, definition := range custom {
+				if _, exists := definitions[id]; exists {
+					return fmt.Errorf("duplicate workflow ID %q", id)
+				}
+				definitions[id] = definition
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
 	// database
 	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
 	if err != nil {
@@ -74,7 +98,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// HTTP server
 	httpServer, err := apphttp.NewServer(cfg.Port, handler.Options{
-		Runs: runService, Definitions: definitions, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
+		Runs: runService, Definitions: definitions, SaveWorkflow: func(definition entity.Definition) error {
+			return yaml.Save(workflowDirectory, definition)
+		}, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
 	})
 	if err != nil {
 		return err

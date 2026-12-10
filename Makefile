@@ -3,7 +3,7 @@ PKG     := ./cmd/server
 BIN_DIR := bin
 
 PORT      ?= 7340
-PROVIDER  ?= claude
+PROVIDER  ?= antigravity
 TIMEOUT   ?= 2m
 ARGS      ?=
 

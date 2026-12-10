@@ -38,7 +38,7 @@ type sendMessageRequest struct {
 	Content string `json:"content"`
 }
 
-func (h handler) listChats(w http.ResponseWriter, r *http.Request) {
+func (h *handler) listChats(w http.ResponseWriter, r *http.Request) {
 	chats, err := h.chats.List()
 	if err != nil {
 		actionError(w, err)
@@ -51,7 +51,7 @@ func (h handler) listChats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summaries)
 }
 
-func (h handler) createChat(w http.ResponseWriter, r *http.Request) {
+func (h *handler) createChat(w http.ResponseWriter, r *http.Request) {
 	var request createChatRequest
 	if !decodeJSON(w, r, &request) {
 		return
@@ -64,7 +64,7 @@ func (h handler) createChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, startResponse{ID: id})
 }
 
-func (h handler) getChat(w http.ResponseWriter, r *http.Request) {
+func (h *handler) getChat(w http.ResponseWriter, r *http.Request) {
 	chat, err := h.chats.Get(r.PathValue("id"))
 	if err != nil {
 		actionError(w, err)
@@ -81,7 +81,7 @@ func (h handler) getChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // sendMessage answers 202: the reply is generated in the background.
-func (h handler) sendMessage(w http.ResponseWriter, r *http.Request) {
+func (h *handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 	var request sendMessageRequest
 	if !decodeJSON(w, r, &request) {
 		return
@@ -93,7 +93,7 @@ func (h handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func (h handler) cancelReply(w http.ResponseWriter, r *http.Request) {
+func (h *handler) cancelReply(w http.ResponseWriter, r *http.Request) {
 	if err := h.chats.Cancel(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return

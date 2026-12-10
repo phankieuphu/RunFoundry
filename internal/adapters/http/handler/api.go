@@ -63,7 +63,7 @@ type startResponse struct {
 	ID string `json:"id"`
 }
 
-func (h handler) info(w http.ResponseWriter, r *http.Request) {
+func (h *handler) info(w http.ResponseWriter, r *http.Request) {
 	info := infoResponse{Live: h.live, Providers: []string{}}
 	if h.chats != nil {
 		info.Providers = h.chats.Providers()
@@ -71,16 +71,18 @@ func (h handler) info(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
-func (h handler) listWorkflows(w http.ResponseWriter, r *http.Request) {
+func (h *handler) listWorkflows(w http.ResponseWriter, r *http.Request) {
+	h.mu.RLock()
 	workflows := make([]workflowJSON, 0, len(h.names))
 	for _, name := range h.names {
 		workflows = append(workflows, toWorkflowJSON(h.definitions[name]))
 	}
+	h.mu.RUnlock()
 	writeJSON(w, http.StatusOK, workflows)
 }
 
-func (h handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
-	definition, ok := h.definitions[r.PathValue("id")]
+func (h *handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
+	definition, ok := h.workflow(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "workflow not found")
 		return
@@ -88,7 +90,7 @@ func (h handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toWorkflowJSON(definition))
 }
 
-func (h handler) listRuns(w http.ResponseWriter, r *http.Request) {
+func (h *handler) listRuns(w http.ResponseWriter, r *http.Request) {
 	runs, err := h.service.List()
 	if err != nil {
 		actionError(w, err)
@@ -101,12 +103,12 @@ func (h handler) listRuns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summaries)
 }
 
-func (h handler) startRun(w http.ResponseWriter, r *http.Request) {
+func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 	var request startRequest
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	definition, ok := h.definitions[request.Workflow]
+	definition, ok := h.workflow(request.Workflow)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "choose a workflow")
 		return
@@ -124,7 +126,7 @@ func (h handler) startRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, startResponse{ID: id})
 }
 
-func (h handler) getRun(w http.ResponseWriter, r *http.Request) {
+func (h *handler) getRun(w http.ResponseWriter, r *http.Request) {
 	run, err := h.service.Get(r.PathValue("id"))
 	if err != nil {
 		actionError(w, err)
@@ -133,7 +135,7 @@ func (h handler) getRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toRunJSON(run))
 }
 
-func (h handler) cancelRun(w http.ResponseWriter, r *http.Request) {
+func (h *handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.Cancel(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
@@ -141,7 +143,7 @@ func (h handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h handler) retryRun(w http.ResponseWriter, r *http.Request) {
+func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	if err := h.service.Retry(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
@@ -149,7 +151,7 @@ func (h handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h handler) exportRun(w http.ResponseWriter, r *http.Request) {
+func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 	run, err := h.service.Get(r.PathValue("id"))
 	if err != nil {
 		actionError(w, err)

@@ -95,6 +95,8 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown):
 export const api = {
   info: () => request<Info>('GET', '/info'),
   workflows: () => request<Workflow[]>('GET', '/workflows'),
+  createWorkflow: (id: string, steps: (Step & { prompt: string })[]) =>
+    request<Workflow>('POST', '/workflows', { id, version: 1, steps }),
   workflow: (id: string) => request<Workflow>('GET', `/workflows/${encodeURIComponent(id)}`),
   runs: () => request<RunSummary[]>('GET', '/runs'),
   run: (id: string) => request<Run>('GET', `/runs/${encodeURIComponent(id)}`),
