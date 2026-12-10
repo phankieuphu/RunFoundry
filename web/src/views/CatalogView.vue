@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, type EditableStep, type RunState, type RunSummary, type Workflow } from '@/api/client'
+import { api, errorMessage, type RunState, type RunSummary, type Workflow } from '@/api/client'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import ProviderIcon from '@/components/ProviderIcon.vue'
+import WorkflowEditor, { type DraftStep } from '@/components/WorkflowEditor.vue'
 
 const router = useRouter()
 
@@ -23,7 +25,7 @@ const workflowMenuId = ref('')
 const adding = ref(false)
 const editId = ref('')
 const draftId = ref('')
-const draftSteps = ref<(EditableStep & { key: number })[]>([])
+const draftSteps = ref<DraftStep[]>([])
 const providers = ref<string[]>([])
 const editReady = ref(false)
 let nextStepKey = 0
@@ -45,7 +47,8 @@ const editYaml = computed(() => {
 })
 
 function appendStep() {
-  draftSteps.value.push({ key: nextStepKey++, id: '', provider: '', prompt: '', timeout: '' })
+  const defaultProvider = providers.value[0] ?? ''
+  draftSteps.value.push({ key: nextStepKey++, id: '', provider: defaultProvider, prompt: '', timeout: '' })
 }
 
 function moveStep(index: number, destination: number) {
@@ -53,6 +56,18 @@ function moveStep(index: number, destination: number) {
   if (!step || destination < 0 || destination >= draftSteps.value.length) return
   draftSteps.value.splice(index, 1)
   draftSteps.value.splice(destination, 0, step)
+}
+
+function removeStep(index: number) {
+  if (draftSteps.value.length <= 1) return
+  draftSteps.value.splice(index, 1)
+}
+
+function cancelEdit() {
+  if (editSaving.value) return
+  editId.value = ''
+  adding.value = false
+  editError.value = ''
 }
 const editError = ref('')
 const editLoading = ref(false)
@@ -170,11 +185,20 @@ function selectWorkflow(id: string) {
   selectedWorkflowId.value = id
   pickerOpen.value = false
   openMenuRunId.value = ''
+  if (!editSaving.value) {
+    editId.value = ''
+    adding.value = false
+  }
+}
+
+function uniqueProviders(workflow: Workflow): string[] {
+  return [...new Set(workflow.steps.map((s) => s.provider).filter(Boolean))]
 }
 
 async function addWorkflow() {
   workflowMenuId.value = ''
   pickerOpen.value = false
+  editId.value = ''
   adding.value = true
   editError.value = ''
   draftId.value = ''
@@ -184,6 +208,9 @@ async function addWorkflow() {
   editLoading.value = true
   try {
     providers.value = (await api.info()).providers
+    if (draftSteps.value[0] && !draftSteps.value[0].provider && providers.value[0]) {
+      draftSteps.value[0].provider = providers.value[0]
+    }
     editReady.value = true
   } catch (e) {
     editError.value = errorMessage(e)
@@ -378,8 +405,15 @@ function formatRelative(value: string): string {
             :title="wf.id"
             @click="selectWorkflow(wf.id)"
           >
-            <span class="truncate">{{ wf.id }}</span>
-            <span v-if="selectedWorkflow && runCountByWorkflow.get(wf.id)" class="rail-subcount">
+            <span class="rail-item-left">
+              <svg class="wf-mini-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="6" cy="6" r="2.5" />
+                <circle cx="18" cy="18" r="2.5" />
+                <path d="M6 8.5v5.5a4 4 0 0 0 4 4h5.5" />
+              </svg>
+              <span class="truncate">{{ wf.id }}</span>
+            </span>
+            <span v-if="runCountByWorkflow.get(wf.id)" class="rail-subcount">
               {{ runCountByWorkflow.get(wf.id) }}
             </span>
           </button>
@@ -393,6 +427,26 @@ function formatRelative(value: string): string {
         <p v-if="loading" aria-busy="true" class="muted">Loading workflows…</p>
         <div v-else-if="error" role="alert" class="alert-box">Could not load: {{ error }}</div>
 
+        <!-- Focused Master-Detail Workflow Editor -->
+        <WorkflowEditor
+          v-else-if="adding || editId"
+          v-model:draft-id="draftId"
+          :adding="adding"
+          :edit-id="editId"
+          :steps="draftSteps"
+          :providers="providers"
+          :loading="editLoading"
+          :ready="editReady"
+          :saving="editSaving"
+          :error="editError"
+          :yaml="editYaml"
+          @add-step="appendStep"
+          @move-step="moveStep"
+          @remove-step="removeStep"
+          @save="saveWorkflow"
+          @cancel="cancelEdit"
+        />
+
         <template v-else>
           <!-- Mobile workflow picker -->
           <div class="mobile-wf-picker">
@@ -401,7 +455,7 @@ function formatRelative(value: string): string {
               aria-label="Filter by workflow"
               @change="selectWorkflow(($event.target as HTMLSelectElement).value)"
             >
-              <option value="">All workflows ({{ runs.length }})</option>
+              <option value="">All workflows ({{ workflows.length }})</option>
               <option v-for="wf in workflows" :key="wf.id" :value="wf.id">
                 {{ wf.id }}
               </option>
@@ -412,6 +466,13 @@ function formatRelative(value: string): string {
           <header class="pane-head">
             <div class="pane-title-group">
               <div class="pane-title-row">
+                <span class="pane-logo" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                    <path d="M10 6.5h4a3 3 0 0 1 3 3V14" />
+                  </svg>
+                </span>
                 <h1>{{ selectedWorkflow ? selectedWorkflow.id : 'All workflows' }}</h1>
                 <span v-if="selectedWorkflow" class="version-badge">v{{ selectedWorkflow.version }}</span>
               </div>
@@ -423,113 +484,84 @@ function formatRelative(value: string): string {
                   Add a workflow to get started.
                 </template>
                 <template v-else>
-                  {{ workflows.length }} workflow{{ workflows.length === 1 ? '' : 's' }}
+                  {{ workflows.length }} workflow{{ workflows.length === 1 ? '' : 's' }} · select one to view runs or edit steps
                 </template>
               </p>
             </div>
 
             <div class="workflow-commands">
-              <button type="button" class="primary-cta" :disabled="adding || !!editId"
-                @click="addWorkflow">Add workflow</button>
-            <div v-if="selectedWorkflow" class="run-cta-wrap">
               <button
                 type="button"
-                class="primary-cta"
-                :aria-expanded="pickerOpen"
-                :disabled="workflows.length === 0 || adding || !!editId"
-                @click="pickerOpen = !pickerOpen"
+                :class="selectedWorkflow ? 'secondary-cta' : 'primary-cta'"
+                @click="addWorkflow"
               >
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M8 5.14v14l11-7-11-7Z" />
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
                 </svg>
-                <span>New Run</span>
-                <svg
-                  class="caret"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <span>Add workflow</span>
               </button>
 
-              <div v-if="pickerOpen" class="dropdown-menu picker-menu">
-                <div class="dropdown-header">{{ selectedWorkflow.id }}</div>
-                <button type="button" class="dropdown-item" @click="goToNewRun(selectedWorkflow.id)">New Run</button>
-                <button type="button" class="dropdown-item" @click="editWorkflow(selectedWorkflow.id)">Edit</button>
-                <button type="button" class="dropdown-item danger"
-                  @click="askDeleteWorkflow(selectedWorkflow.id)">Delete</button>
+              <div v-if="selectedWorkflow" class="run-cta-wrap">
+                <button
+                  type="button"
+                  class="primary-cta"
+                  :aria-expanded="pickerOpen"
+                  @click="pickerOpen = !pickerOpen"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M8 5.14v14l11-7-11-7Z" />
+                  </svg>
+                  <span>New Run</span>
+                  <svg
+                    class="caret"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+
+                <div v-if="pickerOpen" class="dropdown-menu picker-menu">
+                  <div class="dropdown-header">{{ selectedWorkflow.id }}</div>
+                  <button type="button" class="dropdown-item" @click="goToNewRun(selectedWorkflow.id)">
+                    <span class="menu-item-left">
+                      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
+                      New Run
+                    </span>
+                  </button>
+                  <button type="button" class="dropdown-item" @click="editWorkflow(selectedWorkflow.id)">
+                    <span class="menu-item-left">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20h9" />
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                      </svg>
+                      Edit workflow
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="dropdown-item danger dropdown-divider"
+                    @click="askDeleteWorkflow(selectedWorkflow.id)"
+                  >
+                    <span class="menu-item-left">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 6h18" />
+                        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                        <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                      </svg>
+                      Delete
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
-            </div>
           </header>
-
-          <article v-if="adding || editId">
-            <h2>{{ adding ? 'Add workflow' : `Edit ${editId}` }}</h2>
-            <form @submit.prevent="saveWorkflow">
-              <p v-if="editLoading" aria-busy="true">Loading workflow…</p>
-              <fieldset v-else-if="editReady" :disabled="editSaving">
-                <label>
-                  Workflow ID
-                  <input v-model="draftId" :readonly="!adding" required pattern="[A-Za-z0-9_\-]+" />
-                </label>
-                <p class="pane-subtitle" v-pre>
-                  Use <code>{{ input.brief }}</code> for the run brief and
-                  <code>{{ steps.step-id.output }}</code> for an earlier step’s output.
-                </p>
-                <fieldset v-for="(step, index) in draftSteps" :key="step.key" class="step-form">
-                  <legend>Step {{ index + 1 }}</legend>
-                  <div class="grid">
-                    <label>Step ID
-                      <input v-model="step.id" required pattern="[A-Za-z0-9_\-]+" />
-                    </label>
-                    <label>Provider
-                      <select v-model="step.provider" required>
-                        <option disabled value="">Select a provider</option>
-                        <option v-if="step.provider && !providers.includes(step.provider)" :value="step.provider">
-                          {{ step.provider }}
-                        </option>
-                        <option v-for="provider in providers" :key="provider" :value="provider">{{ provider }}</option>
-                      </select>
-                    </label>
-                  </div>
-                  <label>Prompt
-                    <textarea v-model="step.prompt" rows="4" required></textarea>
-                  </label>
-                  <label>Response structure (optional)
-                    <textarea v-model="step.responseStructure" rows="3"
-                      placeholder='Example: Return a JSON object with "summary" and "next_steps".'></textarea>
-                  </label>
-                  <label>Timeout (optional)
-                    <input v-model="step.timeout" placeholder="2m" />
-                  </label>
-                  <div class="workflow-commands">
-                    <button type="button" class="secondary outline" :disabled="index === 0"
-                      @click="moveStep(index, index - 1)">Move up</button>
-                    <button type="button" class="secondary outline" :disabled="index === draftSteps.length - 1"
-                      @click="moveStep(index, index + 1)">Move down</button>
-                    <button type="button" class="secondary outline" :disabled="draftSteps.length === 1"
-                      @click="draftSteps.splice(index, 1)">Remove step</button>
-                  </div>
-                </fieldset>
-                <button type="button" class="secondary outline" :disabled="draftSteps.length >= 100"
-                  @click="appendStep">Add step</button>
-                <details>
-                  <summary>View YAML</summary>
-                  <pre><code>{{ editYaml }}</code></pre>
-                </details>
-              </fieldset>
-              <p v-if="editError" role="alert" class="alert-box">{{ editError }}</p>
-              <button type="button" class="secondary outline" :disabled="editLoading || editSaving"
-                @click="editId = ''; adding = false">Cancel</button>
-              <button type="submit" :disabled="editLoading || editSaving || !editReady"
-                :aria-busy="editSaving">Save workflow</button>
-            </form>
-          </article>
 
           <!-- Selected Workflow Pipeline Banner -->
           <div v-if="selectedWorkflow" class="pipeline-banner" aria-label="Workflow steps">
@@ -537,6 +569,7 @@ function formatRelative(value: string): string {
               <template v-for="(step, idx) in selectedWorkflow.steps" :key="step.id">
                 <span class="step-chip">
                   <span class="step-num">{{ idx + 1 }}.</span>
+                  <ProviderIcon :provider="step.provider" size="sm" />
                   <span class="step-name">{{ step.id }}</span>
                   <span class="step-provider">({{ step.provider }})</span>
                   <span v-if="step.timeout" class="step-timeout">· {{ step.timeout }}</span>
@@ -546,26 +579,84 @@ function formatRelative(value: string): string {
             </div>
           </div>
 
+          <!-- All Workflows Management List -->
           <ul v-if="!selectedWorkflow && workflows.length" class="workflow-list" aria-label="Manage workflows">
-            <li v-for="workflow in workflows" :key="workflow.id">
-              <div>
-                <button type="button" class="workflow-name" @click="selectWorkflow(workflow.id)">
-                  {{ workflow.id }}
-                </button>
-                <p class="pane-subtitle">{{ pipelineSummary(workflow.id) }}</p>
+            <li v-for="workflow in workflows" :key="workflow.id" class="workflow-row" @click="selectWorkflow(workflow.id)">
+              <div class="wf-row-left">
+                <span class="wf-row-logo" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="6" cy="6" r="2.5" />
+                    <circle cx="18" cy="18" r="2.5" />
+                    <path d="M6 8.5v5.5a4 4 0 0 0 4 4h5.5" />
+                  </svg>
+                </span>
+                <div class="wf-row-info">
+                  <div class="wf-row-title-line">
+                    <button type="button" class="workflow-name" @click.stop="selectWorkflow(workflow.id)">
+                      {{ workflow.id }}
+                    </button>
+                    <span class="version-badge">v{{ workflow.version }}</span>
+                  </div>
+                  <p class="wf-row-summary">{{ pipelineSummary(workflow.id) }}</p>
+                </div>
               </div>
-              <div class="workflow-menu-wrap">
-                <button type="button" class="secondary outline"
-                  :aria-label="'Actions for ' + workflow.id"
-                  :aria-expanded="workflowMenuId === workflow.id"
-                  :disabled="adding || !!editId"
-                  @click="workflowMenuId = workflowMenuId === workflow.id ? '' : workflow.id">
-                  <span aria-hidden="true">⋮</span>
+
+              <div class="wf-row-right" @click.stop>
+                <div class="wf-provider-stack" aria-label="Providers used">
+                  <ProviderIcon v-for="p in uniqueProviders(workflow)" :key="p" :provider="p" size="sm" />
+                </div>
+
+                <button
+                  type="button"
+                  class="row-quick-btn"
+                  title="New run"
+                  @click="goToNewRun(workflow.id)"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
+                  Run
                 </button>
-                <div v-if="workflowMenuId === workflow.id" class="dropdown-menu row-menu">
-                  <button type="button" class="dropdown-item" @click="editWorkflow(workflow.id)">Edit</button>
-                  <button type="button" class="dropdown-item danger"
-                    @click="askDeleteWorkflow(workflow.id)">Delete</button>
+
+                <div class="workflow-menu-wrap">
+                  <button
+                    type="button"
+                    class="dots-btn"
+                    :aria-label="'Actions for ' + workflow.id"
+                    :aria-expanded="workflowMenuId === workflow.id"
+                    @click="workflowMenuId = workflowMenuId === workflow.id ? '' : workflow.id"
+                  >
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <circle cx="5" cy="12" r="1.5" />
+                      <circle cx="12" cy="12" r="1.5" />
+                      <circle cx="19" cy="12" r="1.5" />
+                    </svg>
+                  </button>
+                  <div v-if="workflowMenuId === workflow.id" class="dropdown-menu row-menu">
+                    <button type="button" class="dropdown-item" @click="goToNewRun(workflow.id)">
+                      <span class="menu-item-left">
+                        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
+                        New Run
+                      </span>
+                    </button>
+                    <button type="button" class="dropdown-item" @click="editWorkflow(workflow.id)">
+                      <span class="menu-item-left">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                        </svg>
+                        Edit workflow
+                      </span>
+                    </button>
+                    <button type="button" class="dropdown-item danger dropdown-divider" @click="askDeleteWorkflow(workflow.id)">
+                      <span class="menu-item-left">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M3 6h18" />
+                          <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                          <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                        </svg>
+                        Delete
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </li>
@@ -834,52 +925,202 @@ function formatRelative(value: string): string {
   position: relative;
 }
 
-.workflow-list {
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--pico-muted-border-color);
-  border-radius: 0.75rem;
+.wf-mini-icon {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex: none;
+  opacity: 0.7;
 }
 
-.workflow-list li {
+.pane-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.55rem;
+  background: rgba(217, 119, 87, 0.14);
+  color: var(--app-accent);
+  flex: none;
+}
+.pane-logo svg {
+  width: 1.05rem;
+  height: 1.05rem;
+}
+
+.secondary-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.475rem 0.85rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.12s ease;
+}
+.secondary-cta:hover:not(:disabled) {
+  background: var(--app-surface);
+}
+.secondary-cta svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+}
+
+.workflow-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--app-border);
+  border-radius: 0.625rem;
+  background: var(--app-card-bg);
+}
+
+.workflow-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 1rem;
+  padding: 0.875rem 1rem;
+  margin: 0;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.workflow-row:first-child {
+  border-radius: 0.625rem 0.625rem 0 0;
+}
+.workflow-row:last-child {
+  border-radius: 0 0 0.625rem 0.625rem;
+}
+.workflow-row:only-child {
+  border-radius: 0.625rem;
+}
+.workflow-row + .workflow-row {
+  border-top: 1px solid var(--app-border);
+}
+.workflow-row:hover {
+  background: var(--app-surface);
+}
+
+.wf-row-left {
+  display: flex;
+  align-items: center;
   gap: 0.75rem;
-  padding: 0.75rem 1rem;
-  margin: 0;
-  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1;
 }
-
-.workflow-list li + li {
-  border-top: 1px solid var(--pico-muted-border-color);
+.wf-row-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--app-border);
+  background: var(--app-bg);
+  color: var(--app-muted);
+  flex: none;
 }
-
-.workflow-list button,
-.workflow-list p {
-  margin: 0;
+.wf-row-logo svg {
+  width: 1rem;
+  height: 1rem;
 }
-
+.wf-row-info {
+  min-width: 0;
+  flex: 1;
+}
+.wf-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
 .workflow-name {
   background: transparent;
   border: 0;
   color: var(--app-text);
   padding: 0;
+  margin: 0;
+  width: auto;
   text-align: left;
+  font-size: 0.9375rem;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  box-shadow: none;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workflow-name:hover {
+  color: var(--app-info);
+}
+.wf-row-summary {
+  margin: 0.15rem 0 0;
+  font-size: 0.75rem;
+  color: var(--app-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-row-right {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  flex: none;
+}
+.wf-provider-stack {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.row-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  width: auto;
+  margin: 0;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.45rem;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.row-quick-btn:hover {
+  background: var(--app-surface-hover);
+}
+.row-quick-btn svg {
+  width: 0.72rem;
+  height: 0.72rem;
+}
+
+.menu-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.menu-item-left svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  opacity: 0.85;
 }
 
 .workflow-commands {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-}
-
-.step-form {
-  border: 1px solid var(--pico-muted-border-color);
-  border-radius: 0.5rem;
-  padding: 0.75rem;
 }
 
 /* Topbar slot */
