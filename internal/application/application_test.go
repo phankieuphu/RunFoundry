@@ -2,11 +2,14 @@ package application_test
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"path/filepath"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -21,6 +24,40 @@ import (
 	"ai-workflow-runner/internal/domain/services"
 )
 
+// testDatabase returns a Postgres URL and a fresh schema that is dropped when
+// the test ends. It reads TEST_DATABASE_URL, then DATABASE_URL, and skips the
+// test when no database is reachable.
+func testDatabase(t *testing.T) (string, string) {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = os.Getenv("DATABASE_URL")
+	}
+	if dsn == "" {
+		dsn = "postgres://localhost:5432/ai_workflow_runner?sslmode=disable"
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		t.Skipf("Postgres not available at TEST_DATABASE_URL/DATABASE_URL: %v", err)
+	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := "test_" + hex.EncodeToString(suffix[:])
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+		db.Close()
+	})
+	return dsn, schema
+}
+
 type testProvider func(context.Context, string) (string, error)
 
 func (f testProvider) Generate(ctx context.Context, prompt string) (string, error) {
@@ -28,7 +65,8 @@ func (f testProvider) Generate(ctx context.Context, prompt string) (string, erro
 }
 
 func TestWorkflowRetryAndExport(t *testing.T) {
-	store, err := database_provider.NewSQLiteClient(filepath.Join(t.TempDir(), "runs.db"))
+	dsn, schema := testDatabase(t)
+	store, err := database_provider.NewPostgresClient(context.Background(), dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,37 +113,52 @@ steps:
 	}
 	defer service.Close()
 	host := "127.0.0.1:7340"
-	app := handler.New(service, definitions, host, false)
-	request := func(method, path string, form url.Values, origin string) *httptest.ResponseRecorder {
+	app := handler.New(host, handler.Options{Runs: service, Definitions: definitions})
+	request := func(method, path, body, origin string) *httptest.ResponseRecorder {
 		response := httptest.NewRecorder()
-		req := httptest.NewRequest(method, "http://"+host+path, strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req := httptest.NewRequest(method, "http://"+host+path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		if origin != "" {
 			req.Header.Set("Origin", origin)
 		}
 		app.ServeHTTP(response, req)
 		return response
 	}
-	form := url.Values{"workflow": {"sample"}, "brief": {"test <script>"}}
-	if res := request("POST", "/runs", form, "https://example.org"); res.Code != http.StatusForbidden {
+	body := `{"workflow": "sample", "inputs": {"brief": "test <script>"}}`
+	if res := request("POST", "/api/runs", body, "https://example.org"); res.Code != http.StatusForbidden {
 		t.Fatalf("cross-origin POST returned %d", res.Code)
 	}
-	start := request("POST", "/runs", form, "http://"+host)
-	if start.Code != http.StatusSeeOther {
+	start := request("POST", "/api/runs", body, "http://"+host)
+	if start.Code != http.StatusCreated {
 		t.Fatalf("start returned %d: %s", start.Code, start.Body)
 	}
-	path := start.Header().Get("Location")
-	id := strings.TrimPrefix(path, "/runs/")
+	var started struct{ ID string }
+	if err := json.Unmarshal(start.Body.Bytes(), &started); err != nil || started.ID == "" {
+		t.Fatalf("start returned %s: %v", start.Body, err)
+	}
+	id := started.ID
+	path := "/api/runs/" + id
 	failed := waitState(t, service, id, entity.Failed)
 	if len(failed.Attempts) != 2 || failed.Attempts[1].Error != "temporary failure" {
 		t.Fatalf("unexpected fail state: %+v", failed.Attempts)
 	}
-	detail := request("GET", path, nil, "")
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "test &lt;script&gt;") {
+	detail := request("GET", path, "", "")
+	var run struct {
+		Brief    string
+		State    string
+		Attempts []struct{ Error string }
+	}
+	if err := json.Unmarshal(detail.Body.Bytes(), &run); detail.Code != http.StatusOK || err != nil ||
+		run.Brief != "test <script>" || run.State != "failed" || len(run.Attempts) != 2 {
 		t.Fatalf("detail returned %d: %s", detail.Code, detail.Body)
 	}
+	if res := request("GET", "/api/runs/missing", "", ""); res.Code != http.StatusNotFound || !strings.Contains(res.Body.String(), `"error"`) {
+		t.Fatalf("missing run returned %d: %s", res.Code, res.Body)
+	}
 	definitions["sample"] = entity.Definition{}
-	if res := request("POST", path+"/retry", nil, "http://"+host); res.Code != http.StatusSeeOther {
+	if res := request("POST", path+"/retry", "", "http://"+host); res.Code != http.StatusNoContent {
 		t.Fatalf("retry returned %d: %s", res.Code, res.Body)
 	}
 	completed := waitState(t, service, id, entity.Succeeded)
@@ -115,15 +168,15 @@ steps:
 	if len(completed.Attempts) != 3 || firstCalls != 1 || secondCalls != 2 {
 		t.Fatalf("retry reran the wrong steps: %+v, calls %d/%d", completed.Attempts, firstCalls, secondCalls)
 	}
-	export := request("GET", path+"/export", nil, "")
+	export := request("GET", path+"/export", "", "")
 	if export.Code != http.StatusOK || !strings.Contains(export.Body.String(), "## outline") || !strings.Contains(export.Body.String(), "final script") {
 		t.Fatalf("export returned %d: %s", export.Code, export.Body)
 	}
 }
 
 func TestWorkflowCancelTimeoutAndRecovery(t *testing.T) {
-	database := filepath.Join(t.TempDir(), "runs.db")
-	store, err := database_provider.NewSQLiteClient(database)
+	dsn, schema := testDatabase(t)
+	store, err := database_provider.NewPostgresClient(context.Background(), dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +235,7 @@ func TestWorkflowCancelTimeoutAndRecovery(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = database_provider.NewSQLiteClient(database)
+	store, err = database_provider.NewPostgresClient(context.Background(), dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +259,93 @@ func TestWorkflowCancelTimeoutAndRecovery(t *testing.T) {
 	result := waitState(t, restarted, stranded.ID, entity.Succeeded)
 	if len(result.Attempts) != 2 || result.Attempts[1].Output != "original" {
 		t.Fatalf("unexpected resumed attempts: %+v", result.Attempts)
+	}
+}
+
+func TestChatAPI(t *testing.T) {
+	dsn, schema := testDatabase(t)
+	store, err := database_provider.NewPostgresClient(context.Background(), dsn, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	runner := services.NewRunner(map[string]ports.Provider{
+		"echo": testProvider(func(_ context.Context, prompt string) (string, error) {
+			return "echo: " + prompt[len(prompt)-min(len(prompt), 20):], nil
+		}),
+	})
+	chats, err := services.NewChatService(runner, repository.NewChatRepository(store.DB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chats.Close()
+	host := "127.0.0.1:7340"
+	app := handler.New(host, handler.Options{Chats: chats})
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "http://"+host+path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Origin", "http://"+host)
+		app.ServeHTTP(response, req)
+		return response
+	}
+	type chatResponse struct {
+		ID, Title, Provider string
+		Pending             bool
+		Messages            []struct{ Role, Content, State string }
+	}
+	wait := func(id string) chatResponse {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var chat chatResponse
+			res := call("GET", "/api/chats/"+id, "")
+			if err := json.Unmarshal(res.Body.Bytes(), &chat); res.Code != http.StatusOK || err != nil {
+				t.Fatalf("get chat returned %d: %s", res.Code, res.Body)
+			}
+			if !chat.Pending {
+				return chat
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("reply still pending")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	if res := call("GET", "/api/info", ""); !strings.Contains(res.Body.String(), `"providers":["echo"]`) {
+		t.Fatalf("info returned %s", res.Body)
+	}
+	if res := call("POST", "/api/chats", `{"provider": "nope", "content": "hi"}`); res.Code != http.StatusBadRequest {
+		t.Fatalf("unknown provider returned %d: %s", res.Code, res.Body)
+	}
+	res := call("POST", "/api/chats", `{"provider": "echo", "content": "hello there"}`)
+	var created struct{ ID string }
+	if err := json.Unmarshal(res.Body.Bytes(), &created); res.Code != http.StatusCreated || err != nil {
+		t.Fatalf("create returned %d: %s", res.Code, res.Body)
+	}
+	chat := wait(created.ID)
+	if chat.Title != "hello there" || len(chat.Messages) != 2 || chat.Messages[1].Content != "echo: hello there" {
+		t.Fatalf("first reply: %+v", chat)
+	}
+	if res := call("POST", "/api/chats/"+created.ID+"/messages", `{"content": "and again"}`); res.Code != http.StatusAccepted {
+		t.Fatalf("send returned %d: %s", res.Code, res.Body)
+	}
+	chat = wait(created.ID)
+	if len(chat.Messages) != 4 || chat.Messages[3].State != "succeeded" || !strings.HasPrefix(chat.Messages[3].Content, "echo: ") {
+		t.Fatalf("second reply: %+v", chat.Messages)
+	}
+	if res := call("POST", "/api/chats/"+created.ID+"/cancel", ""); res.Code != http.StatusConflict {
+		t.Fatalf("cancel with nothing pending returned %d", res.Code)
+	}
+	if res := call("GET", "/api/chats/missing", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("missing chat returned %d", res.Code)
+	}
+	var list []struct{ ID string }
+	if err := json.Unmarshal(call("GET", "/api/chats", "").Body.Bytes(), &list); err != nil || len(list) != 1 || list[0].ID != created.ID {
+		t.Fatalf("list returned %+v, %v", list, err)
 	}
 }
 

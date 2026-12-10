@@ -1,0 +1,27 @@
+{
+  "name": "ai-workflow-runner-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build && touch dist/.gitkeep",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@picocss/pico": "^2.1.1",
+    "vue": "^3.5.47",
+    "vue-router": "^5.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/tsconfig": "^0.9.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.4.1"
+  }
+}

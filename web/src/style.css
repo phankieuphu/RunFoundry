@@ -1,0 +1,136 @@
+/*
+ * App theme: a neutral, ChatGPT/Claude-style palette layered on top of Pico.
+ * The --app-* variables drive the shell (sidebar, chat, composer); the
+ * --pico-* overrides keep Pico's tables, cards and buttons in the same palette.
+ */
+[data-theme='light'],
+:root:not([data-theme='dark']) {
+  --app-bg: #ffffff;
+  --app-sidebar-bg: #f9f9f9;
+  --app-surface: #f4f4f4;
+  --app-surface-hover: #ececec;
+  --app-border: #e5e5e5;
+  --app-text: #0d0d0d;
+  --app-muted: #6b6b6b;
+  --app-accent: #d97757;
+  --app-danger: #c0392b;
+  --app-danger-bg: #fdecea;
+  --app-shadow: 0 4px 24px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.06);
+
+  --pico-background-color: var(--app-bg);
+  --pico-color: var(--app-text);
+  --pico-muted-color: var(--app-muted);
+  --pico-muted-border-color: var(--app-border);
+  --pico-primary: #0d0d0d;
+  --pico-primary-background: #0d0d0d;
+  --pico-primary-hover: #000;
+  --pico-primary-hover-background: #2f2f2f;
+  --pico-primary-underline: rgba(13, 13, 13, 0.35);
+  --pico-primary-focus: rgba(13, 13, 13, 0.2);
+  --pico-primary-inverse: #fff;
+  --pico-card-background-color: var(--app-bg);
+  --pico-card-sectioning-background-color: var(--app-sidebar-bg);
+  --pico-card-border-color: var(--app-border);
+  --pico-form-element-background-color: var(--app-bg);
+  --pico-form-element-border-color: var(--app-border);
+  --pico-code-background-color: var(--app-surface);
+}
+
+@media only screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --app-bg: #212121;
+    --app-sidebar-bg: #171717;
+    --app-surface: #303030;
+    --app-surface-hover: #3a3a3a;
+    --app-border: #3a3a3a;
+    --app-text: #ececec;
+    --app-muted: #a3a3a3;
+    --app-danger: #ff8a80;
+    --app-danger-bg: rgba(255, 138, 128, 0.1);
+    --app-shadow: 0 4px 24px rgba(0, 0, 0, 0.3);
+
+    --pico-background-color: var(--app-bg);
+    --pico-color: var(--app-text);
+    --pico-muted-color: var(--app-muted);
+    --pico-muted-border-color: var(--app-border);
+    --pico-primary: #ececec;
+    --pico-primary-background: #ececec;
+    --pico-primary-hover: #fff;
+    --pico-primary-hover-background: #fff;
+    --pico-primary-underline: rgba(236, 236, 236, 0.35);
+    --pico-primary-focus: rgba(236, 236, 236, 0.25);
+    --pico-primary-inverse: #0d0d0d;
+    --pico-card-background-color: #2a2a2a;
+    --pico-card-sectioning-background-color: #262626;
+    --pico-card-border-color: var(--app-border);
+    --pico-form-element-background-color: var(--app-surface);
+    --pico-form-element-border-color: var(--app-border);
+    --pico-code-background-color: #1a1a1a;
+    --pico-table-row-stripped-background-color: rgba(255, 255, 255, 0.03);
+  }
+}
+
+:root {
+  --pico-font-family-sans-serif: ui-sans-serif, -apple-system, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue',
+    Arial, sans-serif, var(--pico-font-family-emoji);
+  --pico-border-radius: 0.75rem;
+  /* Pico grows the root font up to 131% on wide screens; chat apps stay at 16px. */
+  --pico-font-size: 100%;
+  --app-sidebar-width: 260px;
+  --app-content-width: 48rem;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--app-bg);
+  color: var(--app-text);
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0.75rem;
+}
+
+.muted {
+  color: var(--pico-muted-color);
+}
+
+/* A centered, readable column for the non-chat pages (workflows, runs). */
+.page {
+  max-width: var(--app-content-width);
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+}
+
+/* Small round icon-only buttons (sidebar toggle, copy, …). */
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--app-muted);
+  cursor: pointer;
+  box-shadow: none;
+}
+.icon-button:hover,
+.icon-button:focus-visible {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+}
+.icon-button svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}

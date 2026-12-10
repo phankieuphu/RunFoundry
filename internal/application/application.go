@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,11 +16,13 @@ import (
 	"ai-workflow-runner/internal/adapters/aiprovider"
 	database_provider "ai-workflow-runner/internal/adapters/database/provider"
 	apphttp "ai-workflow-runner/internal/adapters/http"
+	"ai-workflow-runner/internal/adapters/http/handler"
 	"ai-workflow-runner/internal/adapters/repository"
 	"ai-workflow-runner/internal/adapters/yaml"
 	"ai-workflow-runner/internal/domain/entity"
 	"ai-workflow-runner/internal/domain/ports"
 	"ai-workflow-runner/internal/domain/services"
+	"ai-workflow-runner/web"
 	"ai-workflow-runner/workflows"
 )
 
@@ -47,11 +48,7 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	}
 
 	// database
-	path, err := databasePath(cfg.Database, cfg.Live)
-	if err != nil {
-		return err
-	}
-	database, err := database_provider.NewSQLiteClient(path)
+	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
 	if err != nil {
 		return err
 	}
@@ -69,9 +66,16 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 			return fmt.Errorf("workflow %q: %w", definition.ID, err)
 		}
 	}
+	chatService, err := services.NewChatService(services.NewRunner(providers(cfg.Live)), repository.NewChatRepository(database.DB))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, chatService.Close()) }()
 
 	// HTTP server
-	httpServer, err := apphttp.NewServer(cfg.Port, runService, definitions, cfg.Live)
+	httpServer, err := apphttp.NewServer(cfg.Port, handler.Options{
+		Runs: runService, Definitions: definitions, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
+	})
 	if err != nil {
 		return err
 	}
@@ -104,19 +108,25 @@ func loadDefinitions(directory string) (map[string]entity.Definition, error) {
 	return yaml.Load(files)
 }
 
-func databasePath(path string, live bool) (string, error) {
-	if path != "" {
-		return path, nil
+// defaultDatabaseURL is used when neither -db nor DATABASE_URL is set.
+const defaultDatabaseURL = "postgres://localhost:5432/ai_workflow_runner?sslmode=disable"
+
+func databaseURL(flag string) string {
+	if flag != "" {
+		return flag
 	}
-	root, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
+	if env := os.Getenv("DATABASE_URL"); env != "" {
+		return env
 	}
-	filename := "demo.sqlite"
+	return defaultDatabaseURL
+}
+
+// databaseSchema keeps demo and live history apart in the same database.
+func databaseSchema(live bool) string {
 	if live {
-		filename = "runs.sqlite"
+		return "live"
 	}
-	return filepath.Join(root, "ai-workflow-runner", filename), nil
+	return "demo"
 }
 
 func providers(live bool) map[string]ports.Provider {
