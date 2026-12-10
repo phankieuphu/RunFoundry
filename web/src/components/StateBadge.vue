@@ -5,28 +5,67 @@ defineProps<{ state: RunState | 'pending' }>()
 </script>
 
 <template>
-  <mark :class="['state', state]">{{ state }}</mark>
+  <span :class="['state', state]">
+    <span class="dot" aria-hidden="true"></span>
+    {{ state }}
+  </span>
 </template>
 
 <style scoped>
 .state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
   border-radius: 999px;
-  padding: 0.1rem 0.55rem;
+  padding: 0.15rem 0.6rem;
   font-weight: 500;
-  font-size: 0.85em;
-  color: #fff;
-  background: #6b7280;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  text-transform: capitalize;
+  color: var(--app-muted);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+}
+.dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
 }
 .running {
-  background: #2563eb;
+  color: var(--app-info);
+  background: var(--app-info-bg);
+  border-color: transparent;
+}
+.running .dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
 }
 .succeeded {
-  background: #15803d;
+  color: var(--app-success);
+  background: var(--app-success-bg);
+  border-color: transparent;
 }
 .failed {
-  background: #b91c1c;
+  color: var(--app-danger);
+  background: var(--app-danger-bg);
+  border-color: transparent;
 }
 .interrupted {
-  background: #b45309;
+  color: var(--app-warning);
+  background: var(--app-warning-bg);
+  border-color: transparent;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
 }
 </style>
