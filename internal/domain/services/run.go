@@ -201,7 +201,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run) {
 			return
 		}
 
-		prompt, err := renderPrompt(step.Prompt, run.Brief, outputs)
+		prompt, err := renderStepPrompt(step, run.Brief, outputs)
 		var output string
 		if err == nil {
 			timeout, _ := stepTimeout(step)
@@ -271,6 +271,19 @@ func (s *RunService) save(run entity.Run) bool {
 		return false
 	}
 	return true
+}
+
+func renderStepPrompt(step entity.Step, brief string, outputs map[string]string) (string, error) {
+	prompt, err := renderPrompt(step.Prompt, brief, outputs)
+	structure := strings.TrimSpace(step.ResponseStructure)
+	if err != nil || structure == "" {
+		return prompt, err
+	}
+	const instruction = "\n\nReturn your response using this structure:\n"
+	if len(prompt)+len(instruction)+len(structure) > entity.MaxPromptBytes {
+		return "", fmt.Errorf("rendered prompt with response structure exceeds 1 MiB")
+	}
+	return prompt + instruction + structure, nil
 }
 
 func renderPrompt(template, brief string, outputs map[string]string) (string, error) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -47,6 +48,22 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 
+	editsDir := filepath.Join(cfg.WorkflowsDir, ".edits")
+	if cfg.WorkflowsDir == "" {
+		configDir, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		editsDir = filepath.Join(configDir, "ai-workflow-runner", "workflow-edits")
+	}
+	edits, err := yaml.Load(os.DirFS(editsDir))
+	if err != nil {
+		return err
+	}
+	for id, definition := range edits {
+		definitions[id] = definition
+	}
+
 	// database
 	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
 	if err != nil {
@@ -74,7 +91,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// HTTP server
 	httpServer, err := apphttp.NewServer(cfg.Port, handler.Options{
-		Runs: runService, Definitions: definitions, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
+		Runs: runService, Definitions: definitions, SaveWorkflowEdit: func(id string, data []byte) error {
+			return yaml.SaveEdit(editsDir, id, data)
+		}, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
 	})
 	if err != nil {
 		return err

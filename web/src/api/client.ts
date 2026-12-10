@@ -14,6 +14,11 @@ export interface Step {
   timeout?: string
 }
 
+export interface EditableStep extends Step {
+  prompt: string
+  responseStructure?: string
+}
+
 export interface Workflow {
   id: string
   version: number
@@ -71,7 +76,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+async function request<T>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -96,6 +101,17 @@ export const api = {
   info: () => request<Info>('GET', '/info'),
   workflows: () => request<Workflow[]>('GET', '/workflows'),
   workflow: (id: string) => request<Workflow>('GET', `/workflows/${encodeURIComponent(id)}`),
+  createWorkflow: (yaml: string) => request<Workflow>('POST', '/workflows', { yaml }),
+  workflowDefinition: (id: string) =>
+    request<{ yaml: string; steps: EditableStep[] }>('GET', `/workflows/${encodeURIComponent(id)}/definition`),
+  updateWorkflow: (id: string, yaml: string) =>
+    request<Workflow>('PUT', `/workflows/${encodeURIComponent(id)}/definition`, { yaml }),
+  // MOCK: there is no DELETE /api/workflows/{id} endpoint yet. Replace with
+  // request<void>('DELETE', `/workflows/${encodeURIComponent(id)}`) once it exists.
+  deleteWorkflow: async (id: string): Promise<void> => {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    console.info(`[mock] deleteWorkflow(${id})`)
+  },
   runs: () => request<RunSummary[]>('GET', '/runs'),
   run: (id: string) => request<Run>('GET', `/runs/${encodeURIComponent(id)}`),
   startRun: (workflow: string, inputs: Record<string, string>) =>

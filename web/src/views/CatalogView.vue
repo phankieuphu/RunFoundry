@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, type RunState, type RunSummary, type Workflow } from '@/api/client'
+import { api, errorMessage, type EditableStep, type RunState, type RunSummary, type Workflow } from '@/api/client'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 
 const router = useRouter()
 
@@ -18,7 +19,48 @@ const searchQuery = ref('')
 const autoRefresh = ref<'10' | '30' | 'off'>('30')
 
 const pickerOpen = ref(false)
+const workflowMenuId = ref('')
+const adding = ref(false)
+const editId = ref('')
+const draftId = ref('')
+const draftSteps = ref<(EditableStep & { key: number })[]>([])
+const providers = ref<string[]>([])
+const editReady = ref(false)
+let nextStepKey = 0
+
+const editYaml = computed(() => {
+  const lines = ['version: 1', `id: ${JSON.stringify(draftId.value.trim())}`, 'steps:']
+  for (const step of draftSteps.value) {
+    lines.push(
+      `  - id: ${JSON.stringify(step.id.trim())}`,
+      `    provider: ${JSON.stringify(step.provider)}`,
+      `    prompt: ${JSON.stringify(step.prompt)}`,
+    )
+    if (step.responseStructure?.trim()) {
+      lines.push(`    response_structure: ${JSON.stringify(step.responseStructure)}`)
+    }
+    if (step.timeout?.trim()) lines.push(`    timeout: ${JSON.stringify(step.timeout.trim())}`)
+  }
+  return lines.join('\n') + '\n'
+})
+
+function appendStep() {
+  draftSteps.value.push({ key: nextStepKey++, id: '', provider: '', prompt: '', timeout: '' })
+}
+
+function moveStep(index: number, destination: number) {
+  const step = draftSteps.value[index]
+  if (!step || destination < 0 || destination >= draftSteps.value.length) return
+  draftSteps.value.splice(index, 1)
+  draftSteps.value.splice(destination, 0, step)
+}
+const editError = ref('')
+const editLoading = ref(false)
+const editSaving = ref(false)
 const openMenuRunId = ref('')
+const deleteTargetId = ref('')
+const deleting = ref(false)
+const deleteError = ref('')
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 
 const workflowMap = computed(() => {
@@ -94,6 +136,9 @@ function onDocumentClick(event: MouseEvent) {
   if (pickerOpen.value && !target?.closest('.run-cta-wrap')) {
     pickerOpen.value = false
   }
+  if (workflowMenuId.value && !target?.closest('.workflow-menu-wrap')) {
+    workflowMenuId.value = ''
+  }
   if (openMenuRunId.value && !target?.closest('.row-menu-wrap')) {
     openMenuRunId.value = ''
   }
@@ -103,6 +148,7 @@ function onKeyDown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     pickerOpen.value = false
     openMenuRunId.value = ''
+    workflowMenuId.value = ''
   }
 }
 
@@ -120,22 +166,101 @@ onBeforeUnmount(() => {
 })
 
 function selectWorkflow(id: string) {
+  workflowMenuId.value = ''
   selectedWorkflowId.value = id
   pickerOpen.value = false
   openMenuRunId.value = ''
 }
 
-function handlePrimaryRunClick() {
-  if (workflows.value.length === 0) return
-  if (selectedWorkflow.value) {
-    router.push({ name: 'new-run', params: { id: selectedWorkflow.value.id } })
-    return
+async function addWorkflow() {
+  workflowMenuId.value = ''
+  pickerOpen.value = false
+  adding.value = true
+  editError.value = ''
+  draftId.value = ''
+  draftSteps.value = []
+  appendStep()
+  editReady.value = false
+  editLoading.value = true
+  try {
+    providers.value = (await api.info()).providers
+    editReady.value = true
+  } catch (e) {
+    editError.value = errorMessage(e)
+  } finally {
+    editLoading.value = false
   }
-  if (workflows.value.length === 1) {
-    router.push({ name: 'new-run', params: { id: workflows.value[0]!.id } })
-    return
+}
+
+async function editWorkflow(id: string) {
+  workflowMenuId.value = ''
+  pickerOpen.value = false
+  editId.value = id
+  draftId.value = id
+  editReady.value = false
+  editError.value = ''
+  editLoading.value = true
+  try {
+    const [definition, info] = await Promise.all([api.workflowDefinition(id), api.info()])
+    draftSteps.value = definition.steps.map((step) => ({ ...step, key: nextStepKey++ }))
+    providers.value = info.providers
+    editReady.value = true
+  } catch (e) {
+    editError.value = errorMessage(e)
+  } finally {
+    editLoading.value = false
   }
-  pickerOpen.value = !pickerOpen.value
+}
+
+async function saveWorkflow() {
+  if (editLoading.value || editSaving.value || !editReady.value) return
+  editSaving.value = true
+  editError.value = ''
+  try {
+    if (adding.value) {
+      const created = await api.createWorkflow(editYaml.value)
+      workflows.value = [...workflows.value, created].sort((a, b) => a.id.localeCompare(b.id))
+      selectWorkflow(created.id)
+      adding.value = false
+    } else {
+      const updated = await api.updateWorkflow(editId.value, editYaml.value)
+      workflows.value = workflows.value.map((workflow) => workflow.id === updated.id ? updated : workflow)
+    }
+    editId.value = ''
+  } catch (e) {
+    editError.value = errorMessage(e)
+  } finally {
+    editSaving.value = false
+  }
+}
+
+function askDeleteWorkflow(id: string) {
+  workflowMenuId.value = ''
+  pickerOpen.value = false
+  deleteError.value = ''
+  deleteTargetId.value = id
+}
+
+function cancelDeleteWorkflow() {
+  if (deleting.value) return
+  deleteTargetId.value = ''
+}
+
+async function confirmDeleteWorkflow() {
+  const id = deleteTargetId.value
+  if (!id || deleting.value) return
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await api.deleteWorkflow(id)
+    workflows.value = workflows.value.filter((workflow) => workflow.id !== id)
+    if (selectedWorkflowId.value === id) selectWorkflow('')
+    deleteTargetId.value = ''
+  } catch (e) {
+    deleteError.value = errorMessage(e)
+  } finally {
+    deleting.value = false
+  }
 }
 
 function goToNewRun(workflowId: string) {
@@ -208,7 +333,7 @@ function formatRelative(value: string): string {
   <Teleport to="#topbar-title">
     <div class="topbar-slot">
       <span class="topbar-heading">Workflows</span>
-      <span v-if="activeRunCount > 0" class="live-pill">
+      <span v-if="selectedWorkflow && activeRunCount > 0" class="live-pill">
         <span class="live-dot" aria-hidden="true"></span>
         {{ activeRunCount }} active
       </span>
@@ -230,7 +355,7 @@ function formatRelative(value: string): string {
           </svg>
           <span class="truncate">All workflows</span>
         </span>
-        <span class="rail-count">{{ runs.length }}</span>
+        <span class="rail-count">{{ workflows.length }}</span>
       </button>
 
       <div class="rail-section">
@@ -254,7 +379,7 @@ function formatRelative(value: string): string {
             @click="selectWorkflow(wf.id)"
           >
             <span class="truncate">{{ wf.id }}</span>
-            <span v-if="runCountByWorkflow.get(wf.id)" class="rail-subcount">
+            <span v-if="selectedWorkflow && runCountByWorkflow.get(wf.id)" class="rail-subcount">
               {{ runCountByWorkflow.get(wf.id) }}
             </span>
           </button>
@@ -278,7 +403,7 @@ function formatRelative(value: string): string {
             >
               <option value="">All workflows ({{ runs.length }})</option>
               <option v-for="wf in workflows" :key="wf.id" :value="wf.id">
-                {{ wf.id }} ({{ runCountByWorkflow.get(wf.id) ?? 0 }})
+                {{ wf.id }}
               </option>
             </select>
           </div>
@@ -295,27 +420,30 @@ function formatRelative(value: string): string {
                   {{ selectedWorkflow.steps.length }} sequential step{{ selectedWorkflow.steps.length === 1 ? '' : 's' }}
                 </template>
                 <template v-else-if="workflows.length === 0">
-                  Add a YAML definition to your workflows directory and restart the app.
+                  Add a workflow to get started.
                 </template>
                 <template v-else>
-                  Showing runs from all {{ workflows.length }} workflow{{ workflows.length === 1 ? '' : 's' }}
+                  {{ workflows.length }} workflow{{ workflows.length === 1 ? '' : 's' }}
                 </template>
               </p>
             </div>
 
-            <div class="run-cta-wrap">
+            <div class="workflow-commands">
+              <button type="button" class="primary-cta" :disabled="adding || !!editId"
+                @click="addWorkflow">Add workflow</button>
+            <div v-if="selectedWorkflow" class="run-cta-wrap">
               <button
                 type="button"
                 class="primary-cta"
-                :disabled="workflows.length === 0"
-                @click="handlePrimaryRunClick"
+                :aria-expanded="pickerOpen"
+                :disabled="workflows.length === 0 || adding || !!editId"
+                @click="pickerOpen = !pickerOpen"
               >
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                   <path d="M8 5.14v14l11-7-11-7Z" />
                 </svg>
-                <span>{{ selectedWorkflow ? `Run ${selectedWorkflow.id}` : 'Run workflow' }}</span>
+                <span>New Run</span>
                 <svg
-                  v-if="!selectedWorkflow && workflows.length > 1"
                   class="caret"
                   viewBox="0 0 24 24"
                   fill="none"
@@ -329,22 +457,79 @@ function formatRelative(value: string): string {
                 </svg>
               </button>
 
-              <div v-if="pickerOpen" class="dropdown-menu picker-menu" role="menu">
-                <div class="dropdown-header">Choose workflow to run</div>
-                <button
-                  v-for="wf in workflows"
-                  :key="wf.id"
-                  type="button"
-                  class="dropdown-item"
-                  role="menuitem"
-                  @click="goToNewRun(wf.id)"
-                >
-                  <span class="truncate">{{ wf.id }}</span>
-                  <span class="dropdown-meta">{{ wf.steps.length }} steps</span>
-                </button>
+              <div v-if="pickerOpen" class="dropdown-menu picker-menu">
+                <div class="dropdown-header">{{ selectedWorkflow.id }}</div>
+                <button type="button" class="dropdown-item" @click="goToNewRun(selectedWorkflow.id)">New Run</button>
+                <button type="button" class="dropdown-item" @click="editWorkflow(selectedWorkflow.id)">Edit</button>
+                <button type="button" class="dropdown-item danger"
+                  @click="askDeleteWorkflow(selectedWorkflow.id)">Delete</button>
               </div>
             </div>
+            </div>
           </header>
+
+          <article v-if="adding || editId">
+            <h2>{{ adding ? 'Add workflow' : `Edit ${editId}` }}</h2>
+            <form @submit.prevent="saveWorkflow">
+              <p v-if="editLoading" aria-busy="true">Loading workflow…</p>
+              <fieldset v-else-if="editReady" :disabled="editSaving">
+                <label>
+                  Workflow ID
+                  <input v-model="draftId" :readonly="!adding" required pattern="[A-Za-z0-9_\-]+" />
+                </label>
+                <p class="pane-subtitle" v-pre>
+                  Use <code>{{ input.brief }}</code> for the run brief and
+                  <code>{{ steps.step-id.output }}</code> for an earlier step’s output.
+                </p>
+                <fieldset v-for="(step, index) in draftSteps" :key="step.key" class="step-form">
+                  <legend>Step {{ index + 1 }}</legend>
+                  <div class="grid">
+                    <label>Step ID
+                      <input v-model="step.id" required pattern="[A-Za-z0-9_\-]+" />
+                    </label>
+                    <label>Provider
+                      <select v-model="step.provider" required>
+                        <option disabled value="">Select a provider</option>
+                        <option v-if="step.provider && !providers.includes(step.provider)" :value="step.provider">
+                          {{ step.provider }}
+                        </option>
+                        <option v-for="provider in providers" :key="provider" :value="provider">{{ provider }}</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label>Prompt
+                    <textarea v-model="step.prompt" rows="4" required></textarea>
+                  </label>
+                  <label>Response structure (optional)
+                    <textarea v-model="step.responseStructure" rows="3"
+                      placeholder='Example: Return a JSON object with "summary" and "next_steps".'></textarea>
+                  </label>
+                  <label>Timeout (optional)
+                    <input v-model="step.timeout" placeholder="2m" />
+                  </label>
+                  <div class="workflow-commands">
+                    <button type="button" class="secondary outline" :disabled="index === 0"
+                      @click="moveStep(index, index - 1)">Move up</button>
+                    <button type="button" class="secondary outline" :disabled="index === draftSteps.length - 1"
+                      @click="moveStep(index, index + 1)">Move down</button>
+                    <button type="button" class="secondary outline" :disabled="draftSteps.length === 1"
+                      @click="draftSteps.splice(index, 1)">Remove step</button>
+                  </div>
+                </fieldset>
+                <button type="button" class="secondary outline" :disabled="draftSteps.length >= 100"
+                  @click="appendStep">Add step</button>
+                <details>
+                  <summary>View YAML</summary>
+                  <pre><code>{{ editYaml }}</code></pre>
+                </details>
+              </fieldset>
+              <p v-if="editError" role="alert" class="alert-box">{{ editError }}</p>
+              <button type="button" class="secondary outline" :disabled="editLoading || editSaving"
+                @click="editId = ''; adding = false">Cancel</button>
+              <button type="submit" :disabled="editLoading || editSaving || !editReady"
+                :aria-busy="editSaving">Save workflow</button>
+            </form>
+          </article>
 
           <!-- Selected Workflow Pipeline Banner -->
           <div v-if="selectedWorkflow" class="pipeline-banner" aria-label="Workflow steps">
@@ -361,6 +546,32 @@ function formatRelative(value: string): string {
             </div>
           </div>
 
+          <ul v-if="!selectedWorkflow && workflows.length" class="workflow-list" aria-label="Manage workflows">
+            <li v-for="workflow in workflows" :key="workflow.id">
+              <div>
+                <button type="button" class="workflow-name" @click="selectWorkflow(workflow.id)">
+                  {{ workflow.id }}
+                </button>
+                <p class="pane-subtitle">{{ pipelineSummary(workflow.id) }}</p>
+              </div>
+              <div class="workflow-menu-wrap">
+                <button type="button" class="secondary outline"
+                  :aria-label="'Actions for ' + workflow.id"
+                  :aria-expanded="workflowMenuId === workflow.id"
+                  :disabled="adding || !!editId"
+                  @click="workflowMenuId = workflowMenuId === workflow.id ? '' : workflow.id">
+                  <span aria-hidden="true">⋮</span>
+                </button>
+                <div v-if="workflowMenuId === workflow.id" class="dropdown-menu row-menu">
+                  <button type="button" class="dropdown-item" @click="editWorkflow(workflow.id)">Edit</button>
+                  <button type="button" class="dropdown-item danger"
+                    @click="askDeleteWorkflow(workflow.id)">Delete</button>
+                </div>
+              </div>
+            </li>
+          </ul>
+
+          <template v-if="selectedWorkflow">
           <div v-if="actionError" role="alert" class="alert-box">{{ actionError }}</div>
 
           <!-- Search bar -->
@@ -598,13 +809,79 @@ function formatRelative(value: string): string {
               </div>
             </div>
           </section>
+          </template>
         </template>
       </div>
     </div>
   </div>
+
+  <ConfirmDialog
+    :open="!!deleteTargetId"
+    title="Delete workflow?"
+    :message="`Delete &quot;${deleteTargetId}&quot;? Past runs are kept.`"
+    confirm-label="Yes, delete"
+    cancel-label="No"
+    danger
+    :busy="deleting"
+    :error="deleteError"
+    @confirm="confirmDeleteWorkflow"
+    @cancel="cancelDeleteWorkflow"
+  />
 </template>
 
 <style scoped>
+.workflow-menu-wrap {
+  position: relative;
+}
+
+.workflow-list {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 0.75rem;
+}
+
+.workflow-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.workflow-list li + li {
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+.workflow-list button,
+.workflow-list p {
+  margin: 0;
+}
+
+.workflow-name {
+  background: transparent;
+  border: 0;
+  color: var(--app-text);
+  padding: 0;
+  text-align: left;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.workflow-commands {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.step-form {
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+
 /* Topbar slot */
 .topbar-slot {
   display: flex;

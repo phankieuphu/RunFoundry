@@ -38,12 +38,19 @@ func read(files fs.FS, path string) (entity.Definition, error) {
 		return definition, err
 	}
 	defer file.Close()
-	const limit = 1 << 20
+	const limit = MaxBytes
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return definition, err
 	}
-	if len(data) > limit {
+	return Decode(data)
+}
+
+const MaxBytes = 1 << 20
+
+func Decode(data []byte) (entity.Definition, error) {
+	var definition entity.Definition
+	if len(data) > MaxBytes {
 		return definition, fmt.Errorf("workflow file exceeds 1 MiB")
 	}
 	decoder := yamlv3.NewDecoder(bytes.NewReader(data))
@@ -56,4 +63,8 @@ func read(files fs.FS, path string) (entity.Definition, error) {
 		return definition, fmt.Errorf("workflow file must contain exactly one YAML document")
 	}
 	return definition, nil
+}
+
+func Encode(definition entity.Definition) ([]byte, error) {
+	return yamlv3.Marshal(definition)
 }

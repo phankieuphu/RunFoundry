@@ -9,10 +9,11 @@ type Definition struct {
 
 // Step sends one rendered prompt to one provider.
 type Step struct {
-	ID       string
-	Provider string
-	Prompt   string
-	Timeout  string
+	ID                string
+	Provider          string
+	Prompt            string
+	Timeout           string
+	ResponseStructure string `yaml:"response_structure,omitempty"`
 }
 
 // MaxPromptBytes bounds a brief and every rendered prompt.

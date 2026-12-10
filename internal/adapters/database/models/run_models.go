@@ -20,10 +20,11 @@ type Definition struct {
 }
 
 type Step struct {
-	ID       string
-	Provider string
-	Prompt   string
-	Timeout  string
+	ID                string
+	Provider          string
+	Prompt            string
+	Timeout           string
+	ResponseStructure string `json:",omitempty"`
 }
 
 type Attempt struct {
