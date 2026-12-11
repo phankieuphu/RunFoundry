@@ -212,3 +212,27 @@ func TestChatPromptTruncatesOldestTurns(t *testing.T) {
 		t.Fatalf("prompt not truncated as expected: %d bytes", len(prompt))
 	}
 }
+
+func TestWorkflowDraftFollowUpAppearsInSameHistoryEntry(t *testing.T) {
+	repo := &memoryChats{chats: make(map[string]entity.Chat)}
+	service, err := NewChatService(NewRunner(nil), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := service.RecordExchange("", "agent", "First idea", "First draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextID, err := service.RecordExchange(id, "agent", "Revise step two", "Revised draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := service.List()
+	if err != nil || len(history) != 1 || nextID != id || history[0].Title != "First idea" {
+		t.Fatalf("history = %+v, err = %v", history, err)
+	}
+	chat, err := service.Get(id)
+	if err != nil || len(chat.Messages) != 4 || chat.Messages[3].Content != "Revised draft" {
+		t.Fatalf("chat = %+v, err = %v", chat, err)
+	}
+}

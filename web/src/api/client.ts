@@ -12,17 +12,150 @@ export interface Step {
   id: string
   provider: string
   timeout?: string
+  /**
+   * IDs of the steps this one waits for. A step without explicit needs waits
+   * for the step before it, and the server spells that out here.
+   */
+  needs: string[]
+  /** GitHub step (provider "github"): the action it runs. */
+  action?: GitHubAction | string
+  /** GitHub step: its own repository ("owner/name"); otherwise the run's. */
+  repo?: string
+  /**
+   * read_pull_request: a fixed pull request; otherwise asked when the run starts.
+   * close_issue / close_pull_request: the issue or pull request to close.
+   */
+  number?: number
+  /** create_issue / create_pull_request: templates like a prompt. */
+  title?: string
+  body?: string
+  labels?: string[]
+  /** create_pull_request: pushed branch to merge from, and target branch (default branch when empty). */
+  head?: string
+  base?: string
+  draft?: boolean
+  /** close_issue: "completed" (the default) or "not planned". */
+  reason?: CloseReason
+  /** Jira step (provider "jira"), create_issue: its own project key; otherwise the run's. */
+  project?: string
+  /** Jira step, read_issue / add_comment: a fixed issue key; otherwise asked when the run starts. */
+  issue?: string
+  /** Jira step, create_issue: the issue type; empty is Task. */
+  issueType?: string
+  /** Run workflow step: the saved workflow it runs. */
+  uses?: string
+  /** Run workflow step: the brief it gives that workflow; empty passes the parent's brief. */
+  brief?: string
+  /** In a run: the Run workflow step this step belongs to. Its ID is "<group>/<id>". */
+  group?: string
+}
+
+/** Provider of steps that run a GitHub action with the GitHub CLI instead of an AI. */
+export const GITHUB = 'github'
+
+export type GitHubAction =
+  | 'read_pull_request'
+  | 'create_issue'
+  | 'create_pull_request'
+  | 'close_issue'
+  | 'close_pull_request'
+
+export type CloseReason = 'completed' | 'not planned'
+
+/** GitHub actions in editor order. None merges or deletes. */
+export const GITHUB_ACTIONS: { id: GitHubAction; label: string; short: string; writes: boolean }[] = [
+  { id: 'read_pull_request', label: 'Read pull request', short: 'Read PR', writes: false },
+  { id: 'create_issue', label: 'Create issue', short: 'Create issue', writes: true },
+  { id: 'create_pull_request', label: 'Create pull request', short: 'Create PR', writes: true },
+  { id: 'close_issue', label: 'Close issue', short: 'Close issue', writes: true },
+  { id: 'close_pull_request', label: 'Close pull request', short: 'Close PR', writes: true },
+]
+
+/** True for a GitHub action that closes an issue or pull request by number. */
+export function closesOnGitHub(action: string | undefined): boolean {
+  return action === 'close_issue' || action === 'close_pull_request'
+}
+
+export function isGitHubStep(step: Step): boolean {
+  return step.provider === GITHUB
+}
+
+/** Short label of a GitHub step's action, e.g. "Read PR". */
+export function githubActionLabel(step: Pick<Step, 'action'>): string {
+  return GITHUB_ACTIONS.find((action) => action.id === step.action)?.short ?? step.action ?? 'GitHub'
+}
+
+/** True for GitHub steps that create something on GitHub. */
+export function writesToGitHub(step: Step): boolean {
+  return isGitHubStep(step) && !!GITHUB_ACTIONS.find((action) => action.id === step.action)?.writes
+}
+
+/** True for a read_pull_request step whose number is asked when the run starts. */
+export function asksForPullRequest(step: Step): boolean {
+  return isGitHubStep(step) && step.action === 'read_pull_request' && !step.number
+}
+
+/** Provider of steps that read or write Jira through its REST API instead of an AI. */
+export const JIRA = 'jira'
+
+export type JiraAction = 'read_issue' | 'create_issue' | 'add_comment'
+
+/** Jira actions in editor order. None transitions, edits or deletes. */
+export const JIRA_ACTIONS: { id: JiraAction; label: string; short: string; writes: boolean }[] = [
+  { id: 'read_issue', label: 'Read issue', short: 'Read issue', writes: false },
+  { id: 'create_issue', label: 'Create issue', short: 'Create issue', writes: true },
+  { id: 'add_comment', label: 'Add comment', short: 'Comment', writes: true },
+]
+
+export function isJiraStep(step: Pick<Step, 'provider'>): boolean {
+  return step.provider === JIRA
+}
+
+/** Short label of a Jira step's action, e.g. "Read issue". */
+export function jiraActionLabel(step: Pick<Step, 'action'>): string {
+  return JIRA_ACTIONS.find((action) => action.id === step.action)?.short ?? step.action ?? 'Jira'
+}
+
+/** True for Jira steps that create something in Jira. */
+export function writesToJira(step: Step): boolean {
+  return isJiraStep(step) && !!JIRA_ACTIONS.find((action) => action.id === step.action)?.writes
+}
+
+/** True for a Jira step whose issue key is asked when the run starts. */
+export function asksForJiraIssue(step: Step): boolean {
+  return isJiraStep(step) && (step.action === 'read_issue' || step.action === 'add_comment') && !step.issue
+}
+
+/** True for a Jira create_issue step without a project of its own. */
+export function needsJiraProject(step: Step): boolean {
+  return isJiraStep(step) && step.action === 'create_issue' && !step.project
 }
 
 export interface EditableStep extends Step {
   prompt: string
   responseStructure?: string
+  /** True when the step omits needs in YAML and so follows the step before it. */
+  sequential?: boolean
+}
+
+export interface WorkflowDraft {
+  chatId: string
+  id: string
+  yaml: string
+  steps: EditableStep[]
 }
 
 export interface Workflow {
   id: string
   version: number
   steps: Step[]
+  /** Steps a run executes, with Run workflow steps expanded; absent when the same as steps. */
+  runSteps?: Step[]
+}
+
+/** The steps a run of workflow executes, including those of workflows it runs. */
+export function runStepsOf(workflow: Workflow): Step[] {
+  return workflow.runSteps ?? workflow.steps
 }
 
 export interface RunSummary {
@@ -32,17 +165,41 @@ export interface RunSummary {
   created: string
 }
 
+export interface LogEntry {
+  time: string
+  level: 'info' | 'warn' | 'error' | string
+  message: string
+}
+
 export interface Attempt {
   step: number
   state: RunState
   output: string
   error: string
+  startedAt?: string
+  finishedAt?: string
+  durationMs?: number
+  logs?: LogEntry[]
 }
 
 export interface Run extends RunSummary {
   brief: string
+  /** Local folder every step ran in, when one was chosen. */
+  workspace?: string
+  /** GitHub repository chosen for the run's GitHub steps. */
+  githubRepo?: string
+  /** Pull request numbers given at start, by GitHub step ID. */
+  pullRequests?: Record<string, number>
+  /** Jira project key chosen for the run's Jira steps that create issues. */
+  jiraProject?: string
+  /** Jira issue keys given at start, by Jira step ID. */
+  jiraIssues?: Record<string, string>
   steps: Step[]
   attempts: Attempt[]
+  /** Step IDs that cannot start because a step they need stopped without succeeding. */
+  blocked: string[]
+  /** Step IDs whose partial output Continue can pick up. */
+  continuable: string[]
 }
 
 export interface ChatSummary {
@@ -67,6 +224,17 @@ export interface Chat extends ChatSummary {
   messages: Message[]
 }
 
+export interface FolderList {
+  /** Absolute path of the listed folder. */
+  path: string
+  /** Folder one level up; absent at the root. */
+  parent?: string
+  home: string
+  folders: { name: string; path: string }[]
+  /** True when the folder had too many subfolders to list them all. */
+  truncated?: boolean
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -76,7 +244,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> {
+async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -102,30 +270,136 @@ export const api = {
   workflows: () => request<Workflow[]>('GET', '/workflows'),
   workflow: (id: string) => request<Workflow>('GET', `/workflows/${encodeURIComponent(id)}`),
   createWorkflow: (yaml: string) => request<Workflow>('POST', '/workflows', { yaml }),
+  draftWorkflow: (description: string, provider: string, currentYaml?: string, chatId?: string) =>
+    request<WorkflowDraft>('POST', '/workflows/draft', { description, provider, currentYaml, chatId }),
   workflowDefinition: (id: string) =>
     request<{ yaml: string; steps: EditableStep[] }>('GET', `/workflows/${encodeURIComponent(id)}/definition`),
   updateWorkflow: (id: string, yaml: string) =>
     request<Workflow>('PUT', `/workflows/${encodeURIComponent(id)}/definition`, { yaml }),
-  // MOCK: there is no DELETE /api/workflows/{id} endpoint yet. Replace with
-  // request<void>('DELETE', `/workflows/${encodeURIComponent(id)}`) once it exists.
-  deleteWorkflow: async (id: string): Promise<void> => {
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    console.info(`[mock] deleteWorkflow(${id})`)
-  },
+  deleteWorkflow: (id: string) => request<void>('DELETE', `/workflows/${encodeURIComponent(id)}`),
   runs: () => request<RunSummary[]>('GET', '/runs'),
   run: (id: string) => request<Run>('GET', `/runs/${encodeURIComponent(id)}`),
-  startRun: (workflow: string, inputs: Record<string, string>) =>
-    request<{ id: string }>('POST', '/runs', { workflow, inputs }),
+  /** workspace is an optional absolute folder path that every step runs in. */
+  startRun: (workflow: string, inputs: Record<string, string>, workspace?: string, github?: RunGitHub, jira?: RunJira) =>
+    request<{ id: string }>('POST', '/runs', {
+      workflow,
+      inputs,
+      workspace: workspace || undefined,
+      githubRepo: github?.repo || undefined,
+      pullRequests: github?.pullRequests && Object.keys(github.pullRequests).length ? github.pullRequests : undefined,
+      jiraProject: jira?.project || undefined,
+      jiraIssues: jira?.issues && Object.keys(jira.issues).length ? jira.issues : undefined,
+    }),
+  /** The Jira user the app's credentials belong to. Fails with 503 when Jira is not connected. */
+  jiraAccount: () => request<{ name: string; site: string }>('GET', '/jira/account'),
+  /** Projects the Jira user can see, sorted by key. */
+  jiraProjects: () => request<{ key: string; name: string }[]>('GET', '/jira/projects'),
+  /** The signed-in GitHub CLI user. Fails with 503 when gh is missing or signed out. */
+  githubAccount: () => request<{ login: string }>('GET', '/github/account'),
+  /** The signed-in user, then their organizations. */
+  githubOwners: () => request<string[]>('GET', '/github/owners'),
+  githubRepos: (owner: string, query: string, page: number) =>
+    request<RepositoryPage>(
+      'GET',
+      `/github/repos?${new URLSearchParams({ owner, q: query, page: String(page) }).toString()}`,
+    ),
+  /** Open pull requests of repo, to suggest a number. */
+  githubPulls: (repo: string) =>
+    request<PullRequestSummary[]>('GET', `/github/pulls?repo=${encodeURIComponent(repo)}`),
+  /** Subfolders of path (the home folder by default), for the workspace picker. */
+  folders: (path?: string) =>
+    request<FolderList>('GET', `/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   cancelRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/cancel`),
   retryRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/retry`),
+  /**
+   * Finish a stopped step from its partial output instead of starting it over.
+   * Without step, every step with partial output continues.
+   */
+  continueRun: (id: string, step?: string) =>
+    request<void>(
+      'POST',
+      `/runs/${encodeURIComponent(id)}/continue${step ? `?step=${encodeURIComponent(step)}` : ''}`,
+    ),
+  watchRun: (id: string, handlers: WatchHandlers<Run>) => watch(`/runs/${encodeURIComponent(id)}/events`, handlers),
   exportUrl: (id: string) => `/api/runs/${encodeURIComponent(id)}/export`,
   chats: () => request<ChatSummary[]>('GET', '/chats'),
   chat: (id: string) => request<Chat>('GET', `/chats/${encodeURIComponent(id)}`),
+  watchChat: (id: string, handlers: WatchHandlers<Chat>) => watch(`/chats/${encodeURIComponent(id)}/events`, handlers),
   createChat: (provider: string, content: string) =>
     request<{ id: string }>('POST', '/chats', { provider, content }),
   sendMessage: (id: string, content: string) =>
     request<void>('POST', `/chats/${encodeURIComponent(id)}/messages`, { content }),
   cancelReply: (id: string) => request<void>('POST', `/chats/${encodeURIComponent(id)}/cancel`),
+}
+
+export interface RunJira {
+  /** Project key for Jira steps that create issues without a project of their own. */
+  project?: string
+  /** Issue keys by Jira step ID. */
+  issues?: Record<string, string>
+}
+
+export interface RunGitHub {
+  /** "owner/name" for GitHub steps without a repository of their own. */
+  repo?: string
+  /** Pull request numbers by GitHub step ID. */
+  pullRequests?: Record<string, number>
+}
+
+export interface Repository {
+  fullName: string
+  description: string
+  private: boolean
+  updated: string
+}
+
+export interface RepositoryPage {
+  repositories: Repository[]
+  /** Repositories matching the search, across all pages. */
+  total: number
+  page: number
+  pageSize: number
+}
+
+export interface PullRequestSummary {
+  number: number
+  title: string
+  author: string
+  draft: boolean
+  updated: string
+}
+
+export interface WatchHandlers<T> {
+  /** The full item: sent first, and again after every change. */
+  snapshot: (value: T) => void
+  /**
+   * New text for an item being generated: for a run, the running attempt at
+   * index attempt (parallel steps stream at once); for a chat, the pending reply.
+   */
+  text: (text: string, attempt?: number) => void
+  /** The stream is gone for good (for example an old server); poll instead. */
+  failed: () => void
+}
+
+/**
+ * Follows a server-sent event stream. EventSource reconnects by itself after
+ * a dropped connection and the server starts again with a snapshot. Returns a
+ * function that closes the stream.
+ */
+function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
+  const source = new EventSource(`/api${path}`)
+  source.addEventListener('snapshot', (event) => {
+    handlers.snapshot(JSON.parse((event as MessageEvent<string>).data) as T)
+  })
+  source.addEventListener('text', (event) => {
+    const data = JSON.parse((event as MessageEvent<string>).data) as { text: string; attempt?: number }
+    handlers.text(data.text, data.attempt)
+  })
+  source.addEventListener('error', () => {
+    // CLOSED means the browser gave up (an HTTP error, not a dropped connection).
+    if (source.readyState === EventSource.CLOSED) handlers.failed()
+  })
+  return () => source.close()
 }
 
 export function errorMessage(error: unknown): string {

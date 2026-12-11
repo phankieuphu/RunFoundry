@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"ai-workflow-runner/config"
 	"ai-workflow-runner/internal/adapters/aiprovider"
 	database_provider "ai-workflow-runner/internal/adapters/database/provider"
+	"ai-workflow-runner/internal/adapters/github"
 	apphttp "ai-workflow-runner/internal/adapters/http"
 	"ai-workflow-runner/internal/adapters/http/handler"
+	"ai-workflow-runner/internal/adapters/jira"
 	"ai-workflow-runner/internal/adapters/repository"
 	"ai-workflow-runner/internal/adapters/yaml"
 	"ai-workflow-runner/internal/domain/entity"
@@ -43,11 +46,10 @@ func Run(ctx context.Context, cfg config.Config, stdin io.Reader, stdout io.Writ
 }
 
 func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
-	definitions, err := loadDefinitions(cfg.WorkflowsDir)
+	base, err := workflowBase(cfg.WorkflowsDir)
 	if err != nil {
 		return err
 	}
-
 	editsDir := filepath.Join(cfg.WorkflowsDir, ".edits")
 	if cfg.WorkflowsDir == "" {
 		configDir, err := os.UserConfigDir()
@@ -55,13 +57,6 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 			return err
 		}
 		editsDir = filepath.Join(configDir, "ai-workflow-runner", "workflow-edits")
-	}
-	edits, err := yaml.Load(os.DirFS(editsDir))
-	if err != nil {
-		return err
-	}
-	for id, definition := range edits {
-		definitions[id] = definition
 	}
 
 	// database
@@ -73,17 +68,34 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// repository & service
 	runRepository := repository.NewRunRepository(database.DB)
-	runService, err := services.NewRunService(services.NewRunner(providers(cfg.Live)), runRepository)
+	runner := services.NewRunner(providers(cfg.Live))
+	// GitHub steps and the picker use the signed-in gh CLI. Demo mode reads
+	// from GitHub but creates no issues or pull requests.
+	var gh ports.GitHub = github.New()
+	if !cfg.Live {
+		gh = github.DryRun{GitHub: gh}
+	}
+	// Run workflow steps find the workflows they run in the catalog, which is
+	// created below; runs start only after it exists.
+	// Jira steps and the run form use JIRA_URL, JIRA_EMAIL and JIRA_API_TOKEN.
+	// Demo mode reads from Jira but creates no issues or comments.
+	var jiraClient ports.Jira = jira.FromEnv()
+	if !cfg.Live {
+		jiraClient = jira.DryRun{Jira: jiraClient}
+	}
+	var workflowService *services.WorkflowService
+	runService, err := services.NewRunService(runner, runRepository, slog.Default(),
+		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
+		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, runService.Close()) }()
-	for _, definition := range definitions {
-		if err := runService.Validate(definition); err != nil {
-			return fmt.Errorf("workflow %q: %w", definition.ID, err)
-		}
+	workflowService, err = services.NewWorkflowService(yaml.NewRepository(base, editsDir), runService.ValidateWith)
+	if err != nil {
+		return err
 	}
-	chatService, err := services.NewChatService(services.NewRunner(providers(cfg.Live)), repository.NewChatRepository(database.DB))
+	chatService, err := services.NewChatService(runner, repository.NewChatRepository(database.DB))
 	if err != nil {
 		return err
 	}
@@ -91,9 +103,7 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// HTTP server
 	httpServer, err := apphttp.NewServer(cfg.Port, handler.Options{
-		Runs: runService, Definitions: definitions, SaveWorkflowEdit: func(id string, data []byte) error {
-			return yaml.SaveEdit(editsDir, id, data)
-		}, Chats: chatService, Live: cfg.Live, UI: web.Dist(),
+		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, GitHub: gh, Jira: jiraClient, Live: cfg.Live, UI: web.Dist(),
 	})
 	if err != nil {
 		return err
@@ -116,15 +126,17 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	}
 }
 
-func loadDefinitions(directory string) (map[string]entity.Definition, error) {
-	var files fs.FS = workflows.Bundled
-	if directory != "" {
-		files = os.DirFS(directory)
-		if _, err := fs.ReadDir(files, "."); err != nil {
-			return nil, err
-		}
+// workflowBase returns the read-only workflows: the -workflows directory when
+// set, otherwise the bundled ones.
+func workflowBase(directory string) (fs.FS, error) {
+	if directory == "" {
+		return workflows.Bundled, nil
 	}
-	return yaml.Load(files)
+	files := os.DirFS(directory)
+	if _, err := fs.ReadDir(files, "."); err != nil {
+		return nil, err
+	}
+	return files, nil
 }
 
 // defaultDatabaseURL is used when neither -db nor DATABASE_URL is set.

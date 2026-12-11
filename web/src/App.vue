@@ -1,11 +1,58 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, type ChatSummary } from './api/client'
+import { api, type RunSummary } from './api/client'
+import ProviderIcon from './components/ProviderIcon.vue'
+import SettingsDialog from './components/SettingsDialog.vue'
 import { recentChats, recentChatsError, recentChatsLoaded, refreshChats } from './stores/chats'
 
 const route = useRoute()
 const live = ref<boolean | null>(null)
+const settingsOpen = ref(false)
+
+// Theme preference: persisted in localStorage, defaults to OS color scheme.
+const THEME_KEY = 'ai-workflow-runner-theme'
+const darkQuery = window.matchMedia('(prefers-color-scheme: dark)')
+const theme = ref<'light' | 'dark'>(readInitialTheme())
+
+function readInitialTheme(): 'light' | 'dark' {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+  return darkQuery.matches ? 'dark' : 'light'
+}
+
+function applyTheme(next: 'light' | 'dark', persist = false) {
+  theme.value = next
+  document.documentElement.setAttribute('data-theme', next)
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_KEY, next)
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+}
+
+function setTheme(next: 'light' | 'dark') {
+  applyTheme(next, true)
+}
+
+function toggleTheme() {
+  setTheme(theme.value === 'dark' ? 'light' : 'dark')
+}
+
+function onSystemThemeChange(event: MediaQueryListEvent) {
+  try {
+    if (localStorage.getItem(THEME_KEY)) return
+  } catch {
+    // Ignore storage errors.
+  }
+  applyTheme(event.matches ? 'dark' : 'light', false)
+}
 
 // Below this width the sidebar overlays the page instead of sitting beside it.
 const mobileQuery = window.matchMedia('(max-width: 768px)')
@@ -18,7 +65,9 @@ function onMediaChange(event: MediaQueryListEvent) {
 }
 
 onMounted(async () => {
+  applyTheme(theme.value)
   mobileQuery.addEventListener('change', onMediaChange)
+  darkQuery.addEventListener('change', onSystemThemeChange)
   refreshChats()
   try {
     live.value = (await api.info()).live
@@ -26,7 +75,10 @@ onMounted(async () => {
     // The sidebar still works without the mode; each view reports API errors.
   }
 })
-onBeforeUnmount(() => mobileQuery.removeEventListener('change', onMediaChange))
+onBeforeUnmount(() => {
+  mobileQuery.removeEventListener('change', onMediaChange)
+  darkQuery.removeEventListener('change', onSystemThemeChange)
+})
 
 // On mobile, picking a chat or page closes the overlay.
 watch(
@@ -36,20 +88,44 @@ watch(
   },
 )
 
-const activeChatId = computed(() => (route.name === 'chat' ? String(route.params.id) : ''))
+const runs = ref<RunSummary[]>([])
+const runsError = ref(false)
+const runsLoaded = ref(false)
+watch(() => route.name === 'run' ? route.params.id : undefined, async (_, __, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const result = await api.runs()
+    if (current) {
+      runs.value = result
+      runsError.value = false
+    }
+  } catch {
+    if (current) runsError.value = true
+  } finally {
+    if (current) runsLoaded.value = true
+  }
+}, { immediate: true })
+
+const history = computed(() => [
+  ...recentChats.value.map(chat => ({ ...chat, kind: 'chat' as const })),
+  ...runs.value.map(run => ({
+    id: run.id, title: run.workflow, updated: run.created, provider: '', kind: 'run' as const,
+  })),
+].sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated)))
 
 // Groups the history like ChatGPT: Today, Yesterday, Previous 7 days, Older.
 const groupedChats = computed(() => {
   const startOfToday = new Date()
   startOfToday.setHours(0, 0, 0, 0)
   const day = 24 * 60 * 60 * 1000
-  const groups: { label: string; chats: ChatSummary[] }[] = [
+  const groups: { label: string; chats: typeof history.value }[] = [
     { label: 'Today', chats: [] },
     { label: 'Yesterday', chats: [] },
     { label: 'Previous 7 days', chats: [] },
     { label: 'Older', chats: [] },
   ]
-  for (const chat of recentChats.value) {
+  for (const chat of history.value) {
     const time = new Date(chat.updated).getTime()
     const index =
       time >= startOfToday.getTime()
@@ -67,13 +143,13 @@ const groupedChats = computed(() => {
 
 <template>
   <div :class="['shell', { 'sidebar-open': sidebarOpen, mobile: isMobile }]">
-    <aside class="sidebar" :aria-hidden="!sidebarOpen" :inert="!sidebarOpen">
+    <aside class="sidebar" data-testid="sidebar" :aria-hidden="!sidebarOpen" :inert="!sidebarOpen">
       <div class="sidebar-head">
-        <RouterLink to="/" class="brand">
-          <span class="logo" aria-hidden="true">✦</span>
+        <RouterLink to="/" class="brand" data-testid="brand-link">
+          <img class="logo" src="/favicon.svg" alt="" aria-hidden="true" width="24" height="24" />
           <span>Workflow Runner</span>
         </RouterLink>
-        <button class="icon-button" title="Close sidebar" aria-label="Close sidebar" @click="sidebarOpen = false">
+        <button class="icon-button" title="Close sidebar" aria-label="Close sidebar" data-testid="sidebar-close" @click="sidebarOpen = false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <rect x="3" y="4" width="18" height="16" rx="3" />
             <path d="M9 4v16" />
@@ -82,14 +158,14 @@ const groupedChats = computed(() => {
       </div>
 
       <nav class="sidebar-actions">
-        <RouterLink to="/" class="side-item" exact-active-class="active">
+        <RouterLink to="/" class="side-item" exact-active-class="active" data-testid="nav-new-chat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
           </svg>
           New chat
         </RouterLink>
-        <RouterLink to="/workflows" class="side-item" active-class="active">
+        <RouterLink to="/workflows" class="side-item" active-class="active" data-testid="nav-workflows">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="7" height="7" rx="1.5" />
             <rect x="14" y="14" width="7" height="7" rx="1.5" />
@@ -99,32 +175,73 @@ const groupedChats = computed(() => {
         </RouterLink>
       </nav>
 
-      <nav class="history" aria-label="Chat history">
-        <p v-if="recentChatsError" class="history-note">Could not load chats</p>
-        <p v-else-if="recentChatsLoaded && recentChats.length === 0" class="history-note">No chats yet</p>
+      <nav class="history" aria-label="Chat and workflow run history" data-testid="chat-history">
+        <p v-if="recentChatsError || runsError" class="history-note" data-testid="chat-history-error">Could not load all history</p>
+        <p v-else-if="recentChatsLoaded && runsLoaded && !history.length" class="history-note" data-testid="chat-history-empty">No chats or runs yet</p>
         <section v-for="group in groupedChats" :key="group.label">
           <h2 class="history-label">{{ group.label }}</h2>
           <RouterLink
             v-for="chat in group.chats"
-            :key="chat.id"
-            :to="{ name: 'chat', params: { id: chat.id } }"
-            :class="['side-item', 'chat-link', { active: chat.id === activeChatId }]"
-            :title="chat.title"
+            :key="chat.kind + chat.id"
+            :to="{ name: chat.kind, params: { id: chat.id } }"
+            :class="['side-item', 'chat-link', { active: route.name === chat.kind && route.params.id === chat.id }]"
+            :title="`${chat.title} (${chat.provider || 'Workflow run'})`"
+            :data-testid="`${chat.kind}-link-${chat.id}`"
           >
+            <small v-if="chat.kind === 'run'">Run</small>
+            <ProviderIcon v-else :provider="chat.provider" size="sm" />
             <span class="chat-title">{{ chat.title }}</span>
           </RouterLink>
         </section>
       </nav>
 
-      <footer class="sidebar-foot">
-        <span :class="['status-dot', { live: live === true, demo: live === false }]" aria-hidden="true"></span>
-        <span v-if="live === false">Demo mode · sample responses</span>
-        <span v-else-if="live">Live providers</span>
-        <span v-else>Connecting…</span>
+      <footer class="sidebar-foot" data-testid="provider-status">
+        <div class="provider-status">
+          <span :class="['status-dot', { live: live === true, demo: live === false }]" aria-hidden="true"></span>
+          <span v-if="live === false" class="truncate">Demo mode · sample</span>
+          <span v-else-if="live" class="truncate">Live providers</span>
+          <span v-else class="truncate">Connecting…</span>
+        </div>
+        <div class="foot-actions">
+        <button
+          type="button"
+          class="icon-button theme-btn"
+          title="Settings"
+          aria-label="Settings"
+          aria-haspopup="dialog"
+          data-testid="settings-open"
+          @click="settingsOpen = true"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="icon-button theme-btn"
+          :title="theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'"
+          :aria-label="theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'"
+          data-testid="theme-toggle"
+          @click="toggleTheme"
+        >
+          <!-- Sun (shown in dark mode) -->
+          <svg v-if="theme === 'dark'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <!-- Moon (shown in light mode) -->
+          <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+        </div>
       </footer>
     </aside>
 
-    <div v-if="isMobile && sidebarOpen" class="backdrop" @click="sidebarOpen = false"></div>
+    <SettingsDialog :open="settingsOpen" @close="settingsOpen = false" />
+
+    <div v-if="isMobile && sidebarOpen" class="backdrop" data-testid="sidebar-backdrop" @click="sidebarOpen = false"></div>
 
     <div class="main">
       <header class="topbar">
@@ -133,6 +250,7 @@ const groupedChats = computed(() => {
           class="icon-button"
           title="Open sidebar"
           aria-label="Open sidebar"
+          data-testid="sidebar-open"
           @click="sidebarOpen = true"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -140,7 +258,7 @@ const groupedChats = computed(() => {
             <path d="M9 4v16" />
           </svg>
         </button>
-        <RouterLink v-if="!sidebarOpen" to="/" class="icon-button" title="New chat" aria-label="New chat">
+        <RouterLink v-if="!sidebarOpen" to="/" class="icon-button" title="New chat" aria-label="New chat" data-testid="topbar-new-chat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
@@ -149,7 +267,7 @@ const groupedChats = computed(() => {
         <!-- Views teleport their title here. -->
         <div id="topbar-title" class="topbar-title"></div>
       </header>
-      <main class="content">
+      <main class="content" data-testid="main-content">
         <RouterView />
       </main>
     </div>
@@ -208,8 +326,11 @@ const groupedChats = computed(() => {
   text-decoration: none;
 }
 .logo {
-  color: var(--app-accent);
-  font-size: 1.15rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.4rem;
+  flex: none;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.35);
 }
 
 .sidebar-actions {
@@ -277,23 +398,51 @@ const groupedChats = computed(() => {
 .sidebar-foot {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.75rem 1rem;
+  padding: 0.55rem 0.65rem 0.55rem 0.9rem;
   border-top: 1px solid var(--app-border);
   font-size: 0.75rem;
   color: var(--app-muted);
+}
+.provider-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.truncate {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex: none;
+}
+.theme-btn {
+  width: 1.875rem;
+  height: 1.875rem;
+  flex: none;
+}
+.theme-btn svg {
+  width: 1rem;
+  height: 1rem;
 }
 .status-dot {
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
   background: var(--app-muted);
+  flex: none;
 }
 .status-dot.live {
-  background: #10a37f;
+  background: var(--app-success);
 }
 .status-dot.demo {
-  background: #e0a526;
+  background: var(--app-warning);
 }
 
 /* Main area: the content scrolls, the composer sticks to its bottom. */
@@ -310,7 +459,8 @@ const groupedChats = computed(() => {
   align-items: center;
   gap: 0.25rem;
   min-height: 3.25rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.5rem 0.85rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--app-border) 55%, transparent);
 }
 .topbar-title {
   flex: 1;

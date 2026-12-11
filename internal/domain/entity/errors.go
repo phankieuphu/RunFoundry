@@ -7,8 +7,19 @@ var (
 	ErrNotFound = errors.New("run not found")
 	ErrState    = errors.New("action unavailable in this run state")
 
+	ErrWorkflowNotFound = errors.New("workflow not found")
+	ErrWorkflowExists   = errors.New("workflow ID already exists")
+	// ErrWorkflowReadOnly marks a bundled workflow, which cannot be deleted.
+	ErrWorkflowReadOnly = errors.New("bundled workflows cannot be deleted")
+
 	ErrChatNotFound = errors.New("chat not found")
 	ErrChatBusy     = errors.New("wait for the current reply or cancel it")
 	// ErrInvalid marks bad caller input; wrap it with the detail.
 	ErrInvalid = errors.New("invalid input")
+	// ErrGitHubUnavailable marks a missing or signed-out GitHub CLI; wrap it
+	// with what the user can do about it.
+	ErrGitHubUnavailable = errors.New("GitHub is unavailable")
+	// ErrJiraUnavailable marks Jira credentials that are missing or
+	// rejected; wrap it with what the user can do about it.
+	ErrJiraUnavailable = errors.New("Jira is unavailable")
 )

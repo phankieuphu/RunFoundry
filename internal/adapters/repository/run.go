@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"ai-workflow-runner/internal/adapters/database/models"
 	"ai-workflow-runner/internal/domain/entity"
@@ -20,6 +21,22 @@ func NewRunRepository(db *sql.DB) ports.RunRepository {
 
 // Save implements ports.RunRepository.
 func (r *RunRepository) Save(run entity.Run) error {
+	indexes := make([]int, len(run.Attempts))
+	for i := range indexes {
+		indexes[i] = i
+	}
+	return r.save(run, indexes)
+}
+
+// SaveAttempt implements ports.RunRepository.
+func (r *RunRepository) SaveAttempt(run entity.Run, index int) error {
+	if index < 0 || index >= len(run.Attempts) {
+		return fmt.Errorf("attempt %d is out of range", index)
+	}
+	return r.save(run, []int{index})
+}
+
+func (r *RunRepository) save(run entity.Run, attempts []int) error {
 	data, err := json.Marshal(toRunModel(run))
 	if err != nil {
 		return err
@@ -33,14 +50,15 @@ func (r *RunRepository) Save(run entity.Run) error {
         ON CONFLICT(id) DO UPDATE SET data=excluded.data`, run.ID, run.Created, data); err != nil {
 		return err
 	}
-	// Only the most recent attempt can change. Earlier attempts are immutable.
-	if len(run.Attempts) > 0 {
-		data, err := json.Marshal(toAttemptModel(run.Attempts[len(run.Attempts)-1]))
+	for _, i := range attempts {
+		data, err := json.Marshal(toAttemptModel(run.Attempts[i]))
 		if err != nil {
 			return err
 		}
+		// Sequences start at 1. Unchanged attempts are not rewritten.
 		if _, err := tx.Exec(`INSERT INTO attempts (run_id, sequence, data) VALUES ($1, $2, $3)
-            ON CONFLICT(run_id, sequence) DO UPDATE SET data=excluded.data`, run.ID, len(run.Attempts), data); err != nil {
+            ON CONFLICT(run_id, sequence) DO UPDATE SET data=excluded.data
+            WHERE attempts.data IS DISTINCT FROM excluded.data`, run.ID, i+1, data); err != nil {
 			return err
 		}
 	}
@@ -110,11 +128,16 @@ func toRunModel(run entity.Run) models.Run {
 		steps[i] = models.Step(step)
 	}
 	return models.Run{
-		ID:         run.ID,
-		Definition: models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Steps: steps},
-		Brief:      run.Brief,
-		State:      string(run.State),
-		Created:    run.Created,
+		ID:           run.ID,
+		Definition:   models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Steps: steps},
+		Brief:        run.Brief,
+		Workspace:    run.Workspace,
+		GitHubRepo:   run.GitHubRepo,
+		PullRequests: run.PullRequests,
+		JiraProject:  run.JiraProject,
+		JiraIssues:   run.JiraIssues,
+		State:        string(run.State),
+		Created:      run.Created,
 	}
 }
 
@@ -124,18 +147,47 @@ func toRunDomain(model models.Run) entity.Run {
 		steps[i] = entity.Step(step)
 	}
 	return entity.Run{
-		ID:         model.ID,
-		Definition: entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Steps: steps},
-		Brief:      model.Brief,
-		State:      entity.State(model.State),
-		Created:    model.Created,
+		ID:           model.ID,
+		Definition:   entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Steps: steps},
+		Brief:        model.Brief,
+		Workspace:    model.Workspace,
+		GitHubRepo:   model.GitHubRepo,
+		PullRequests: model.PullRequests,
+		JiraProject:  model.JiraProject,
+		JiraIssues:   model.JiraIssues,
+		State:        entity.State(model.State),
+		Created:      model.Created,
 	}
 }
 
 func toAttemptModel(attempt entity.Attempt) models.Attempt {
-	return models.Attempt{Step: attempt.Step, State: string(attempt.State), Output: attempt.Output, Error: attempt.Error}
+	logs := make([]models.LogEntry, len(attempt.Logs))
+	for i, entry := range attempt.Logs {
+		logs[i] = models.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
+	}
+	return models.Attempt{
+		Step:       attempt.Step,
+		State:      string(attempt.State),
+		Output:     attempt.Output,
+		Error:      attempt.Error,
+		StartedAt:  attempt.StartedAt,
+		FinishedAt: attempt.FinishedAt,
+		Logs:       logs,
+	}
 }
 
 func toAttemptDomain(model models.Attempt) entity.Attempt {
-	return entity.Attempt{Step: model.Step, State: entity.State(model.State), Output: model.Output, Error: model.Error}
+	logs := make([]entity.LogEntry, len(model.Logs))
+	for i, entry := range model.Logs {
+		logs[i] = entity.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
+	}
+	return entity.Attempt{
+		Step:       model.Step,
+		State:      entity.State(model.State),
+		Output:     model.Output,
+		Error:      model.Error,
+		StartedAt:  model.StartedAt,
+		FinishedAt: model.FinishedAt,
+		Logs:       logs,
+	}
 }

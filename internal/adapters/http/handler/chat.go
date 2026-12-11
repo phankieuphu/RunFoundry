@@ -70,6 +70,10 @@ func (h *handler) getChat(w http.ResponseWriter, r *http.Request) {
 		actionError(w, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, toChatJSON(chat))
+}
+
+func toChatJSON(chat entity.Chat) chatJSON {
 	messages := make([]messageJSON, len(chat.Messages))
 	for i, message := range chat.Messages {
 		messages[i] = messageJSON{
@@ -77,7 +81,7 @@ func (h *handler) getChat(w http.ResponseWriter, r *http.Request) {
 			Error: message.Error, Created: message.Created,
 		}
 	}
-	writeJSON(w, http.StatusOK, chatJSON{chatSummaryJSON: toChatSummaryJSON(chat), Pending: chat.Pending(), Messages: messages})
+	return chatJSON{chatSummaryJSON: toChatSummaryJSON(chat), Pending: chat.Pending(), Messages: messages}
 }
 
 // sendMessage answers 202: the reply is generated in the background.

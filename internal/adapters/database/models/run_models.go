@@ -9,8 +9,16 @@ type Run struct {
 	ID         string
 	Definition Definition
 	Brief      string
-	State      string
-	Created    time.Time
+	Workspace  string `json:",omitempty"`
+	GitHubRepo string `json:",omitempty"`
+	// PullRequests maps GitHub step IDs to pull request numbers.
+	PullRequests map[string]int `json:",omitempty"`
+	// JiraProject and JiraIssues are the Jira project key and issue keys
+	// (by Jira step ID) given when the run started.
+	JiraProject string            `json:",omitempty"`
+	JiraIssues  map[string]string `json:",omitempty"`
+	State       string
+	Created     time.Time
 }
 
 type Definition struct {
@@ -25,11 +33,43 @@ type Step struct {
 	Prompt            string
 	Timeout           string
 	ResponseStructure string `json:",omitempty"`
+	// Needs is omitted for steps that follow the previous step.
+	Needs *[]string `json:",omitempty"`
+	// The GitHub fields are omitted for agent steps. They must stay in the
+	// order of entity.Step, which the repository converts directly.
+	Action string   `json:",omitempty"`
+	Repo   string   `json:",omitempty"`
+	Number int      `json:",omitempty"`
+	Title  string   `json:",omitempty"`
+	Body   string   `json:",omitempty"`
+	Labels []string `json:",omitempty"`
+	Head   string   `json:",omitempty"`
+	Base   string   `json:",omitempty"`
+	Draft  bool     `json:",omitempty"`
+	Reason string   `json:",omitempty"`
+	// The Jira fields are omitted for other steps.
+	Project   string `json:",omitempty"`
+	Issue     string `json:",omitempty"`
+	IssueType string `json:",omitempty"`
+	// Uses, With and Group are set for Run workflow steps and the steps they
+	// ran; With is empty once a run has started.
+	Uses  string            `json:",omitempty"`
+	With  map[string]string `json:",omitempty"`
+	Group string            `json:",omitempty"`
+}
+
+type LogEntry struct {
+	Time    time.Time
+	Level   string
+	Message string
 }
 
 type Attempt struct {
-	Step   int
-	State  string
-	Output string
-	Error  string
+	Step       int
+	State      string
+	Output     string
+	Error      string
+	StartedAt  time.Time  `json:",omitempty"`
+	FinishedAt time.Time  `json:",omitempty"`
+	Logs       []LogEntry `json:",omitempty"`
 }

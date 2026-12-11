@@ -25,12 +25,42 @@ type stepJSON struct {
 	ID       string `json:"id"`
 	Provider string `json:"provider"`
 	Timeout  string `json:"timeout,omitempty"`
+	// The GitHub fields describe a GitHub step (provider "github") and are
+	// omitted for agent steps. read_pull_request with number 0 asks for one
+	// at run start.
+	Action string   `json:"action,omitempty"`
+	Repo   string   `json:"repo,omitempty"`
+	Number int      `json:"number,omitempty"`
+	Title  string   `json:"title,omitempty"`
+	Body   string   `json:"body,omitempty"`
+	Labels []string `json:"labels,omitempty"`
+	Head   string   `json:"head,omitempty"`
+	Base   string   `json:"base,omitempty"`
+	Draft  bool     `json:"draft,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+	// The Jira fields describe a Jira step (provider "jira"). An empty issue
+	// for read_issue or add_comment asks for one at run start.
+	Project   string `json:"project,omitempty"`
+	Issue     string `json:"issue,omitempty"`
+	IssueType string `json:"issueType,omitempty"`
+	// Uses names the workflow a Run workflow step runs, and Brief is its
+	// brief template (empty: the parent's brief). In a run, Group is the Run
+	// workflow step a step belongs to.
+	Uses  string `json:"uses,omitempty"`
+	Brief string `json:"brief,omitempty"`
+	Group string `json:"group,omitempty"`
+	// Needs lists the steps this one waits for, with the implicit "previous
+	// step" of a step without needs spelled out.
+	Needs []string `json:"needs"`
 }
 
 type workflowJSON struct {
 	ID      string     `json:"id"`
 	Version int        `json:"version"`
 	Steps   []stepJSON `json:"steps"`
+	// RunSteps are the steps a run executes, with each Run workflow step
+	// replaced by the workflow it runs; omitted when that changes nothing.
+	RunSteps []stepJSON `json:"runSteps,omitempty"`
 }
 
 type runSummaryJSON struct {
@@ -40,23 +70,58 @@ type runSummaryJSON struct {
 	Created  time.Time `json:"created"`
 }
 
+type logEntryJSON struct {
+	Time    time.Time `json:"time"`
+	Level   string    `json:"level"`
+	Message string    `json:"message"`
+}
+
 type attemptJSON struct {
-	Step   int    `json:"step"`
-	State  string `json:"state"`
-	Output string `json:"output"`
-	Error  string `json:"error"`
+	Step       int            `json:"step"`
+	State      string         `json:"state"`
+	Output     string         `json:"output"`
+	Error      string         `json:"error"`
+	StartedAt  *time.Time     `json:"startedAt,omitempty"`
+	FinishedAt *time.Time     `json:"finishedAt,omitempty"`
+	DurationMs *int64         `json:"durationMs,omitempty"`
+	Logs       []logEntryJSON `json:"logs,omitempty"`
 }
 
 type runJSON struct {
 	runSummaryJSON
-	Brief    string        `json:"brief"`
-	Steps    []stepJSON    `json:"steps"`
-	Attempts []attemptJSON `json:"attempts"`
+	Brief string `json:"brief"`
+	// Workspace is the local folder every step runs in, if one was chosen.
+	Workspace string `json:"workspace,omitempty"`
+	// GitHubRepo and PullRequests are what GitHub steps read in this run.
+	GitHubRepo   string         `json:"githubRepo,omitempty"`
+	PullRequests map[string]int `json:"pullRequests,omitempty"`
+	// JiraProject and JiraIssues are what Jira steps use in this run.
+	JiraProject string            `json:"jiraProject,omitempty"`
+	JiraIssues  map[string]string `json:"jiraIssues,omitempty"`
+	Steps       []stepJSON        `json:"steps"`
+	Attempts    []attemptJSON     `json:"attempts"`
+	// Blocked lists steps that cannot start because a step they need stopped
+	// without succeeding.
+	Blocked []string `json:"blocked"`
+	// Continuable lists steps whose partial output Continue can pick up.
+	Continuable []string `json:"continuable"`
 }
 
 type startRequest struct {
 	Workflow string            `json:"workflow"`
 	Inputs   map[string]string `json:"inputs"`
+	// Workspace is an optional local folder path for every step of the run.
+	Workspace string `json:"workspace"`
+	// GitHubRepo is an optional "owner/name" for GitHub steps.
+	GitHubRepo string `json:"githubRepo"`
+	// PullRequests maps GitHub step IDs to pull request numbers, for steps
+	// whose workflow leaves the number to the run.
+	PullRequests map[string]int `json:"pullRequests"`
+	// JiraProject is an optional project key for Jira steps that create
+	// issues, and JiraIssues maps Jira step IDs to issue keys, for steps
+	// whose workflow leaves the issue to the run.
+	JiraProject string            `json:"jiraProject"`
+	JiraIssues  map[string]string `json:"jiraIssues"`
 }
 
 type startResponse struct {
@@ -69,25 +134,6 @@ func (h *handler) info(w http.ResponseWriter, r *http.Request) {
 		info.Providers = h.chats.Providers()
 	}
 	writeJSON(w, http.StatusOK, info)
-}
-
-func (h *handler) listWorkflows(w http.ResponseWriter, r *http.Request) {
-	h.mu.RLock()
-	workflows := make([]workflowJSON, 0, len(h.names))
-	for _, name := range h.names {
-		workflows = append(workflows, toWorkflowJSON(h.definitions[name]))
-	}
-	h.mu.RUnlock()
-	writeJSON(w, http.StatusOK, workflows)
-}
-
-func (h *handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
-	definition, ok := h.workflow(r.PathValue("id"))
-	if !ok {
-		writeError(w, http.StatusNotFound, "workflow not found")
-		return
-	}
-	writeJSON(w, http.StatusOK, toWorkflowJSON(definition))
 }
 
 func (h *handler) listRuns(w http.ResponseWriter, r *http.Request) {
@@ -108,8 +154,12 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	definition, ok := h.workflow(request.Workflow)
-	if !ok {
+	if h.workflows == nil {
+		writeError(w, http.StatusBadRequest, "choose a workflow")
+		return
+	}
+	definition, err := h.workflows.Get(request.Workflow)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "choose a workflow")
 		return
 	}
@@ -118,7 +168,11 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "brief must be non-empty and at most 1 MiB")
 		return
 	}
-	id, err := h.service.Start(definition, brief)
+	id, err := h.service.StartWith(definition, entity.RunInput{
+		Brief: brief, Workspace: request.Workspace,
+		GitHubRepo: request.GitHubRepo, PullRequests: request.PullRequests,
+		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
+	})
 	if err != nil {
 		actionError(w, err)
 		return
@@ -169,14 +223,27 @@ func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func toWorkflowJSON(definition entity.Definition) workflowJSON {
-	return workflowJSON{ID: definition.ID, Version: definition.Version, Steps: toStepsJSON(definition.Steps)}
+func (h *handler) toWorkflowJSON(definition entity.Definition) workflowJSON {
+	result := workflowJSON{ID: definition.ID, Version: definition.Version, Steps: toStepsJSON(definition)}
+	if definition.UsesWorkflows() {
+		// A workflow that cannot expand still lists; starting it reports why.
+		if expanded, err := h.service.Expand(definition); err == nil {
+			result.RunSteps = toStepsJSON(expanded)
+		}
+	}
+	return result
 }
 
-func toStepsJSON(steps []entity.Step) []stepJSON {
-	result := make([]stepJSON, len(steps))
-	for i, step := range steps {
-		result[i] = stepJSON{ID: step.ID, Provider: step.Provider, Timeout: step.Timeout}
+func toStepsJSON(definition entity.Definition) []stepJSON {
+	result := make([]stepJSON, len(definition.Steps))
+	for i, step := range definition.Steps {
+		result[i] = stepJSON{
+			ID: step.ID, Provider: step.Provider, Timeout: step.Timeout, Needs: definition.Prerequisites(i),
+			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
+			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
+			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
+			Uses: step.Uses, Brief: step.With["brief"], Group: step.Group,
+		}
 	}
 	return result
 }
@@ -188,13 +255,63 @@ func toRunSummaryJSON(run entity.Run) runSummaryJSON {
 func toRunJSON(run entity.Run) runJSON {
 	attempts := make([]attemptJSON, len(run.Attempts))
 	for i, attempt := range run.Attempts {
-		attempts[i] = attemptJSON{Step: attempt.Step, State: string(attempt.State), Output: attempt.Output, Error: attempt.Error}
+		item := attemptJSON{
+			Step:   attempt.Step,
+			State:  string(attempt.State),
+			Output: attempt.Output,
+			Error:  attempt.Error,
+		}
+		if !attempt.StartedAt.IsZero() {
+			t := attempt.StartedAt
+			item.StartedAt = &t
+		}
+		if !attempt.FinishedAt.IsZero() {
+			t := attempt.FinishedAt
+			item.FinishedAt = &t
+		}
+		if !attempt.StartedAt.IsZero() && !attempt.FinishedAt.IsZero() {
+			ms := attempt.FinishedAt.Sub(attempt.StartedAt).Milliseconds()
+			if ms < 0 {
+				ms = 0
+			}
+			item.DurationMs = &ms
+		}
+		if len(attempt.Logs) > 0 {
+			logs := make([]logEntryJSON, len(attempt.Logs))
+			for j, entry := range attempt.Logs {
+				logs[j] = logEntryJSON{Time: entry.Time, Level: entry.Level, Message: entry.Message}
+			}
+			item.Logs = logs
+		}
+		attempts[i] = item
+	}
+	blocked := []string{}
+	for i, isBlocked := range run.Blocked() {
+		if isBlocked {
+			blocked = append(blocked, run.Definition.Steps[i].ID)
+		}
+	}
+	continuable := []string{}
+	if run.State == entity.Failed || run.State == entity.Interrupted {
+		partials := run.ContinuablePartials()
+		for i, step := range run.Definition.Steps {
+			if _, ok := partials[i]; ok {
+				continuable = append(continuable, step.ID)
+			}
+		}
 	}
 	return runJSON{
 		runSummaryJSON: toRunSummaryJSON(run),
 		Brief:          run.Brief,
-		Steps:          toStepsJSON(run.Definition.Steps),
+		Workspace:      run.Workspace,
+		GitHubRepo:     run.GitHubRepo,
+		PullRequests:   run.PullRequests,
+		JiraProject:    run.JiraProject,
+		JiraIssues:     run.JiraIssues,
+		Steps:          toStepsJSON(run.Definition),
 		Attempts:       attempts,
+		Blocked:        blocked,
+		Continuable:    continuable,
 	}
 }
 
@@ -234,12 +351,15 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 func actionError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, entity.ErrNotFound), errors.Is(err, entity.ErrChatNotFound):
+	case errors.Is(err, entity.ErrNotFound), errors.Is(err, entity.ErrChatNotFound), errors.Is(err, entity.ErrWorkflowNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, entity.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, entity.ErrBusy), errors.Is(err, entity.ErrChatBusy), errors.Is(err, entity.ErrState):
+	case errors.Is(err, entity.ErrBusy), errors.Is(err, entity.ErrChatBusy), errors.Is(err, entity.ErrState),
+		errors.Is(err, entity.ErrWorkflowExists), errors.Is(err, entity.ErrWorkflowReadOnly):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, entity.ErrGitHubUnavailable), errors.Is(err, entity.ErrJiraUnavailable):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		log.Print(err)
 		writeError(w, http.StatusInternalServerError, "workflow operation failed")

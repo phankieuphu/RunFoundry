@@ -19,3 +19,30 @@ export const router = createRouter({
     { path: '/:pathMatch(.*)*', name: 'not-found', component: () => import('./views/NotFoundView.vue') },
   ],
 })
+
+// After a rebuild and server restart, a tab still running the old bundle asks
+// for page chunks whose hashed names no longer exist. Load the target page
+// fresh so the browser picks up the new index.html. The stored path stops a
+// reload loop if the chunk is still missing after the reload.
+const RELOAD_KEY = 'ai-workflow-runner-chunk-reload'
+const staleChunk =
+  /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i
+
+router.onError((error: unknown, to) => {
+  if (!(error instanceof Error) || !staleChunk.test(error.message)) return
+  try {
+    if (sessionStorage.getItem(RELOAD_KEY) === to.fullPath) return
+    sessionStorage.setItem(RELOAD_KEY, to.fullPath)
+  } catch {
+    return // No storage: don't risk a reload loop.
+  }
+  window.location.assign(to.fullPath)
+})
+
+router.afterEach(() => {
+  try {
+    sessionStorage.removeItem(RELOAD_KEY)
+  } catch {
+    // Ignore storage errors.
+  }
+})

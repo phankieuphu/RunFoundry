@@ -2,15 +2,45 @@ package aiprovider
 
 import (
 	"context"
+	"strings"
+	"time"
 
 	"ai-workflow-runner/internal/domain/ports"
 )
 
 // Demo returns a fixed response so the app can run without signed-in CLIs.
+// It streams the response a word at a time, like a real provider.
 type Demo string
 
-func (d Demo) Generate(ctx context.Context, _ string) (string, error) {
-	return string(d), ctx.Err()
+// demoWordDelay paces the demo stream.
+const demoWordDelay = 40 * time.Millisecond
+
+func (d Demo) Generate(ctx context.Context, prompt string) (string, error) {
+	return d.GenerateStream(ctx, prompt, nil)
+}
+
+func (d Demo) GenerateStream(ctx context.Context, _ string, onText func(string)) (string, error) {
+	if onText == nil {
+		return string(d), ctx.Err()
+	}
+	text := string(d)
+	for len(text) > 0 {
+		// Each piece is one word with the spaces before it.
+		next := len(text) - len(strings.TrimLeft(text, " \n"))
+		if i := strings.IndexAny(text[next:], " \n"); i >= 0 {
+			next += i
+		} else {
+			next = len(text)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(demoWordDelay):
+		}
+		onText(text[:next])
+		text = text[next:]
+	}
+	return string(d), nil
 }
 
 func DemoProviders() map[string]ports.Provider {

@@ -2,11 +2,14 @@
 import { nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { api, errorMessage, type Chat } from '@/api/client'
 import ChatComposer from '@/components/ChatComposer.vue'
+import ProviderIcon from '@/components/ProviderIcon.vue'
+import RichMessage from '@/components/RichMessage.vue'
 import { refreshChats } from '@/stores/chats'
 
 const props = defineProps<{ id: string }>()
 
-// Polls while a reply is being generated, like the run page.
+// Replies stream in through the chat's event stream. Polling is only the
+// fallback when the stream cannot be opened.
 const POLL_MS = 1000
 
 const chat = ref<Chat | null>(null)
@@ -18,27 +21,64 @@ const copied = ref<number | null>(null)
 const bottom = useTemplateRef<HTMLElement>('bottom')
 const composer = useTemplateRef<InstanceType<typeof ChatComposer>>('composer')
 let timer: ReturnType<typeof setTimeout> | undefined
+let stopWatching: (() => void) | undefined
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
-async function load() {
-  clearTimeout(timer)
+// show replaces the chat and keeps the view at the latest message.
+async function show(value: Chat) {
   const before = chat.value?.messages.length ?? 0
   const wasPending = chat.value?.pending ?? false
+  chat.value = value
+  loadError.value = ''
+  if (value.messages.length !== before || wasPending !== value.pending) {
+    // A finished reply reorders the sidebar history.
+    if (wasPending && !value.pending) refreshChats()
+    await nextTick()
+    bottom.value?.scrollIntoView({ block: 'end' })
+    if (!value.pending) composer.value?.focus()
+  }
+}
+
+// Follow the reply only while the reader is at the bottom of the page.
+function nearBottom(): boolean {
+  const scroller = document.scrollingElement
+  const el = bottom.value
+  if (!el) return false
+  const viewport = scroller ? scroller.clientHeight : window.innerHeight
+  return el.getBoundingClientRect().top - viewport < 160
+}
+
+function startWatching() {
+  stopWatching?.()
+  stopWatching = api.watchChat(props.id, {
+    snapshot: show,
+    async text(text) {
+      const reply = chat.value?.messages[chat.value.messages.length - 1]
+      if (reply?.role !== 'assistant' || reply.state !== 'running') return
+      const follow = nearBottom()
+      reply.content += text
+      if (follow) {
+        await nextTick()
+        bottom.value?.scrollIntoView({ block: 'end' })
+      }
+    },
+    failed() {
+      stopWatching = undefined
+      load()
+    },
+  })
+}
+
+// Fallback: poll while a reply is being generated.
+async function load() {
+  clearTimeout(timer)
   try {
-    chat.value = await api.chat(props.id)
-    loadError.value = ''
+    await show(await api.chat(props.id))
   } catch (e) {
     loadError.value = errorMessage(e)
   }
   if (!chat.value || chat.value.pending) {
     timer = setTimeout(load, POLL_MS)
-  }
-  if (chat.value && (chat.value.messages.length !== before || wasPending !== chat.value.pending)) {
-    // A finished reply reorders the sidebar history.
-    if (wasPending && !chat.value.pending) refreshChats()
-    await nextTick()
-    bottom.value?.scrollIntoView({ block: 'end' })
-    if (!chat.value.pending) composer.value?.focus()
   }
 }
 
@@ -53,7 +93,8 @@ async function send(content: string) {
   } finally {
     sending.value = false
   }
-  await load()
+  // The stream sends the new message; refresh directly only without it.
+  if (!stopWatching) await load()
 }
 
 async function cancel() {
@@ -63,7 +104,7 @@ async function cancel() {
   } catch (e) {
     actionError.value = errorMessage(e)
   }
-  await load()
+  if (!stopWatching) await load()
 }
 
 async function copy(index: number, text: string) {
@@ -77,15 +118,23 @@ async function copy(index: number, text: string) {
   }
 }
 
+function formatTime(value: string): string {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+}
+
 watch(
   () => props.id,
   () => {
     chat.value = null
-    load()
+    clearTimeout(timer)
+    startWatching()
   },
   { immediate: true },
 )
 onBeforeUnmount(() => {
+  stopWatching?.()
   clearTimeout(timer)
   clearTimeout(copiedTimer)
 })
@@ -93,40 +142,56 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport defer to="#topbar-title">
-    <div v-if="chat" class="title-bar">
-      <span class="title">{{ chat.title }}</span>
-      <span class="provider-chip">{{ chat.provider }}</span>
+    <div v-if="chat" class="title-bar" data-testid="chat-title-bar">
+      <span class="title" data-testid="chat-title">{{ chat.title }}</span>
+      <span class="provider-chip" data-testid="chat-provider">
+        <ProviderIcon :provider="chat.provider" size="sm" />
+        {{ chat.provider }}
+      </span>
     </div>
   </Teleport>
 
-  <div class="chat-page">
+  <div class="chat-page" data-testid="chat-page">
     <div class="chat">
-      <p v-if="!chat && loadError" role="alert" class="notice error">Could not load chat: {{ loadError }}</p>
-      <p v-else-if="!chat" aria-busy="true" class="notice muted">Loading…</p>
+      <p v-if="!chat && loadError" role="alert" class="notice error" data-testid="chat-load-error">Could not load chat: {{ loadError }}</p>
+      <p v-else-if="!chat" aria-busy="true" class="notice muted" data-testid="chat-loading">Loading…</p>
       <template v-else>
-        <ol class="messages">
-          <li v-for="(message, index) in chat.messages" :key="index" :class="['message', message.role]">
+        <ol class="messages" data-testid="chat-messages">
+          <li v-for="(message, index) in chat.messages" :key="index" :class="['message', message.role]"
+            :data-testid="`chat-message-${index}`"
+            :data-role="message.role"
+            :data-state="message.state">
             <template v-if="message.role === 'user'">
-              <div class="bubble">{{ message.content }}</div>
+              <div class="bubble" data-testid="chat-message-content">
+                <RichMessage :content="message.content" />
+              </div>
             </template>
             <template v-else>
               <div class="avatar" :title="chat.provider" aria-hidden="true">
-                {{ chat.provider.charAt(0).toUpperCase() }}
+                <ProviderIcon :provider="chat.provider" size="md" />
               </div>
               <div class="reply">
                 <span class="visually-hidden">{{ chat.provider }}:</span>
-                <div v-if="message.state === 'running'" class="thinking" aria-label="Thinking">
+                <div v-if="message.state === 'running' && !message.content" class="thinking" aria-label="Thinking" data-testid="chat-message-thinking">
                   <span></span><span></span><span></span>
                 </div>
-                <div v-else-if="message.content" class="content">{{ message.content }}</div>
-                <div v-if="message.state !== 'running' && message.state !== 'succeeded'" class="reply-error">
+                <div
+                  v-else-if="message.content"
+                  :class="['content', { streaming: message.state === 'running' }]"
+                  :aria-busy="message.state === 'running'"
+                  data-testid="chat-message-content"
+                >
+                  <RichMessage :content="message.content" />
+                </div>
+                <div v-if="message.state !== 'running' && message.state !== 'succeeded'" class="reply-error" data-testid="chat-message-error">
                   {{ message.state }}<template v-if="message.error && message.error !== message.state">: {{ message.error }}</template>
                 </div>
                 <div v-if="message.state !== 'running' && message.content" class="reply-actions">
                   <button
-                    class="icon-button"
+                    class="icon-button copy-btn"
                     :title="copied === index ? 'Copied' : 'Copy'"
                     :aria-label="copied === index ? 'Copied' : 'Copy'"
+                    data-testid="chat-message-copy"
                     @click="copy(index, message.content)"
                   >
                     <svg v-if="copied === index" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -136,20 +201,22 @@ onBeforeUnmount(() => {
                       <rect x="8" y="8" width="12" height="12" rx="2.5" />
                       <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
                     </svg>
+                    <span v-if="copied === index" class="copied-label">Copied</span>
                   </button>
+                  <time v-if="message.created" class="msg-time" :datetime="message.created">{{ formatTime(message.created) }}</time>
                 </div>
               </div>
             </template>
           </li>
         </ol>
-        <div ref="bottom"></div>
+        <div ref="bottom" class="scroll-anchor"></div>
       </template>
     </div>
 
-    <div v-if="chat" class="dock">
+    <div v-if="chat" class="dock" data-testid="chat-dock">
       <div class="dock-inner">
-        <p v-if="actionError" role="alert" class="notice error">{{ actionError }}</p>
-        <p v-else-if="loadError" role="alert" class="notice muted">Refresh failed: {{ loadError }}</p>
+        <p v-if="actionError" role="alert" class="notice error" data-testid="chat-action-error">{{ actionError }}</p>
+        <p v-else-if="loadError" role="alert" class="notice muted" data-testid="chat-refresh-error">Refresh failed: {{ loadError }}</p>
         <ChatComposer
           ref="composer"
           v-model="draft"
@@ -180,11 +247,16 @@ onBeforeUnmount(() => {
 }
 .provider-chip {
   flex: none;
-  padding: 0.125rem 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.55rem 0.15rem 0.25rem;
   border-radius: 999px;
+  border: 1px solid var(--app-border);
   background: var(--app-surface);
   color: var(--app-muted);
   font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .chat-page {
@@ -197,7 +269,11 @@ onBeforeUnmount(() => {
   width: 100%;
   max-width: var(--app-content-width);
   margin: 0 auto;
-  padding: 1rem 1.25rem 2rem;
+  padding: 1.25rem 1.25rem 3rem;
+}
+.scroll-anchor {
+  height: 1px;
+  scroll-margin-bottom: 10rem;
 }
 
 .messages {
@@ -219,11 +295,10 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
 }
 .bubble {
-  max-width: 75%;
+  max-width: 82%;
   padding: 0.625rem 1rem;
   border-radius: 1.25rem;
   background: var(--app-surface);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.6;
 }
@@ -239,24 +314,21 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 1.875rem;
-  height: 1.875rem;
+  width: 2rem;
+  height: 2rem;
   margin-top: 0.125rem;
   border: 1px solid var(--app-border);
-  border-radius: 50%;
-  color: var(--app-accent);
-  font-size: 0.8125rem;
-  font-weight: 600;
+  border-radius: 0.625rem;
+  background: var(--app-card-bg);
 }
 .reply {
   flex: 1;
   min-width: 0;
 }
 .content {
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.7;
-  padding-top: 0.25rem;
+  padding-top: 0.15rem;
 }
 .reply-error {
   margin-top: 0.5rem;
@@ -268,9 +340,10 @@ onBeforeUnmount(() => {
 }
 .reply-actions {
   display: flex;
-  gap: 0.125rem;
+  align-items: center;
+  gap: 0.45rem;
   margin-top: 0.25rem;
-  margin-left: -0.5rem;
+  margin-left: -0.4rem;
   opacity: 0;
   transition: opacity 0.15s ease;
 }
@@ -279,16 +352,44 @@ onBeforeUnmount(() => {
 .reply-actions:focus-within {
   opacity: 1;
 }
-.reply-actions .icon-button {
-  width: 1.875rem;
+.reply-actions .copy-btn {
+  width: auto;
+  min-width: 1.875rem;
   height: 1.875rem;
+  padding: 0 0.4rem;
+  gap: 0.3rem;
 }
 .reply-actions .icon-button svg {
   width: 1rem;
   height: 1rem;
 }
+.copied-label {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--app-success);
+}
+.msg-time {
+  font-size: 0.72rem;
+  color: var(--app-muted);
+}
 
 /* Animated "typing" dots while the reply is generated. */
+/* A blinking caret after a reply that is still being written. */
+.content.streaming::after {
+  content: '▍';
+  animation: caret-blink 1s steps(1) infinite;
+  color: var(--app-muted);
+}
+@keyframes caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .content.streaming::after {
+    animation: none;
+  }
+}
 .thinking {
   display: flex;
   gap: 0.3rem;
@@ -325,12 +426,12 @@ onBeforeUnmount(() => {
   position: sticky;
   bottom: 0;
   padding: 0 1.25rem;
-  background: linear-gradient(to bottom, transparent, var(--app-bg) 1.5rem);
+  background: linear-gradient(to bottom, transparent, var(--app-bg) 2.25rem);
 }
 .dock-inner {
   max-width: var(--app-content-width);
   margin: 0 auto;
-  padding-top: 1rem;
+  padding-top: 1.5rem;
 }
 .notice {
   margin: 0 0 0.5rem;

@@ -1,19 +1,174 @@
 package entity
 
-// Definition is a versioned, ordered list of steps loaded from a workflow file.
+import "slices"
+
+// Definition is a versioned list of steps loaded from a workflow file. Steps
+// run in list order unless they declare Needs, which lets independent steps
+// run at the same time.
 type Definition struct {
 	Version int
 	ID      string
 	Steps   []Step
 }
 
-// Step sends one rendered prompt to one provider.
+// ProviderGitHub is the provider of steps that run a GitHub action with the
+// GitHub CLI instead of asking an AI. Their output feeds later prompts like
+// an agent's.
+const ProviderGitHub = "github"
+
+// GitHub actions. Nothing merges or deletes.
+const (
+	// ActionReadPullRequest reads a pull request with its diff and comments.
+	ActionReadPullRequest = "read_pull_request"
+	// ActionCreateIssue opens an issue.
+	ActionCreateIssue = "create_issue"
+	// ActionCreatePullRequest opens a pull request from a pushed branch.
+	ActionCreatePullRequest = "create_pull_request"
+	// ActionCloseIssue closes an issue, optionally with a reason.
+	ActionCloseIssue = "close_issue"
+	// ActionClosePullRequest closes a pull request without merging it.
+	ActionClosePullRequest = "close_pull_request"
+)
+
+// GitHubActions lists the actions in the order the editor offers them.
+var GitHubActions = []string{ActionReadPullRequest, ActionCreateIssue, ActionCreatePullRequest,
+	ActionCloseIssue, ActionClosePullRequest}
+
+// Reasons close_issue accepts; empty closes it as completed.
+const (
+	CloseCompleted  = "completed"
+	CloseNotPlanned = "not planned"
+)
+
+// ProviderJira is the provider of steps that read or write Jira through its
+// REST API instead of asking an AI. Their output feeds later prompts like an
+// agent's.
+const ProviderJira = "jira"
+
+// Jira actions. Nothing transitions, edits or deletes.
+const (
+	// JiraReadIssue reads an issue with its description and comments.
+	JiraReadIssue = "read_issue"
+	// JiraCreateIssue creates an issue in a project.
+	JiraCreateIssue = "create_issue"
+	// JiraAddComment comments on an issue.
+	JiraAddComment = "add_comment"
+)
+
+// JiraActions lists the Jira actions in the order the editor offers them.
+var JiraActions = []string{JiraReadIssue, JiraCreateIssue, JiraAddComment}
+
+// Step is one unit of work in a workflow.
 type Step struct {
 	ID                string
 	Provider          string
 	Prompt            string
 	Timeout           string
 	ResponseStructure string `yaml:"response_structure,omitempty"`
+	// Needs lists the IDs of the steps that must succeed before this one
+	// starts. nil (omitted) means the step before it in the list, which keeps
+	// plain workflows sequential; an empty list means it starts immediately.
+	Needs *[]string `yaml:"needs,omitempty,flow"`
+
+	// The fields below are for GitHub steps (Provider "github") only.
+
+	// Action is the GitHub action the step runs.
+	Action string `yaml:"action,omitempty"`
+	// Repo is the GitHub repository ("owner/name") the step uses. Empty
+	// uses the repository chosen when the run starts.
+	Repo string `yaml:"repo,omitempty"`
+	// Number is the pull request read_pull_request reads. 0 asks for it when
+	// the run starts, so one workflow works for any pull request.
+	// close_issue and close_pull_request need it: the issue or pull request
+	// they close.
+	Number int `yaml:"number,omitempty"`
+	// Title and Body of a created issue or pull request. Like a prompt, they
+	// may use {{ input.brief }} and {{ steps.<id>.output }}.
+	Title string `yaml:"title,omitempty"`
+	Body  string `yaml:"body,omitempty"`
+	// Labels to add to a created issue or pull request.
+	Labels []string `yaml:"labels,omitempty,flow"`
+	// Head is the pushed branch a created pull request merges from, and Base
+	// the branch it targets (empty: the default branch). Both are templates.
+	Head string `yaml:"head,omitempty"`
+	Base string `yaml:"base,omitempty"`
+	// Draft opens the pull request as a draft.
+	Draft bool `yaml:"draft,omitempty"`
+	// Reason is why close_issue closes the issue: "completed" (the default)
+	// or "not planned".
+	Reason string `yaml:"reason,omitempty"`
+
+	// The fields below are for Jira steps (Provider "jira") only; Title,
+	// Body and Labels above are also used, as an issue's summary,
+	// description or comment, and labels.
+
+	// Project is the key of the project create_issue creates in. Empty uses
+	// the Jira project chosen when the run starts.
+	Project string `yaml:"project,omitempty"`
+	// Issue is the key ("ABC-123") of the issue read_issue reads or
+	// add_comment comments on. Empty asks for it when the run starts.
+	Issue string `yaml:"issue,omitempty"`
+	// IssueType is the type of a created issue; empty is "Task".
+	IssueType string `yaml:"issue_type,omitempty"`
+
+	// Uses names a saved workflow that this step runs as a whole (a "Run
+	// workflow" step). Its output is that workflow's combined result.
+	Uses string `yaml:"uses,omitempty"`
+	// With holds the inputs of the workflow named by Uses. "brief" is the only
+	// input; omitted, it is {{ input.brief }}. Like a prompt, it may use
+	// {{ steps.<id>.output }} of steps this step needs.
+	With map[string]string `yaml:"with,omitempty"`
+	// Group is set when a run starts, on the steps of a workflow that a Uses
+	// step runs: the ID of that Uses step. Their IDs are "<Group>/<id>".
+	// Workflow files never set it.
+	Group string `yaml:"-"`
+}
+
+// WorkflowLookup finds a saved workflow by ID.
+type WorkflowLookup func(id string) (Definition, bool)
+
+// UsesWorkflows reports whether any step runs another workflow.
+func (d Definition) UsesWorkflows() bool {
+	for _, step := range d.Steps {
+		if step.Uses != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// IsGitHub reports whether the step runs a GitHub action.
+func (s Step) IsGitHub() bool { return s.Provider == ProviderGitHub }
+
+// IsJira reports whether the step reads or writes Jira.
+func (s Step) IsJira() bool { return s.Provider == ProviderJira }
+
+// AsksForJiraIssue reports whether the step works on an issue whose key is
+// given when the run starts.
+func (s Step) AsksForJiraIssue() bool {
+	return s.IsJira() && (s.Action == JiraReadIssue || s.Action == JiraAddComment) && s.Issue == ""
+}
+
+// AsksForPullRequest reports whether the step reads a pull request whose
+// number is chosen when the run starts.
+func (s Step) AsksForPullRequest() bool {
+	return s.IsGitHub() && s.Action == ActionReadPullRequest && s.Number == 0
+}
+
+// Templates returns the step's fields that may hold placeholders.
+func (s Step) Templates() []string {
+	return []string{s.Prompt, s.Title, s.Body, s.Head, s.Base, s.With["brief"]}
+}
+
+// Prerequisites returns the IDs of the steps that step i waits for.
+func (d Definition) Prerequisites(i int) []string {
+	if needs := d.Steps[i].Needs; needs != nil {
+		return slices.Clone(*needs)
+	}
+	if i == 0 {
+		return []string{}
+	}
+	return []string{d.Steps[i-1].ID}
 }
 
 // MaxPromptBytes bounds a brief and every rendered prompt.

@@ -1,0 +1,26 @@
+#!/bin/sh
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+    case "$remote_ref" in
+        refs/heads/main|refs/heads/master|refs/heads/develop) ;;
+        *) continue ;;
+    esac
+
+    case "$local_ref" in
+        '(delete)')
+            echo "Push rejected: cannot delete protected branch ${remote_ref#refs/heads/}." >&2
+            exit 1
+            ;;
+    esac
+
+    # A zero remote object ID means the branch does not yet exist.
+    case "$remote_oid" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+
+    if ! git merge-base --is-ancestor "$remote_oid" "$local_oid"; then
+        echo "Push rejected: ${remote_ref#refs/heads/} requires a verified fast-forward. Fetch the remote branch first." >&2
+        exit 1
+    fi
+done

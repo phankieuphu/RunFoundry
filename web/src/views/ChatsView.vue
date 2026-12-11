@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, type Workflow } from '@/api/client'
+import { api, errorMessage, isGitHubStep, runStepsOf, type Workflow } from '@/api/client'
+import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
+import JiraFields from '@/components/JiraFields.vue'
 import ChatComposer from '@/components/ChatComposer.vue'
+import ProviderIcon from '@/components/ProviderIcon.vue'
+import PullRequestFields from '@/components/PullRequestFields.vue'
+import WorkspacePicker from '@/components/WorkspacePicker.vue'
+import { pickProvider, settings } from '@/stores/settings'
 import { refreshChats } from '@/stores/chats'
 
 const router = useRouter()
@@ -12,6 +18,14 @@ const workflows = ref<Workflow[]>([])
 // '' means no workflow: chat with the provider directly.
 const workflowId = ref('')
 const message = ref('')
+// Optional folder for the agents when the message starts a workflow run.
+const workspace = ref('')
+// GitHub repository and pull request numbers for workflows with GitHub steps.
+const githubRepo = ref('')
+const pullRequests = ref<Record<string, number | undefined>>({})
+// Jira project and issue keys for workflows with Jira steps.
+const jiraProject = ref('')
+const jiraIssues = ref<Record<string, string>>({})
 const loading = ref(true)
 const loadError = ref('')
 const sending = ref(false)
@@ -19,12 +33,18 @@ const sendError = ref('')
 const composer = ref<InstanceType<typeof ChatComposer>>()
 
 const workflow = computed(() => workflows.value.find((w) => w.id === workflowId.value))
+// Steps the run executes, including those of workflows it runs.
+const runSteps = computed(() => (workflow.value ? runStepsOf(workflow.value) : []))
+const readsPullRequests = computed(() => runSteps.value.some((step) => isGitHubStep(step) && step.action === 'read_pull_request'))
+const needsRepo = computed(
+  () => runSteps.value.some((step) => isGitHubStep(step) && !step.repo),
+)
 
 onMounted(async () => {
   try {
     const [info, catalog] = await Promise.all([api.info(), api.workflows()])
     providers.value = info.providers
-    provider.value = info.providers.includes('claude') ? 'claude' : (info.providers[0] ?? '')
+    provider.value = pickProvider(settings.chatProvider, info.providers)
     workflows.value = catalog
   } catch (e) {
     loadError.value = errorMessage(e)
@@ -40,7 +60,12 @@ async function send(content: string) {
   try {
     if (workflow.value) {
       // The message becomes the workflow's brief.
-      const { id } = await api.startRun(workflow.value.id, { brief: content })
+      const numbers: Record<string, number> = {}
+      for (const [step, n] of Object.entries(pullRequests.value)) if (n) numbers[step] = n
+      const { id } = await api.startRun(workflow.value.id, { brief: content }, workspace.value, {
+        repo: needsRepo.value ? githubRepo.value : undefined,
+        pullRequests: numbers,
+      }, { project: jiraProject.value, issues: jiraIssues.value })
       await router.push({ name: 'run', params: { id } })
     } else {
       const { id } = await api.createChat(provider.value, content)
@@ -56,16 +81,41 @@ async function send(content: string) {
 </script>
 
 <template>
-  <div class="home">
+  <div class="home" data-testid="chats-page">
     <div class="hero">
-      <h1 class="greeting">
-        <span class="logo" aria-hidden="true">✦</span>
+      <h1 class="greeting" data-testid="chats-greeting">
+        <img class="logo" src="/favicon.svg" alt="" aria-hidden="true" width="36" height="36" />
         {{ workflow ? `Run ${workflow.id}` : 'What can I help with?' }}
       </h1>
 
-      <p v-if="loading" aria-busy="true" class="muted center">Loading…</p>
-      <p v-else-if="loadError" role="alert" class="error center">Could not load: {{ loadError }}</p>
+      <p v-if="loading" data-testid="chats-loading" aria-busy="true" class="muted center">Loading…</p>
+      <p v-else-if="loadError" role="alert" class="error center" data-testid="chats-load-error">Could not load: {{ loadError }}</p>
       <template v-else>
+        <WorkspacePicker
+          v-if="workflow"
+          v-model="workspace"
+          v-model:github="githubRepo"
+          :github-steps="needsRepo"
+          class="workspace-row"
+          :disabled="sending"
+        />
+        <PullRequestFields
+          v-if="workflow && readsPullRequests"
+          v-model="pullRequests"
+          :steps="runSteps"
+          :repo="githubRepo"
+          class="workspace-row"
+          :disabled="sending"
+        />
+        <GitHubWriteNotice v-if="workflow" :steps="runSteps" :repo="githubRepo" class="workspace-row" />
+        <JiraFields
+          v-if="workflow"
+          v-model:project="jiraProject"
+          v-model:issues="jiraIssues"
+          :steps="runSteps"
+          :disabled="sending"
+          class="workspace-row"
+        />
         <ChatComposer
           ref="composer"
           v-model="message"
@@ -81,37 +131,63 @@ async function send(content: string) {
                 <rect x="14" y="14" width="7" height="7" rx="1.5" />
                 <path d="M10 6.5h4a3 3 0 0 1 3 3V14" />
               </svg>
-              <select v-model="workflowId" name="workflow" aria-label="Workflow">
+              <select v-model="workflowId" name="workflow" aria-label="Workflow" data-testid="chats-workflow-select">
                 <option value="">No workflow</option>
                 <option v-for="w in workflows" :key="w.id" :value="w.id">{{ w.id }}</option>
               </select>
             </label>
-            <label v-if="!workflow" class="pill" title="Provider">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
-              </svg>
-              <select v-model="provider" name="provider" aria-label="Provider" required>
+            <label v-if="!workflow" class="pill provider-pill" title="Provider">
+              <ProviderIcon v-if="provider" :provider="provider" size="sm" class="pill-provider-icon" />
+              <select v-model="provider" name="provider" aria-label="Provider" data-testid="chats-provider-select" required>
                 <option v-for="id in providers" :key="id" :value="id">{{ id }}</option>
               </select>
             </label>
           </template>
         </ChatComposer>
 
-        <p v-if="sendError" role="alert" class="error center">{{ sendError }}</p>
-        <ol v-else-if="workflow" class="steps" aria-label="Workflow steps">
-          <li v-for="(step, index) in workflow.steps" :key="step.id">
-            <span class="step-index">{{ index + 1 }}</span>
-            {{ step.id }}
-            <span class="muted">· {{ step.provider }}</span>
-          </li>
+        <p v-if="sendError" role="alert" class="error center" data-testid="chats-send-error">{{ sendError }}</p>
+        <ol v-else-if="workflow" class="steps" aria-label="Workflow steps" data-testid="chats-workflow-steps">
+          <template v-for="(step, index) in workflow.steps" :key="step.id">
+            <li>
+              <span class="step-index">{{ index + 1 }}</span>
+              <ProviderIcon :provider="step.uses ? 'workflow' : step.provider" size="sm" />
+              <span class="step-name">{{ step.id }}</span>
+              <span class="muted">· {{ step.uses ? `runs ${step.uses}` : step.provider }}</span>
+            </li>
+            <li v-if="index < workflow.steps.length - 1" class="step-sep" aria-hidden="true">→</li>
+          </template>
         </ol>
-        <p v-else class="hint muted center">Enter to send · Shift+Enter for a new line</p>
+        <template v-else>
+          <div v-if="workflows.length" class="quick-workflows" aria-label="Quick start a workflow">
+            <span class="quick-label">Or run a workflow:</span>
+            <button
+              v-for="w in workflows.slice(0, 4)"
+              :key="w.id"
+              type="button"
+              class="quick-chip"
+              @click="workflowId = w.id; composer?.focus()"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                <path d="M10 6.5h4a3 3 0 0 1 3 3V14" />
+              </svg>
+              <span>{{ w.id }}</span>
+              <span class="quick-steps">{{ w.steps.length }}</span>
+            </button>
+          </div>
+          <p class="hint muted center" data-testid="chats-hint">Enter to send · Shift+Enter for a new line</p>
+        </template>
       </template>
     </div>
   </div>
 </template>
 
 <style scoped>
+.workspace-row {
+  width: 100%;
+  margin-bottom: 0.75rem;
+}
 .home {
   min-height: 100%;
   display: flex;
@@ -132,8 +208,13 @@ async function send(content: string) {
   color: var(--app-text);
 }
 .logo {
-  color: var(--app-accent);
-  margin-right: 0.25rem;
+  display: inline-block;
+  width: 2.1rem;
+  height: 2.1rem;
+  margin-right: 0.5rem;
+  border-radius: 0.55rem;
+  vertical-align: -0.45rem;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.35);
 }
 .center {
   text-align: center;
@@ -169,6 +250,14 @@ async function send(content: string) {
   height: 0.9375rem;
   pointer-events: none;
 }
+.pill-provider-icon {
+  position: absolute;
+  left: 0.45rem;
+  pointer-events: none;
+}
+.provider-pill select {
+  padding-left: 1.95rem;
+}
 .pill select {
   width: auto;
   height: 2rem;
@@ -188,12 +277,66 @@ async function send(content: string) {
   box-shadow: none;
 }
 
+.quick-workflows {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  margin-top: 1.15rem;
+}
+.quick-label {
+  font-size: 0.75rem;
+  color: var(--app-muted);
+  margin-right: 0.15rem;
+}
+.quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--app-border);
+  border-radius: 999px;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.quick-chip:hover {
+  background: var(--app-surface);
+  border-color: color-mix(in srgb, var(--app-text) 20%, var(--app-border));
+}
+.quick-chip svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  color: var(--app-muted);
+}
+.quick-steps {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.15rem;
+  height: 1.15rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
 .steps {
   list-style: none;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: center;
-  gap: 0.5rem;
+  gap: 0.4rem;
   margin: 1rem 0 0;
   padding: 0;
   font-size: 0.8125rem;
@@ -203,10 +346,21 @@ async function send(content: string) {
   align-items: center;
   gap: 0.375rem;
   margin: 0;
-  padding: 0.25rem 0.75rem 0.25rem 0.375rem;
+  padding: 0.25rem 0.7rem 0.25rem 0.375rem;
   border: 1px solid var(--app-border);
   border-radius: 999px;
+  background: var(--app-card-bg);
   list-style: none;
+}
+.steps li.step-sep {
+  border: 0;
+  padding: 0 0.1rem;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.75rem;
+}
+.step-name {
+  font-weight: 500;
 }
 .step-index {
   display: inline-flex;

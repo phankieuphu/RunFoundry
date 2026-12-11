@@ -55,7 +55,7 @@ Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make 
 | **Provider** | A way to get text from an AI, such as the `codex`, `claude` or `agy` CLI, or the demo stub. Interface: `Generate(ctx, prompt) → text`. |
 | **Agent** *(planned)* | A named role in a workflow, for example "script writer". It combines a provider, an instruction template and a timeout. |
 | **Workflow** | A reusable template: what the form asks for (inputs), which agents are available, and how they run. Each saved change creates a new **version**. |
-| **Mode** | `sequential`: steps run in a fixed order (today). `orchestrated` *(planned)*: an orchestrator agent decides which agent runs next. |
+| **Mode** | `sequential`: steps run in a fixed order, except that steps with `needs` run as soon as the steps they need succeed, so independent agents run in parallel (today; see [Parallel agents](#parallel-agents)). `orchestrated` *(planned)*: an orchestrator agent decides which agent runs next. |
 | **Run** | One execution of one workflow version with the user's form input. It stores a snapshot of the workflow, so later edits to the workflow do not change past runs. States: `queued` *(planned)*, `running`, `waiting_approval` *(planned)*, `succeeded`, `failed`, `canceled`, `interrupted`. |
 | **Attempt** | One try of one step in a run, with its output or error. A retry adds a new attempt. |
 | **Chat** | A free-form conversation with one provider, outside any workflow. Each reply gets the conversation so far as a transcript; the oldest turns are dropped past 1 MiB. Chats reply independently of runs and of each other, one reply at a time per chat. |
@@ -232,11 +232,19 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `PUT` | `/api/workflows/{id}` | Save a new version (phase 3, *planned*) |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it (phase 3, *planned*) |
 | `GET` | `/api/runs` | Run history, newest first |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}}` → `201 {id}`; `version` added with versioned workflows |
-| `GET` | `/api/runs/{id}` | Full run: state, brief, steps, attempts; decisions later |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `version` added with versioned workflows |
+| `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
+| `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
+| `GET` | `/api/github/owners` | The signed-in user and their organizations |
+| `GET` | `/api/github/repos?owner=&q=&page=` | Repositories of an owner, most recently updated first, filtered by `q`, 30 per page |
+| `GET` | `/api/github/pulls?repo=` | Open pull requests of `owner/repo`, for the number suggestions |
+| `GET` | `/api/jira/account` | The Jira user the credentials belong to, and the site; `503` when Jira is not connected |
+| `GET` | `/api/jira/projects` | Projects that user can see, sorted by key |
+| `GET` | `/api/runs/{id}` | Full run: state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
 | `GET` | `/api/runs/{id}/events` | SSE stream of run changes *(planned)* |
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
-| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204` |
+| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again |
+| `POST` | `/api/runs/{id}/continue` | Finish stopped steps from their partial output → `204`. `?step=<id>` continues one step; other unfinished steps start over |
 | `POST` | `/api/runs/{id}/approve` | Continue a run waiting for approval (phase 5, *planned*) |
 | `GET` | `/api/runs/{id}/export` | Download the result as Markdown |
 | `GET` | `/api/chats` | Chats, most recently active first |
@@ -329,7 +337,169 @@ steps:
       {{ steps.outline.output }}
 ```
 
-### Planned: inputs, agents and modes
+### Parallel agents
+
+A step can list the steps it waits for in `needs`. Steps whose needs have all succeeded run at the same time, up to `-max-parallel` (default 4) per run. A workflow with parallel steps still has one Run button, one run ID and one history entry.
+
+```yaml
+version: 1
+id: second-opinion
+steps:
+  - id: agent-a
+    provider: claude
+    needs: []                  # start immediately
+    prompt: "Answer: {{ input.brief }}"
+  - id: agent-b
+    provider: codex
+    needs: []                  # runs alongside agent-a
+    prompt: "Answer: {{ input.brief }}"
+  - id: combine                # optional: a workflow can end after the agents
+    provider: claude
+    needs: [agent-a, agent-b]  # waits for both
+    prompt: |
+      Merge these answers:
+      {{ steps.agent-a.output }}
+      {{ steps.agent-b.output }}
+```
+
+- **Omitting `needs`** means "after the step listed before me", so existing workflows stay sequential. `needs: []` starts the step when the run starts.
+- **Checked before a run starts.** `needs` may only name steps listed earlier, which rules out cycles. `{{ steps.<id>.output }}` may only name a step the step needs, directly or through other steps.
+- **Failures.** When an agent fails, agents that do not depend on it keep running. Steps that need it are shown as blocked and the run fails once nothing else can run. **Retry** reuses every successful output and runs only the unfinished steps. **Continue** can target one agent's partial output. **Cancel run** stops every running agent.
+- **Editor.** *Add parallel agent* adds a sibling with the same prerequisites. *Add step after group* adds a step that needs every agent in the group. The workflow assistant can also lay out parallel agents from a request like "have two agents answer independently, then combine their answers".
+
+### Workspace folder
+
+A run can use a local folder as its **workspace**, chosen with **Choose folder…** on the New Run form, or in New chat once a workflow is selected. The workflow itself doesn't name a folder, so it stays reusable across projects.
+
+- Every step of the run, including parallel agents, runs with the workspace as its working directory. Agents can **read** files there but not change them: Claude gets only its `Read`, `Glob` and `Grep` tools, and Codex runs in its read-only sandbox. Antigravity runs there with its own `--sandbox` setting; whether it reads files in print mode is not verified yet.
+- The path is stored with the run and shown on the run page. Retry and Continue reuse it.
+- If the folder is moved or deleted, Retry and Continue refuse with the saved path instead of running somewhere else. A step that is about to start when the folder disappears fails with the same message.
+- Without a workspace, each step runs in its own temporary folder, which is deleted afterwards. A workspace is never deleted.
+
+### GitHub steps
+
+A step with `provider: github` runs a GitHub **action** with the GitHub CLI (`gh`) instead of asking an AI. Its output is Markdown that later steps use like any other output.
+
+| Action | Fields | Output |
+| --- | --- | --- |
+| `read_pull_request` | `repo?`, `number?` | Title, state, branches, description, changed files, comments and the diff (cut at 200 KiB) |
+| `create_issue` | `repo?`, `title`, `body?`, `labels?` | `Created issue #N in owner/repo: URL`, the title and body |
+| `create_pull_request` | `repo?`, `title`, `head`, `base?`, `body?`, `labels?`, `draft?` | `Created pull request #N in owner/repo: URL`, the branches and body |
+| `close_issue` | `repo?`, `number`, `reason?` | `Closed issue #N in owner/repo: URL` |
+| `close_pull_request` | `repo?`, `number` | `Closed pull request #N in owner/repo: URL` |
+
+There is no merge or delete action.
+
+```yaml
+steps:
+  - id: pr
+    provider: github
+    action: read_pull_request      # number omitted: asked when the run starts
+  - id: review
+    provider: claude
+    prompt: "Find bugs in this pull request:\n\n{{ steps.pr.output }}"
+    needs: [pr]
+  - id: file_bugs
+    provider: github
+    action: create_issue
+    title: "Bugs found in review: {{ input.brief }}"
+    body: "{{ steps.review.output }}"
+    labels: [bug]
+    needs: [review]
+```
+
+- `title`, `body`, `head` and `base` may use `{{ input.brief }}` and `{{ steps.<id>.output }}`. Titles are joined onto one line and cut at 256 characters, bodies at GitHub's 65,536. Bodies go to `gh` on stdin.
+- `repo` is optional. Without it, the New Run form and New chat show **Choose repository…**, a GitHub tab next to the local folder picker. `read_pull_request` without `number` asks for one and suggests the open pull requests.
+- `create_pull_request` opens a pull request from a branch that is **already pushed**; `base` defaults to the repository's default branch.
+- `close_issue` and `close_pull_request` need a fixed `number`; it is never asked when the run starts. `reason` is `completed` (the default) or `not planned`. A pull request is closed without merging, and its branch is kept. Closing something already closed succeeds, so a retry is safe; closing a merged pull request fails.
+- **No duplicates on retry.** A retried `create_issue` first looks for an open issue by the signed-in user with the same title and reuses it. `create_pull_request` reuses the pull request already open for the same branch.
+- **Demo mode** (without `-live`) still reads from GitHub but changes nothing: write steps output what they would have created or closed.
+- Before a run that writes, the New Run form and New chat show which steps will create what, and where.
+- The repository and pull request numbers are stored with the run and shown on the run page.
+- `gh` must be installed and signed in (`gh auth login`); writes happen as that account. Without it, the picker says so and starting the run fails with `503`.
+- In the workflow editor, choose **github** under **Runs with**, then an **Action**.
+
+### Jira steps
+
+A step with `provider: jira` reads or writes Jira through its REST API instead of asking an AI. Its output is Markdown that later steps use like any other output.
+
+**Connect Jira once.** Set these environment variables before starting the app, then restart it:
+
+| Variable | Value |
+| --- | --- |
+| `JIRA_URL` | Your site, such as `https://your-site.atlassian.net` (must be `https`) |
+| `JIRA_EMAIL` | The email of your Atlassian account |
+| `JIRA_API_TOKEN` | An API token from <https://id.atlassian.com/manage-profile/security/api-tokens> |
+
+For Jira Data Center, leave `JIRA_EMAIL` empty and set `JIRA_API_TOKEN` to a personal access token. The token stays in the server's environment: it is never stored, logged or sent to the browser. Steps act as that account, with its permissions.
+
+| Action | Fields | Output |
+| --- | --- | --- |
+| `read_issue` | `issue?` | Key, summary, URL, type, status, priority, people, labels, description (cut at 100 KiB) and the 30 newest comments |
+| `create_issue` | `project?`, `title`, `body?`, `issue_type?`, `labels?` | `Created Jira issue ABC-12 in ABC: URL`, the summary and description |
+| `add_comment` | `issue?`, `body` | `Commented on Jira issue ABC-1: URL` and the comment |
+
+Nothing transitions, edits or deletes issues.
+
+```yaml
+steps:
+  - id: ticket
+    provider: jira
+    action: read_issue             # issue omitted: asked when the run starts
+  - id: plan
+    provider: claude
+    prompt: "Plan the work for this ticket:\n\n{{ steps.ticket.output }}"
+    needs: [ticket]
+  - id: reply
+    provider: jira
+    action: add_comment            # comments on the issue given at start
+    body: "{{ steps.plan.output }}"
+    needs: [plan]
+```
+
+- `title` (the summary) and `body` (the description or comment) may use `{{ input.brief }}` and `{{ steps.<id>.output }}`. Summaries are joined onto one line and cut at 255 characters; descriptions and comments at Jira's 32,767. Text is sent as-is, so Markdown shows as plain text in Jira.
+- `project` is optional. Without it, the New Run form and New chat show a **Jira project** list. `read_issue` and `add_comment` without `issue` ask for an issue key such as `ABC-123`.
+- `issue_type` defaults to `Task`; it must be a type the project has, such as `Bug` or `Story`.
+- **No duplicates on retry.** A retried `create_issue` first looks for an issue you reported in the project in the last 7 days with the same summary. A retried `add_comment` looks for your comment with the same text on that issue.
+- **Demo mode** (without `-live`) still reads from Jira but creates nothing.
+- Before a run that writes, the form says which steps will create what, and where. The project and issue keys are stored with the run and shown on the run page.
+- A workflow run by a **Run workflow** step uses the parent run's Jira project; its issue keys are asked under IDs such as `a/ticket`.
+- Without the variables, the form shows what to set, and starting a run with Jira steps fails with `503`.
+- In the workflow editor, choose **jira** under **Runs with**, then an **Action**.
+
+### Running a workflow inside another
+
+A step can run a whole saved workflow, like a reusable GitHub Actions workflow. In the editor, use **Add step → Run workflow**, pick a workflow, and optionally give it a brief.
+
+```yaml
+steps:
+  - id: plan
+    provider: claude
+    prompt: "Plan two angles for: {{ input.brief }}"
+  - id: take_a
+    uses: summarize                    # a saved workflow's ID
+    with:
+      brief: "Angle A of {{ steps.plan.output }}"
+    needs: [plan]
+  - id: take_b
+    uses: summarize                    # no with: gets this workflow's brief
+    needs: [plan]
+  - id: compare
+    provider: claude
+    prompt: "Compare:\n{{ steps.take_a.output }}\n---\n{{ steps.take_b.output }}"
+    needs: [take_a, take_b]
+```
+
+- `with.brief` is the only input. It may use `{{ input.brief }}` and the outputs of steps the Run workflow step needs. Without it, the child gets the parent's brief.
+- The step's output, `{{ steps.<id>.output }}`, is the child's combined result in the same Markdown as **Download Markdown**: `# <workflow>` and a `## <step>` section per step.
+- **One run.** When a run starts, each Run workflow step is replaced by the child's steps, named `<step>/<child step>` (for example `take_a/outline`), then a step with the original ID that combines them. The child's first steps wait for what the Run workflow step waited for. Calling the same workflow twice gives two independent sets of steps, which run in parallel when their needs allow.
+- The child's steps use the run's local folder and GitHub repository. Pull request numbers for its `read_pull_request` steps are asked on the start form, keyed `<step>/<child step>`.
+- **Snapshot.** The run stores the expanded steps. Editing the child changes later runs only; Retry and Continue keep the version the run started with. Retry resumes unfinished steps, including inside a child, and keeps the outputs of steps that succeeded. Cancel stops the child's running steps.
+- **Checks.** Saving refuses a missing workflow, an input other than `brief`, a reference to a step that is not needed, and loops such as `a → b → a`; the error shows the path. A workflow that another one runs cannot be deleted. Nesting is limited to 8 levels and 1,000 steps in all.
+- On the run page, a Run workflow step is a card with **N steps of <workflow>**, which expands to the child's steps; it opens on its own while they run or after one fails.
+- The editor's AI chat knows the saved workflows and uses `uses` when asked to reuse one.
+
+
 
 ```yaml
 version: 2
@@ -455,7 +625,7 @@ Today's stubs map to the plan as follows: `StateryService.Plan/Execute` becomes 
 | 2 — Workflows in Postgres | `workflows` + `workflow_versions` tables, YAML import, runs pin a version | Editing a workflow creates version N+1, and old runs still show version N |
 | 3 — Workflow editor | YAML editor (CodeMirror) with server-side validation and line-level errors, create, version and archive workflows | A new workflow is created without touching files |
 | 4 — Orchestrator | `mode: orchestrated`, decision schema, validation and repair, budgets, `plan_decisions` log, resume after restart | Orchestrated boxing lesson finishes, and a forced bad decision is rejected and repaired |
-| 5 — Checkpoints and parallel | `approval: true` pauses, parallel agent calls | A run waits for approval, then continues; two independent agents run at once |
+| 5 — Checkpoints and parallel | `approval: true` pauses; parallel agent calls ✅ (`needs`) | A run waits for approval, then continues; two independent agents run at once ✅ |
 
 ## Decisions
 
