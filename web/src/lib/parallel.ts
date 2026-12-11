@@ -130,3 +130,157 @@ export function ancestors(steps: readonly GraphStep[], index: number): Set<numbe
   }
   return found
 }
+
+export type DropTarget =
+  | { kind: 'stage'; stage: number }
+  | { kind: 'parallel'; stepIndex: number }
+
+export interface DropValidation {
+  valid: boolean
+  noOp?: boolean
+  reason?: string
+}
+
+const STEP_REF_RE = /\{\{\s*steps\.([a-zA-Z0-9_-]+)\.output\s*\}\}/g
+
+/** Extracts all step IDs referenced via {{ steps.<id>.output }} in the given text. */
+export function extractStepRefs(text: string): string[] {
+  const refs = new Set<string>()
+  let match: RegExpExecArray | null
+  STEP_REF_RE.lastIndex = 0
+  while ((match = STEP_REF_RE.exec(text)) !== null) {
+    if (match[1]) refs.add(match[1])
+  }
+  return [...refs]
+}
+
+interface StagePlan<T extends GraphStep> {
+  stages: T[][]
+  noOp: boolean
+}
+
+function buildDropStages<T extends GraphStep>(
+  steps: readonly T[],
+  fromIndex: number,
+  target: DropTarget,
+): StagePlan<T> | null {
+  const dragged = steps[fromIndex]
+  if (!dragged) return null
+
+  const groups = parallelGroups(steps, (_, i) => resolvedNeeds(steps, i))
+  const fromStage = groups.findIndex((g) => g.includes(fromIndex))
+  if (fromStage === -1) return null
+
+  if (target.kind === 'parallel') {
+    const targetStep = steps[target.stepIndex]
+    if (!targetStep) return null
+    if (target.stepIndex === fromIndex || groups[fromStage]!.includes(target.stepIndex)) {
+      return { stages: groups.map((g) => g.map((i) => steps[i]!)), noOp: true }
+    }
+    const stages = groups
+      .map((g) => g.filter((i) => i !== fromIndex).map((i) => steps[i]!))
+      .filter((g) => g.length > 0)
+    const destStage = stages.find((g) => g.some((s) => s.key === targetStep.key))
+    if (!destStage) return null
+    destStage.push(dragged)
+    return { stages, noOp: false }
+  }
+
+  // target.kind === 'stage'
+  if (target.stage < 0 || target.stage > groups.length) return null
+  if (groups[fromStage]!.length === 1 && (target.stage === fromStage || target.stage === fromStage + 1)) {
+    return { stages: groups.map((g) => g.map((i) => steps[i]!)), noOp: true }
+  }
+
+  let insertAt = target.stage
+  const stages: T[][] = []
+  groups.forEach((g, gIdx) => {
+    const kept = g.filter((i) => i !== fromIndex).map((i) => steps[i]!)
+    if (kept.length > 0) {
+      stages.push(kept)
+    } else if (gIdx < target.stage) {
+      insertAt--
+    }
+  })
+  stages.splice(Math.max(0, Math.min(insertAt, stages.length)), 0, [dragged])
+  return { stages, noOp: false }
+}
+
+/**
+ * Validates whether dragging steps[fromIndex] to target satisfies all
+ * {{ steps.<id>.output }} prompt references.
+ */
+export function validateDrop<T extends GraphStep & { id: string }>(
+  steps: readonly T[],
+  fromIndex: number,
+  target: DropTarget,
+  refsOf: (step: T) => readonly string[],
+): DropValidation {
+  const plan = buildDropStages(steps, fromIndex, target)
+  if (!plan) return { valid: false, reason: 'Invalid drop target' }
+  if (plan.noOp) return { valid: true, noOp: true }
+
+  const stageById = new Map<string, number>()
+  plan.stages.forEach((stage, sIdx) => {
+    for (const step of stage) {
+      const id = step.id.trim()
+      if (id) stageById.set(id, sIdx)
+    }
+  })
+
+  const dragged = steps[fromIndex]!
+  const draggedId = dragged.id.trim()
+
+  for (let sIdx = 0; sIdx < plan.stages.length; sIdx++) {
+    for (const step of plan.stages[sIdx]!) {
+      for (const refId of refsOf(step)) {
+        const refStage = stageById.get(refId)
+        if (refStage === undefined) continue
+        if (refStage >= sIdx) {
+          if (step.key === dragged.key) {
+            return { valid: false, reason: `Needs output from "${refId}"` }
+          }
+          if (draggedId && refId === draggedId) {
+            return { valid: false, reason: `"${step.id.trim() || 'Step'}" uses output from "${draggedId}"` }
+          }
+          return { valid: false, reason: `"${step.id.trim() || 'Step'}" needs output from "${refId}"` }
+        }
+      }
+    }
+  }
+
+  return { valid: true, noOp: false }
+}
+
+/**
+ * Moves steps[fromIndex] to target (either a sequential stage or into a
+ * parallel group) and rewires `needs` to match the resulting stage graph.
+ * Returns the moved step's new index, or -1 if the move is a no-op / invalid.
+ */
+export function moveStepToTarget<T extends GraphStep>(
+  steps: T[],
+  fromIndex: number,
+  target: DropTarget,
+): number {
+  const plan = buildDropStages(steps, fromIndex, target)
+  if (!plan || plan.noOp) return -1
+
+  const dragged = steps[fromIndex]!
+  const hasParallel = plan.stages.some((stage) => stage.length > 1)
+  const reordered: T[] = []
+
+  plan.stages.forEach((stage, sIdx) => {
+    const prevKeys = sIdx === 0 ? [] : plan.stages[sIdx - 1]!.map((s) => s.key)
+    for (const step of stage) {
+      if (hasParallel) {
+        step.needs = [...prevKeys]
+      } else {
+        delete step.needs
+      }
+      reordered.push(step)
+    }
+  })
+
+  steps.splice(0, steps.length, ...reordered)
+  return steps.findIndex((s) => s.key === dragged.key)
+}

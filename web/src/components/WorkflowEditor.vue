@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   errorMessage,
@@ -19,7 +19,19 @@ import {
 import { refreshChats } from '@/stores/chats'
 import ProviderIcon from './ProviderIcon.vue'
 import { pickProvider, settings } from '@/stores/settings'
-import { ancestors, canMove, groupOf, insertionIndex, listNames, parallelGroups, resolvedNeeds } from '@/lib/parallel'
+import {
+  ancestors,
+  canMove,
+  extractStepRefs,
+  groupOf,
+  insertionIndex,
+  listNames,
+  parallelGroups,
+  resolvedNeeds,
+  validateDrop,
+  type DropTarget,
+  type DropValidation,
+} from '@/lib/parallel'
 
 export interface DraftStep extends Omit<EditableStep, 'needs' | 'sequential'> {
   key: number
@@ -52,6 +64,8 @@ const emit = defineEmits<{
   /** Add a step that waits for every step in the group containing index. */
   'add-after-group': [index: number]
   'move-step': [from: number, to: number]
+  /** Drag-and-drop a step into a sequential stage or parallel with another step. */
+  'drop-step': [from: number, target: DropTarget]
   'remove-step': [index: number]
   'apply-draft': [draft: WorkflowDraft]
   save: []
@@ -358,6 +372,182 @@ function handleMoveStep(delta: number) {
   dirty.value = true
 }
 
+// --- Pointer drag-and-drop for reordering and parallel grouping ---
+const railBodyRef = ref<HTMLElement | null>(null)
+const draggingIndex = ref<number | null>(null)
+const dropTarget = ref<DropTarget | null>(null)
+const dropValidation = ref<DropValidation>({ valid: true, noOp: true })
+const ghostPos = ref({ x: 0, y: 0 })
+
+let pendingDrag: { index: number; startX: number; startY: number } | null = null
+let holdTimer: ReturnType<typeof setTimeout> | undefined
+let suppressNextClick = false
+
+const draggedStep = computed(() =>
+  draggingIndex.value !== null ? props.steps[draggingIndex.value] ?? null : null,
+)
+
+function stepRefs(step: DraftStep): string[] {
+  const fields = [
+    step.prompt,
+    step.body,
+    step.brief,
+    step.title,
+    step.repo,
+    step.head,
+    step.base,
+  ]
+  return extractStepRefs(fields.filter(Boolean).join('\n'))
+}
+
+function isStageDropActive(stage: number): boolean {
+  return (
+    draggingIndex.value !== null &&
+    dropTarget.value?.kind === 'stage' &&
+    dropTarget.value.stage === stage &&
+    !dropValidation.value.noOp
+  )
+}
+
+function isParallelDropActive(stepIndex: number): boolean {
+  return (
+    draggingIndex.value !== null &&
+    dropTarget.value?.kind === 'parallel' &&
+    dropTarget.value.stepIndex === stepIndex &&
+    !dropValidation.value.noOp
+  )
+}
+
+function computeDropTarget(clientX: number, clientY: number): DropTarget | null {
+  const rail = railBodyRef.value
+  if (!rail || draggingIndex.value === null) return null
+
+  // 1. Check direct hover over a step card (middle zone = parallel, top/bottom = stage reorder)
+  const nodeEls = rail.querySelectorAll<HTMLElement>('[data-step-index]')
+  for (const el of nodeEls) {
+    const rect = el.getBoundingClientRect()
+    if (clientX >= rect.left - 8 && clientX <= rect.right + 8 && clientY >= rect.top && clientY <= rect.bottom) {
+      const idx = Number(el.dataset.stepIndex)
+      const stage = Number(el.dataset.stageIndex)
+      if (Number.isNaN(idx) || Number.isNaN(stage)) continue
+      const ratio = (clientY - rect.top) / Math.max(1, rect.height)
+      if (ratio < 0.26) return { kind: 'stage', stage }
+      if (ratio > 0.74) return { kind: 'stage', stage: stage + 1 }
+      return { kind: 'parallel', stepIndex: idx }
+    }
+  }
+
+  // 2. Otherwise snap to the nearest stage boundary
+  const stageEls = Array.from(rail.querySelectorAll<HTMLElement>('[data-stage-index]'))
+  if (stageEls.length === 0) return null
+  for (let i = 0; i < stageEls.length; i++) {
+    const rect = stageEls[i]!.getBoundingClientRect()
+    const mid = rect.top + rect.height / 2
+    if (clientY < mid) return { kind: 'stage', stage: i }
+  }
+  return { kind: 'stage', stage: stageEls.length }
+}
+
+function activateDrag(index: number, clientX: number, clientY: number) {
+  draggingIndex.value = index
+  ghostPos.value = { x: clientX, y: clientY }
+  suppressNextClick = true
+  const target = computeDropTarget(clientX, clientY)
+  dropTarget.value = target
+  dropValidation.value = target
+    ? validateDrop(props.steps, index, target, stepRefs)
+    : { valid: true, noOp: true }
+}
+
+function onDragPointerMove(event: PointerEvent) {
+  if (pendingDrag && draggingIndex.value === null) {
+    const dist = Math.hypot(event.clientX - pendingDrag.startX, event.clientY - pendingDrag.startY)
+    if (dist >= 5) {
+      clearTimeout(holdTimer)
+      activateDrag(pendingDrag.index, event.clientX, event.clientY)
+    }
+    return
+  }
+  if (draggingIndex.value === null) return
+  event.preventDefault()
+  ghostPos.value = { x: event.clientX, y: event.clientY }
+  const target = computeDropTarget(event.clientX, event.clientY)
+  dropTarget.value = target
+  dropValidation.value = target
+    ? validateDrop(props.steps, draggingIndex.value, target, stepRefs)
+    : { valid: true, noOp: true }
+}
+
+function finishDrag(commit: boolean) {
+  clearTimeout(holdTimer)
+  const from = draggingIndex.value
+  const target = dropTarget.value
+  const validation = dropValidation.value
+
+  pendingDrag = null
+  draggingIndex.value = null
+  dropTarget.value = null
+  dropValidation.value = { valid: true, noOp: true }
+  window.removeEventListener('pointermove', onDragPointerMove)
+  window.removeEventListener('pointerup', onDragPointerUp)
+  window.removeEventListener('pointercancel', onDragPointerCancel)
+  window.removeEventListener('keydown', onDragKeyDown)
+
+  if (commit && from !== null && target && validation.valid && !validation.noOp) {
+    const movedKey = props.steps[from]?.key
+    emit('drop-step', from, target)
+    dirty.value = true
+    nextTick(() => {
+      if (movedKey !== undefined) {
+        const nextIdx = props.steps.findIndex((s) => s.key === movedKey)
+        if (nextIdx !== -1) selectedIndex.value = nextIdx
+      }
+    })
+  }
+  if (suppressNextClick) {
+    setTimeout(() => {
+      suppressNextClick = false
+    }, 0)
+  }
+}
+
+function onDragPointerUp() {
+  finishDrag(true)
+}
+
+function onDragPointerCancel() {
+  finishDrag(false)
+}
+
+function onDragKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    finishDrag(false)
+  }
+}
+
+function onStepPointerDown(index: number, event: PointerEvent) {
+  if (event.button !== 0 || props.saving || props.steps.length <= 1) return
+  pendingDrag = { index, startX: event.clientX, startY: event.clientY }
+  clearTimeout(holdTimer)
+  holdTimer = setTimeout(() => {
+    if (pendingDrag && draggingIndex.value === null) {
+      activateDrag(pendingDrag.index, pendingDrag.startX, pendingDrag.startY)
+    }
+  }, 160)
+  window.addEventListener('pointermove', onDragPointerMove, { passive: false })
+  window.addEventListener('pointerup', onDragPointerUp)
+  window.addEventListener('pointercancel', onDragPointerCancel)
+  window.addEventListener('keydown', onDragKeyDown)
+}
+
+function onStepClick(index: number) {
+  if (suppressNextClick) return
+  selectStep(index)
+}
+
+onBeforeUnmount(() => finishDrag(false))
+
 function handleRemoveStep() {
   if (props.steps.length <= 1) return
   const idx = selectedIndex.value
@@ -570,7 +760,7 @@ function onSubmit() {
           <span class="panel-bar-meta" data-testid="workflow-steps-count">{{ steps.length }} step{{ steps.length === 1 ? '' : 's' }}</span>
         </div>
 
-        <div class="rail-body">
+        <div ref="railBodyRef" :class="['rail-body', { 'is-dragging-rail': draggingIndex !== null }]">
           <!-- Run Input Brief Anchor -->
           <div class="brief-anchor">
             <span class="anchor-icon" aria-hidden="true">
@@ -594,7 +784,19 @@ function onSubmit() {
             v-for="(group, stage) in groups"
             :key="steps[group[0]!]!.key"
             class="step-node-wrap"
+            :data-stage-index="stage"
           >
+            <!-- Insertion line before this stage -->
+            <div
+              v-if="isStageDropActive(stage)"
+              :class="['drop-line', { blocked: !dropValidation.valid }]"
+              :data-testid="`workflow-drop-stage-${stage}`"
+            >
+              <span v-if="!dropValidation.valid && dropValidation.reason" class="drop-reason">
+                {{ dropValidation.reason }}
+              </span>
+            </div>
+
             <div
               :class="{ 'parallel-lane': group.length > 1 }"
               :data-testid="group.length > 1 ? `workflow-parallel-group-${stage}` : undefined"
@@ -605,10 +807,33 @@ function onSubmit() {
             <template v-for="step in [steps[idx]!]" :key="step.key">
             <button
               type="button"
-              :class="['step-node', { active: idx === selectedIndex }]"
+              :class="[
+                'step-node',
+                {
+                  active: idx === selectedIndex,
+                  draggable: steps.length > 1 && !saving,
+                  'is-dragging': draggingIndex === idx,
+                  'drop-parallel': isParallelDropActive(idx) && dropValidation.valid,
+                  'drop-blocked': isParallelDropActive(idx) && !dropValidation.valid,
+                },
+              ]"
+              :data-step-index="idx"
+              :data-stage-index="stage"
               :data-testid="`workflow-step-node-${idx}`"
-              @click="selectStep(idx)"
+              :title="isParallelDropActive(idx) && !dropValidation.valid ? dropValidation.reason : undefined"
+              @pointerdown="onStepPointerDown(idx, $event)"
+              @click="onStepClick(idx)"
             >
+              <span v-if="steps.length > 1 && !saving" class="drag-grip" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <circle cx="5.5" cy="3.5" r="1.2" />
+                  <circle cx="10.5" cy="3.5" r="1.2" />
+                  <circle cx="5.5" cy="8" r="1.2" />
+                  <circle cx="10.5" cy="8" r="1.2" />
+                  <circle cx="5.5" cy="12.5" r="1.2" />
+                  <circle cx="10.5" cy="12.5" r="1.2" />
+                </svg>
+              </span>
               <span :class="['node-num', { active: idx === selectedIndex }]">{{ idx + 1 }}</span>
               <div class="node-info">
                 <div class="node-id">{{ step.id.trim() || '(unnamed step)' }}</div>
@@ -634,7 +859,21 @@ function onSubmit() {
                 </div>
               </div>
               <span
-                v-if="step.timeout?.trim() || step.responseStructure?.trim()"
+                v-if="isParallelDropActive(idx) && dropValidation.valid"
+                class="drop-badge"
+                data-testid="workflow-drop-parallel-badge"
+              >
+                Run in parallel
+              </span>
+              <span
+                v-else-if="isParallelDropActive(idx) && !dropValidation.valid && dropValidation.reason"
+                class="drop-badge blocked"
+                data-testid="workflow-drop-blocked-badge"
+              >
+                {{ dropValidation.reason }}
+              </span>
+              <span
+                v-else-if="step.timeout?.trim() || step.responseStructure?.trim()"
                 class="adv-dot"
                 title="Has advanced options"
               ></span>
@@ -661,6 +900,32 @@ function onSubmit() {
               </svg>
             </div>
           </div>
+
+          <!-- Insertion line after the last stage -->
+          <div
+            v-if="isStageDropActive(groups.length)"
+            :class="['drop-line', { blocked: !dropValidation.valid }]"
+            :data-testid="`workflow-drop-stage-${groups.length}`"
+          >
+            <span v-if="!dropValidation.valid && dropValidation.reason" class="drop-reason">
+              {{ dropValidation.reason }}
+            </span>
+          </div>
+
+          <Teleport to="body">
+            <div
+              v-if="draggedStep && draggingIndex !== null"
+              :class="['drag-ghost', { blocked: !dropValidation.valid }]"
+              :style="{ left: `${ghostPos.x + 14}px`, top: `${ghostPos.y + 14}px` }"
+              aria-hidden="true"
+            >
+              <span class="node-num active">{{ draggingIndex + 1 }}</span>
+              <span class="ghost-id">{{ draggedStep.id.trim() || '(unnamed step)' }}</span>
+              <span v-if="!dropValidation.valid && dropValidation.reason" class="ghost-reason">
+                · {{ dropValidation.reason }}
+              </span>
+            </div>
+          </Teleport>
 
           <div class="add-step-wrap">
             <button
@@ -2417,6 +2682,150 @@ function onSubmit() {
   margin: 0;
   font-size: 0.75rem;
   border-radius: 0.5rem;
+}
+
+/* Drag-and-drop styles */
+.rail-body.is-dragging-rail {
+  user-select: none;
+  cursor: grabbing;
+}
+.step-node.draggable {
+  cursor: grab;
+  touch-action: none;
+}
+.step-node.is-dragging {
+  opacity: 0.38;
+  border-style: dashed;
+  cursor: grabbing;
+}
+.drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--app-muted);
+  opacity: 0.45;
+  flex: none;
+  margin-left: -0.2rem;
+  margin-right: -0.15rem;
+  transition: opacity 0.15s ease;
+}
+.step-node:hover .drag-grip,
+.step-node.active .drag-grip {
+  opacity: 0.85;
+}
+.drag-grip svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.drop-line {
+  position: relative;
+  height: 3px;
+  margin: 0.3rem 0.25rem;
+  border-radius: 999px;
+  background: var(--app-accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--app-accent) 60%, transparent);
+}
+.drop-line::before,
+.drop-line::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--app-accent);
+  transform: translateY(-50%);
+}
+.drop-line::before {
+  left: -3px;
+}
+.drop-line::after {
+  right: -3px;
+}
+.drop-line.blocked {
+  background: var(--app-danger);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--app-danger) 55%, transparent);
+}
+.drop-line.blocked::before,
+.drop-line.blocked::after {
+  background: var(--app-danger);
+}
+.drop-reason {
+  position: absolute;
+  left: 50%;
+  top: -1.45rem;
+  transform: translateX(-50%);
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  background: var(--app-danger);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 500;
+  white-space: nowrap;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.step-node.drop-parallel {
+  border-color: var(--app-accent);
+  border-style: dashed;
+  background: var(--app-accent-bg);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-accent) 25%, transparent);
+}
+.step-node.drop-blocked {
+  border-color: var(--app-danger);
+  border-style: dashed;
+  background: var(--app-danger-bg);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-danger) 25%, transparent);
+}
+.drop-badge {
+  flex: none;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background: var(--app-accent);
+  color: var(--pico-primary-inverse);
+  font-size: 0.66rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.drop-badge.blocked {
+  background: var(--app-danger);
+  color: #fff;
+  max-width: 9.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drag-ghost {
+  position: fixed;
+  z-index: 200;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.42rem 0.7rem;
+  border: 1px solid var(--app-accent);
+  border-radius: 0.55rem;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-size: 0.8rem;
+  font-weight: 500;
+  box-shadow: var(--app-shadow);
+  pointer-events: none;
+}
+.drag-ghost.blocked {
+  border-color: var(--app-danger);
+}
+.ghost-id {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ghost-reason {
+  color: var(--app-danger);
+  font-size: 0.72rem;
+  font-weight: 500;
 }
 
 .mono {
