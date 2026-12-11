@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import type { RunState } from '@/api/client'
 
-defineProps<{ state: RunState | 'pending' }>()
+defineProps<{ state: RunState | 'pending' | 'blocked' }>()
 </script>
 
 <template>
-  <span :class="['state', state]">
+  <span :class="['state', state]" data-testid="state-badge" :data-state="state">
     <span class="dot" aria-hidden="true"></span>
     {{ state }}
   </span>
@@ -55,6 +55,11 @@ defineProps<{ state: RunState | 'pending' }>()
   color: var(--app-warning);
   background: var(--app-warning-bg);
   border-color: transparent;
+}
+/* Waiting on a step that failed: nothing will happen without a retry. */
+.blocked {
+  color: var(--app-danger);
+  border-style: dashed;
 }
 
 @keyframes pulse-dot {

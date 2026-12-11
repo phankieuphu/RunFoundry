@@ -1,15 +1,47 @@
 package ports
 
-import "ai-workflow-runner/internal/domain/entity"
+import (
+	"context"
 
-// RunService executes workflow definitions one run at a time.
+	"ai-workflow-runner/internal/domain/entity"
+)
+
+// RunService executes workflow definitions one run at a time. Within a run,
+// steps whose prerequisites have succeeded run concurrently.
 type RunService interface {
+	// Validate checks def, including the workflows its Run workflow steps
+	// run, as saved in the catalog.
 	Validate(def entity.Definition) error
-	Start(def entity.Definition, brief string) (string, error)
+	// ValidateWith is Validate with lookup in place of the catalog; def itself
+	// is found under its own ID.
+	ValidateWith(def entity.Definition, lookup entity.WorkflowLookup) error
+	// Expand returns def with each Run workflow step replaced by the steps of
+	// the workflow it runs, followed by a step that combines their results:
+	// the definition a run of def executes.
+	Expand(def entity.Definition) (entity.Definition, error)
+	// Start runs def with brief. workspace is an optional local folder that
+	// every step runs in; it must be an existing, readable directory.
+	Start(def entity.Definition, brief, workspace string) (string, error)
+	// StartWith is Start with every run input, including the GitHub
+	// repository and pull request numbers that GitHub steps read.
+	StartWith(def entity.Definition, input entity.RunInput) (string, error)
+	// Retry runs every unfinished step again from scratch, reusing the
+	// outputs of steps that already succeeded.
 	Retry(id string) error
+	// Continue asks the provider to finish a stopped step's partial output
+	// instead of starting over; other unfinished steps start over. step names
+	// the step to continue; empty continues every step that has partial
+	// output. It returns entity.ErrState when there is nothing to continue.
+	Continue(id, step string) error
+	// Cancel stops every running step of the run.
 	Cancel(id string) error
+	// Get includes the text generated so far by a running attempt.
 	Get(id string) (entity.Run, error)
 	List() ([]entity.Run, error)
+	// Watch sends a snapshot of the run, then live text and a new snapshot
+	// after each change, until ctx ends. It returns entity.ErrNotFound
+	// for an unknown run.
+	Watch(ctx context.Context, id string) (<-chan entity.Update[entity.Run], error)
 	// Close interrupts the active run and waits for it to stop.
 	Close() error
 }
@@ -21,20 +53,35 @@ type ChatService interface {
 	Providers() []string
 	// Create starts a chat with its first message and returns its ID.
 	Create(provider, content string) (string, error)
+	// RecordExchange saves an already generated workflow assistant reply.
+	RecordExchange(id, provider, content, reply string) (string, error)
 	// Send adds a user message and starts generating the reply.
 	Send(id, content string) error
 	// Cancel stops the reply in progress.
 	Cancel(id string) error
+	// Get includes the text generated so far by a pending reply.
 	Get(id string) (entity.Chat, error)
 	List() ([]entity.Chat, error)
+	// Watch sends a snapshot of the chat, then live reply text and a new
+	// snapshot after each change, until ctx ends.
+	Watch(ctx context.Context, id string) (<-chan entity.Update[entity.Chat], error)
 	// Close cancels replies in progress and waits for them to stop.
 	Close() error
 }
 
+// WorkflowService manages the catalog of workflow definitions. Running a
+// workflow is RunService's job.
 type WorkflowService interface {
-	RunWorkflow(id int, params []entity.WorkflowParams) (entity.FinalResult, error)
-	RunStep(id int, param entity.WorkflowParams) (entity.AgentResult, error)
-	Cancel(id int, force bool) (string, error)
+	// List returns every definition, sorted by ID.
+	List() []entity.Definition
+	// Get returns entity.ErrWorkflowNotFound when the workflow does not exist.
+	Get(id string) (entity.Definition, error)
+	// Create returns entity.ErrWorkflowExists when the ID is taken.
+	Create(def entity.Definition) error
+	// Update replaces a workflow; the definition must keep the same ID.
+	Update(id string, def entity.Definition) error
+	// Delete returns entity.ErrWorkflowReadOnly for a bundled workflow.
+	Delete(id string) error
 }
 
 type StateryService interface {

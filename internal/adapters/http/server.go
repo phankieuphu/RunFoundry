@@ -22,16 +22,19 @@ func NewServer(port int, options handler.Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
-		listener: listener,
-		httpServer: &http.Server{
-			Handler:           handler.New(listener.Addr().String(), options),
-			ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout:       15 * time.Second,
-			WriteTimeout:      30 * time.Second,
-			IdleTimeout:       time.Minute,
-		},
-	}, nil
+	// Shutdown waits for open requests, and event streams never finish on
+	// their own, so it cancels every request context instead.
+	base, cancel := context.WithCancel(context.Background())
+	httpServer := &http.Server{
+		Handler:           handler.New(listener.Addr().String(), options),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return base },
+	}
+	httpServer.RegisterOnShutdown(cancel)
+	return &Server{listener: listener, httpServer: httpServer}, nil
 }
 
 // Addr is the host:port the server accepts requests for.

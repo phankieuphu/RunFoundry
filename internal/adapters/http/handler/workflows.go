@@ -1,27 +1,76 @@
 package handler
 
 import (
-	"log"
 	"net/http"
-	"sort"
 
 	"ai-workflow-runner/internal/adapters/yaml"
 	"ai-workflow-runner/internal/domain/entity"
 )
 
-func (h *handler) workflow(id string) (entity.Definition, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	definition, ok := h.definitions[id]
-	return definition, ok
+type workflowYAMLRequest struct {
+	YAML string `json:"yaml"`
+}
+
+func (h *handler) listWorkflows(w http.ResponseWriter, r *http.Request) {
+	definitions := h.workflows.List()
+	workflows := make([]workflowJSON, 0, len(definitions))
+	for _, definition := range definitions {
+		workflows = append(workflows, h.toWorkflowJSON(definition))
+	}
+	writeJSON(w, http.StatusOK, workflows)
+}
+
+func (h *handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
+	definition, err := h.workflows.Get(r.PathValue("id"))
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.toWorkflowJSON(definition))
+}
+
+func (h *handler) createWorkflow(w http.ResponseWriter, r *http.Request) {
+	definition, ok := decodeWorkflowYAML(w, r)
+	if !ok {
+		return
+	}
+	if err := h.workflows.Create(definition); err != nil {
+		actionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, h.toWorkflowJSON(definition))
+}
+
+func (h *handler) updateWorkflowDefinition(w http.ResponseWriter, r *http.Request) {
+	definition, ok := decodeWorkflowYAML(w, r)
+	if !ok {
+		return
+	}
+	if err := h.workflows.Update(r.PathValue("id"), definition); err != nil {
+		actionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.toWorkflowJSON(definition))
+}
+
+func (h *handler) deleteWorkflow(w http.ResponseWriter, r *http.Request) {
+	if err := h.workflows.Delete(r.PathValue("id")); err != nil {
+		actionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *handler) getWorkflowDefinition(w http.ResponseWriter, r *http.Request) {
-	definition, ok := h.workflow(r.PathValue("id"))
-	if !ok {
-		writeError(w, http.StatusNotFound, "workflow not found")
+	definition, err := h.workflows.Get(r.PathValue("id"))
+	if err != nil {
+		actionError(w, err)
 		return
 	}
+	writeWorkflowDefinition(w, definition, "")
+}
+
+func writeWorkflowDefinition(w http.ResponseWriter, definition entity.Definition, chatID string) {
 	data, err := yaml.Encode(definition)
 	if err != nil {
 		actionError(w, err)
@@ -31,69 +80,38 @@ func (h *handler) getWorkflowDefinition(w http.ResponseWriter, r *http.Request) 
 		stepJSON
 		Prompt            string `json:"prompt"`
 		ResponseStructure string `json:"responseStructure,omitempty"`
+		// Sequential is true when the step omits needs and so follows the
+		// step before it; the editor keeps such steps implicit.
+		Sequential bool `json:"sequential,omitempty"`
 	}
+	stepsJSON := toStepsJSON(definition)
 	steps := make([]editableStep, 0, len(definition.Steps))
-	for _, step := range definition.Steps {
+	for i, step := range definition.Steps {
 		steps = append(steps, editableStep{
-			stepJSON:          stepJSON{ID: step.ID, Provider: step.Provider, Timeout: step.Timeout},
+			stepJSON:          stepsJSON[i],
 			Prompt:            step.Prompt,
 			ResponseStructure: step.ResponseStructure,
+			Sequential:        step.Needs == nil,
 		})
 	}
 	writeJSON(w, http.StatusOK, struct {
-		YAML  string         `json:"yaml"`
-		Steps []editableStep `json:"steps"`
-	}{YAML: string(data), Steps: steps})
+		ID     string         `json:"id"`
+		ChatID string         `json:"chatId,omitempty"`
+		YAML   string         `json:"yaml"`
+		Steps  []editableStep `json:"steps"`
+	}{ChatID: chatID, ID: definition.ID, YAML: string(data), Steps: steps})
 }
 
-func (h *handler) updateWorkflowDefinition(w http.ResponseWriter, r *http.Request) {
-	if h.saveWorkflowEdit == nil {
-		writeError(w, http.StatusServiceUnavailable, "workflow editing is unavailable")
-		return
-	}
-	var request struct {
-		YAML string `json:"yaml"`
-	}
+// decodeWorkflowYAML reads {"yaml": "..."} and parses it strictly.
+func decodeWorkflowYAML(w http.ResponseWriter, r *http.Request) (entity.Definition, bool) {
+	var request workflowYAMLRequest
 	if !decodeJSON(w, r, &request) {
-		return
+		return entity.Definition{}, false
 	}
-	data := []byte(request.YAML)
-	definition, err := yaml.Decode(data)
-	if err == nil {
-		err = h.service.Validate(definition)
-	}
+	definition, err := yaml.Decode([]byte(request.YAML))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return entity.Definition{}, false
 	}
-	creating := r.Method == http.MethodPost
-	id := definition.ID
-	if !creating && id != r.PathValue("id") {
-		writeError(w, http.StatusBadRequest, "workflow ID cannot be changed")
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, exists := h.definitions[id]
-	if creating && exists {
-		writeError(w, http.StatusConflict, "workflow ID already exists")
-		return
-	}
-	if !creating && !exists {
-		writeError(w, http.StatusNotFound, "workflow not found")
-		return
-	}
-	if err := h.saveWorkflowEdit(id, data); err != nil {
-		log.Printf("save workflow edit: %v", err)
-		writeError(w, http.StatusInternalServerError, "could not save workflow")
-		return
-	}
-	h.definitions[id] = definition
-	if creating {
-		h.names = append(h.names, id)
-		sort.Strings(h.names)
-		writeJSON(w, http.StatusCreated, toWorkflowJSON(definition))
-		return
-	}
-	writeJSON(w, http.StatusOK, toWorkflowJSON(definition))
+	return definition, true
 }

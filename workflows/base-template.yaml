@@ -1,0 +1,31 @@
+version: 1
+id: base-template
+steps:
+  - id: plan
+    provider: codex
+    prompt: |
+      Read the brief and identify the requested deliverable, intended audience, and constraints.
+      Create a concise plan. State any assumptions needed to proceed.
+
+      Brief:
+      {{ input.brief }}
+  - id: draft
+    provider: claude
+    prompt: |
+      Produce a draft that satisfies the brief. Use the plan to guide your work.
+
+      Brief:
+      {{ input.brief }}
+
+      Plan:
+      {{ steps.plan.output }}
+  - id: review
+    provider: codex
+    prompt: |
+      Review the draft against the brief. Correct gaps or inconsistencies and return the final deliverable.
+
+      Brief:
+      {{ input.brief }}
+
+      Draft:
+      {{ steps.draft.output }}

@@ -1,0 +1,66 @@
+# Reviews a pull request with two agents at once, then files what they found
+# as one GitHub issue. The repository and pull request number are chosen when
+# the run starts; the brief says what to focus on (or just "full review").
+# In demo mode the issue is described, not created.
+version: 1
+id: pr-review-to-issue
+steps:
+  - id: pr
+    provider: github
+    action: read_pull_request
+
+  - id: correctness
+    provider: claude
+    needs: [pr]
+    timeout: 5m
+    prompt: |
+      You are reviewing a pull request for correctness. Focus: {{ input.brief }}
+
+      List real bugs only: wrong logic, missed edge cases, broken error
+      handling, race conditions, regressions. For each one give the file and
+      line from the diff, what goes wrong, and a concrete fix. If you find
+      nothing, say "No correctness issues found." Do not comment on style.
+
+      {{ steps.pr.output }}
+
+  - id: security
+    provider: codex
+    needs: [pr]
+    timeout: 5m
+    prompt: |
+      You are reviewing a pull request for security problems. Focus: {{ input.brief }}
+
+      Look for injection, unsafe input handling, secrets in code, missing
+      authorization checks, and unsafe use of files, shells or networks. For
+      each finding give the file and line from the diff, the risk, and a fix.
+      If you find nothing, say "No security issues found."
+
+      {{ steps.pr.output }}
+
+  - id: report
+    provider: claude
+    needs: [correctness, security]
+    timeout: 3m
+    prompt: |
+      Merge these two reviews into one GitHub issue body in Markdown.
+
+      - Start with a one-paragraph summary and a verdict: "Ready to merge",
+        "Needs changes" or "Blocked".
+      - Then a "Findings" checklist (- [ ] items), most severe first, each with
+        file:line, the problem and the fix. Drop duplicates.
+      - End with a "Reviewed" line naming the pull request.
+      Return only the issue body.
+
+      Correctness review:
+      {{ steps.correctness.output }}
+
+      Security review:
+      {{ steps.security.output }}
+
+  - id: file_issue
+    provider: github
+    action: create_issue
+    needs: [report]
+    title: "Review findings: {{ input.brief }}"
+    body: "{{ steps.report.output }}"
+    # labels: [bug]   # optional; each label must already exist in the repository

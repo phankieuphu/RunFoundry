@@ -43,13 +43,14 @@ defineExpose({ focus: () => field.value?.focus() })
 </script>
 
 <template>
-  <form class="composer" @submit.prevent="send" @click.self="field?.focus()">
+  <form class="composer" data-testid="composer" @submit.prevent="send" @click.self="field?.focus()">
     <textarea
       ref="field"
       v-model="content"
       rows="1"
       :placeholder="placeholder ?? 'Message'"
       aria-label="Message"
+      data-testid="composer-input"
       @keydown="onKeydown"
     ></textarea>
     <div class="toolbar" @click.self="field?.focus()">
@@ -62,6 +63,7 @@ defineExpose({ focus: () => field.value?.focus() })
         class="round-button"
         title="Stop reply"
         aria-label="Stop reply"
+        data-testid="composer-stop"
         @click="emit('stop')"
       >
         <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="1.5" /></svg>
@@ -73,6 +75,7 @@ defineExpose({ focus: () => field.value?.focus() })
         :title="submitLabel ?? 'Send'"
         :aria-label="submitLabel ?? 'Send'"
         :aria-busy="busy"
+        data-testid="composer-submit"
         :disabled="busy || !content.trim()"
       >
         <svg v-if="!busy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -93,12 +96,14 @@ defineExpose({ focus: () => field.value?.focus() })
   padding: 0.75rem 0.75rem 0.625rem 1rem;
   border: 1px solid var(--app-border);
   border-radius: 1.5rem;
-  background: var(--app-bg);
+  background: var(--app-composer-bg);
   box-shadow: var(--app-shadow);
   cursor: text;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer:focus-within {
-  border-color: color-mix(in srgb, var(--app-text) 25%, var(--app-border));
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border));
+  box-shadow: var(--app-shadow), var(--app-ring);
 }
 
 .composer textarea {

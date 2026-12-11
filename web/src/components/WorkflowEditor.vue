@@ -1,10 +1,30 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import type { EditableStep } from '@/api/client'
+import {
+  api,
+  errorMessage,
+  GITHUB,
+  GITHUB_ACTIONS,
+  closesOnGitHub,
+  githubActionLabel,
+  JIRA,
+  JIRA_ACTIONS,
+  jiraActionLabel,
+  type EditableStep,
+  type GitHubAction,
+  type JiraAction,
+  type Workflow,
+  type WorkflowDraft,
+} from '@/api/client'
+import { refreshChats } from '@/stores/chats'
 import ProviderIcon from './ProviderIcon.vue'
+import { pickProvider, settings } from '@/stores/settings'
+import { ancestors, canMove, groupOf, insertionIndex, listNames, parallelGroups, resolvedNeeds } from '@/lib/parallel'
 
-export interface DraftStep extends EditableStep {
+export interface DraftStep extends Omit<EditableStep, 'needs' | 'sequential'> {
   key: number
+  /** Keys of the steps this one waits for; undefined follows the step before it. */
+  needs?: number[]
 }
 
 const props = defineProps<{
@@ -12,7 +32,10 @@ const props = defineProps<{
   editId: string
   draftId: string
   steps: DraftStep[]
+  liveAgent: boolean
   providers: string[]
+  /** Saved workflows a Run workflow step can run. */
+  workflows: Workflow[]
   loading: boolean
   ready: boolean
   saving: boolean
@@ -22,28 +45,249 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:draftId': [value: string]
-  'add-step': []
+  /** Add a step at the end; 'workflow' adds a Run workflow step. */
+  'add-step': [kind?: 'workflow']
+  /** Add an agent that runs alongside the step at index. */
+  'add-parallel': [index: number]
+  /** Add a step that waits for every step in the group containing index. */
+  'add-after-group': [index: number]
   'move-step': [from: number, to: number]
   'remove-step': [index: number]
+  'apply-draft': [draft: WorkflowDraft]
   save: []
   cancel: []
 }>()
+
+const draftOpen = ref(false)
+const description = ref('')
+const chatId = ref<string>()
+const draftProvider = ref('')
+const generating = ref(false)
+const messages = ref<{ role: 'You' | 'AI', text: string }[]>([])
+const composer = ref<HTMLTextAreaElement>()
+const transcript = ref<HTMLElement>()
+const draftError = ref('')
+
+function toggleDraft() {
+  draftOpen.value = !draftOpen.value
+  if (draftOpen.value) nextTick(() => composer.value?.focus())
+  if (!draftProvider.value) draftProvider.value = pickProvider(settings.workflowProvider, props.providers)
+}
+
+async function generateDraft() {
+  if (generating.value || !description.value.trim() || !draftProvider.value) return
+  draftError.value = ''
+  const idea = description.value.trim()
+  const previousYaml = props.yaml
+  const hasContent = props.draftId.trim() || props.steps.some(step => step.prompt.trim())
+  messages.value.push({ role: 'You', text: idea })
+  description.value = ''
+  generating.value = true
+  try {
+    const draft = await api.draftWorkflow(idea, draftProvider.value, hasContent ? previousYaml : undefined, chatId.value)
+    chatId.value = draft.chatId
+    void refreshChats()
+    if (props.yaml !== previousYaml) throw new Error('The form changed while drafting. Send your message again to use the latest edits.')
+    emit('apply-draft', draft)
+    selectedIndex.value = 0
+    advancedOpen.value = false
+    dirty.value = true
+    messages.value.push({ role: 'AI', text: `Updated ${props.adding ? draft.id : props.editId} with ${draft.steps.length} ${draft.steps.length === 1 ? 'step' : 'steps'}: ${draft.steps.map(step => step.id).join(', ')}.` })
+  } catch (error) {
+    draftError.value = errorMessage(error)
+    description.value = idea
+  } finally {
+    generating.value = false
+    await nextTick()
+    if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight
+    composer.value?.focus()
+  }
+}
 
 const selectedIndex = ref(0)
 const advancedOpen = ref(false)
 const yamlOpen = ref(false)
 const dirty = ref(false)
 const promptRef = ref<HTMLTextAreaElement | null>(null)
+const bodyRef = ref<HTMLTextAreaElement | null>(null)
+const briefRef = ref<HTMLTextAreaElement | null>(null)
 const stepIdRef = ref<HTMLInputElement | null>(null)
 
 const currentStep = computed(() => props.steps[selectedIndex.value] ?? null)
 
-const previousSteps = computed(() =>
-  props.steps
-    .slice(0, selectedIndex.value)
+function isGitHubStep(step: DraftStep) {
+  return step.provider === GITHUB
+}
+
+function isJiraStep(step: DraftStep) {
+  return step.provider === JIRA
+}
+
+// Fields of GitHub and Jira steps, cleared when a step stops being one.
+const TOOL_FIELDS = ['action', 'repo', 'number', 'title', 'body', 'labels', 'head', 'base', 'draft', 'reason', 'project', 'issue', 'issueType'] as const
+const GITHUB_ONLY = ['repo', 'number', 'head', 'base', 'draft', 'reason'] as const
+const JIRA_ONLY = ['project', 'issue', 'issueType'] as const
+
+/** A Run workflow step; uses is '' until a workflow is chosen. */
+function isWorkflowStep(step: DraftStep) {
+  return step.uses !== undefined
+}
+
+// Select value for a Run workflow step in "Runs with".
+const WORKFLOW_SOURCE = '@workflow'
+
+const workflowQuery = ref('')
+
+// Workflows the current step can run: not the one being edited.
+const runnableWorkflows = computed(() => {
+  const query = workflowQuery.value.trim().toLowerCase()
+  return props.workflows.filter(
+    (workflow) => workflow.id !== props.draftId.trim() && workflow.id !== props.editId && (!query || workflow.id.toLowerCase().includes(query)),
+  )
+})
+
+function chooseWorkflow(id: string) {
+  const step = currentStep.value
+  if (!step) return
+  step.uses = id
+  if (!step.id.trim()) step.id = id.replace(/[^A-Za-z0-9_-]/g, '_')
+  dirty.value = true
+}
+
+// What runs the current step: an AI provider, or GitHub with an action.
+const stepSource = computed({
+  get: () => {
+    const step = currentStep.value
+    if (!step) return ''
+    return isWorkflowStep(step) ? WORKFLOW_SOURCE : step.provider
+  },
+  set: (value: string) => {
+    const step = currentStep.value
+    if (!step) return
+    if (value === WORKFLOW_SOURCE) {
+      step.provider = ''
+      step.uses ??= ''
+      step.responseStructure = ''
+      for (const field of TOOL_FIELDS) delete step[field]
+      dirty.value = true
+      return
+    }
+    delete step.uses
+    delete step.brief
+    const previous = step.provider
+    step.provider = value
+    if (value === GITHUB || value === JIRA) {
+      if (previous !== value) {
+        // The two tools' actions and fields differ; start the action over.
+        for (const field of value === GITHUB ? JIRA_ONLY : GITHUB_ONLY) delete step[field]
+        delete step.action
+      }
+      step.action ||= value === GITHUB ? 'read_pull_request' : 'read_issue'
+      if (step.action === 'read_pull_request' || step.action === 'read_issue') {
+        for (const field of ['title', 'body', 'labels'] as const) delete step[field]
+      }
+      step.responseStructure = ''
+    } else {
+      for (const field of TOOL_FIELDS) delete step[field]
+    }
+    dirty.value = true
+  },
+})
+
+const currentAction = computed(() => currentStep.value?.action as GitHubAction | undefined)
+const currentJiraAction = computed(() => currentStep.value?.action as JiraAction | undefined)
+
+const jiraHints: Record<JiraAction, string> = {
+  read_issue: 'Reads the issue, with its details, description and newest comments.',
+  create_issue: 'Creates an issue. A retry finds the issue it already created instead of creating another.',
+  add_comment: 'Comments on the issue. A retry finds its earlier comment instead of commenting twice.',
+}
+
+function setJiraAction(value: string) {
+  const step = currentStep.value
+  if (!step) return
+  step.action = value
+  if (value === 'read_issue') for (const field of ['project', 'issueType', 'title', 'body', 'labels'] as const) delete step[field]
+  if (value === 'create_issue') delete step.issue
+  if (value === 'add_comment') for (const field of ['project', 'issueType', 'title', 'labels'] as const) delete step[field]
+  dirty.value = true
+}
+
+// What each action does, for the hint under the action select.
+const actionHints: Record<GitHubAction, string> = {
+  read_pull_request: 'Reads the pull request, with its description, files, comments and diff.',
+  create_issue: 'Opens an issue. A retry finds the issue it already opened instead of opening another.',
+  create_pull_request: 'Opens a pull request from a branch that is already pushed. It never merges.',
+  close_issue: 'Closes the issue. Closing one that is already closed succeeds, so a retry is safe.',
+  close_pull_request: 'Closes the pull request without merging it. Its branch is kept.',
+}
+
+function setAction(value: string) {
+  const step = currentStep.value
+  if (!step) return
+  step.action = value
+  if (value !== 'close_issue') delete step.reason
+  if (value === 'read_pull_request' || closesOnGitHub(value)) {
+    for (const field of ['title', 'body', 'labels', 'head', 'base', 'draft'] as const) delete step[field]
+  } else {
+    delete step.number
+    if (value === 'create_issue') for (const field of ['head', 'base', 'draft'] as const) delete step[field]
+  }
+  dirty.value = true
+}
+
+const labelsText = computed({
+  get: () => (currentStep.value?.labels ?? []).join(', '),
+  set: (value: string) => {
+    const step = currentStep.value
+    if (!step) return
+    const labels = value.split(',').map((label) => label.trim()).filter(Boolean)
+    if (labels.length) step.labels = labels
+    else delete step.labels
+    dirty.value = true
+  },
+})
+
+function outputVariable(step: DraftStep) {
+  return `{{ steps.${step.id.trim() || 'this_step'}.output }}`
+}
+
+function setCloseReason(value: string) {
+  const step = currentStep.value
+  if (!step) return
+  // Completed is gh's default, so it is left out of the file.
+  if (value === 'not planned') step.reason = value
+  else delete step.reason
+  dirty.value = true
+}
+
+function setPullRequestNumber(value: string) {
+  const step = currentStep.value
+  if (!step) return
+  const n = Number.parseInt(value, 10)
+  step.number = Number.isFinite(n) && n > 0 ? n : undefined
+  dirty.value = true
+}
+
+// Outputs the selected step may use: steps it waits for, directly or not.
+const previousSteps = computed(() => {
+  const keys = ancestors(props.steps, selectedIndex.value)
+  return props.steps
+    .filter((s) => keys.has(s.key))
     .map((s) => s.id.trim())
-    .filter((id) => id.length > 0),
-)
+    .filter((id) => id.length > 0)
+})
+
+// Steps that wait for the same steps are shown side by side.
+const groups = computed(() => parallelGroups(props.steps, (_, i) => resolvedNeeds(props.steps, i)))
+const currentGroup = computed(() => groupOf(props.steps, selectedIndex.value))
+
+const startsAfter = computed(() => {
+  const keys = resolvedNeeds(props.steps, selectedIndex.value)
+  if (keys.length === 0) return 'Starts as soon as the run begins'
+  const names = keys.map((key) => props.steps.find((s) => s.key === key)?.id.trim() || '(unnamed step)')
+  return `Starts after ${listNames(names)} ${keys.length > 1 ? 'succeed' : 'succeeds'}`
+})
 
 watch(
   () => [props.adding, props.editId],
@@ -72,8 +316,11 @@ function selectStep(index: number) {
   advancedOpen.value = false
 }
 
-function handleAddStep() {
-  emit('add-step')
+const addMenuOpen = ref(false)
+
+function handleAddStep(kind?: 'workflow') {
+  addMenuOpen.value = false
+  emit('add-step', kind)
   dirty.value = true
   nextTick(() => {
     selectedIndex.value = Math.max(0, props.steps.length - 1)
@@ -82,9 +329,30 @@ function handleAddStep() {
   })
 }
 
+function selectInserted(index: number) {
+  dirty.value = true
+  nextTick(() => {
+    selectedIndex.value = index
+    advancedOpen.value = false
+    stepIdRef.value?.focus()
+  })
+}
+
+function handleAddParallel(index = selectedIndex.value) {
+  const at = insertionIndex(props.steps, index)
+  emit('add-parallel', index)
+  selectInserted(at)
+}
+
+function handleAddAfterGroup(index = selectedIndex.value) {
+  const at = insertionIndex(props.steps, index)
+  emit('add-after-group', index)
+  selectInserted(at)
+}
+
 function handleMoveStep(delta: number) {
   const dest = selectedIndex.value + delta
-  if (dest < 0 || dest >= props.steps.length) return
+  if (!canMove(props.steps, selectedIndex.value, dest)) return
   emit('move-step', selectedIndex.value, dest)
   selectedIndex.value = dest
   dirty.value = true
@@ -100,18 +368,18 @@ function handleRemoveStep() {
   dirty.value = true
 }
 
-function insertVariable(token: string) {
+function insertVariable(token: string, field: 'prompt' | 'body' | 'brief' = 'prompt') {
   const step = currentStep.value
   if (!step) return
-  const el = promptRef.value
-  const current = step.prompt ?? ''
+  const el = field === 'body' ? bodyRef.value : field === 'brief' ? briefRef.value : promptRef.value
+  const current = step[field] ?? ''
   const start = el?.selectionStart ?? current.length
   const end = el?.selectionEnd ?? current.length
   const before = current.slice(0, start)
   const after = current.slice(end)
   const sep = before.length > 0 && !before.endsWith('\n') && !before.endsWith(' ') ? '\n' : ''
   const inserted = `${sep}${token}`
-  step.prompt = before + inserted + after
+  step[field] = before + inserted + after
   dirty.value = true
   nextTick(() => {
     if (!el) return
@@ -131,7 +399,17 @@ function setTimeoutPreset(preset: string) {
 function onSubmit() {
   // Validate all steps so hidden steps don't silently fail HTML5 validation.
   if (!props.draftId.trim()) return
-  const invalidIdx = props.steps.findIndex((s) => !s.id.trim() || !s.provider || !s.prompt.trim())
+  const invalidIdx = props.steps.findIndex(
+    (s) =>
+      !s.id.trim() ||
+      (isWorkflowStep(s) ? !s.uses : isGitHubStep(s)
+        ? !s.action ||
+          (s.action !== 'read_pull_request' && !s.title?.trim()) ||
+          (s.action === 'create_pull_request' && !s.head?.trim())
+        : isJiraStep(s)
+          ? !s.action || (s.action === 'create_issue' && !s.title?.trim()) || (s.action === 'add_comment' && !s.body?.trim())
+          : !s.provider || !s.prompt.trim()),
+  )
   if (invalidIdx !== -1 && invalidIdx !== selectedIndex.value) {
     selectedIndex.value = invalidIdx
     return
@@ -141,7 +419,7 @@ function onSubmit() {
 </script>
 
 <template>
-  <form class="editor-shell" @submit.prevent="onSubmit">
+  <form class="editor-shell" data-testid="workflow-editor" @submit.prevent="onSubmit">
     <!-- Top Sticky Header -->
     <header class="editor-head">
       <div class="editor-head-left">
@@ -150,6 +428,7 @@ function onSubmit() {
           class="back-btn"
           title="Back to workflows"
           aria-label="Back to workflows"
+          data-testid="workflow-editor-back"
           :disabled="saving"
           @click="emit('cancel')"
         >
@@ -169,7 +448,7 @@ function onSubmit() {
         <div class="editor-title-block">
           <div class="editor-crumb-row">
             <span class="editor-crumb">{{ adding ? 'New workflow' : 'Edit workflow' }}</span>
-            <span v-if="dirty" class="dirty-pill">
+            <span v-if="dirty" class="dirty-pill" data-testid="workflow-editor-dirty">
               <span class="dirty-dot" aria-hidden="true"></span>
               Unsaved changes
             </span>
@@ -184,6 +463,7 @@ function onSubmit() {
               pattern="[A-Za-z0-9_\-]+"
               placeholder="workflow-id"
               aria-label="Workflow ID"
+              data-testid="workflow-editor-id"
               @input="emit('update:draftId', ($event.target as HTMLInputElement).value); dirty = true"
             />
             <span class="version-tag">v1</span>
@@ -192,10 +472,13 @@ function onSubmit() {
       </div>
 
       <div class="editor-head-actions">
+        <button type="button" class="btn-secondary" :disabled="!ready || saving || !providers.length"
+          :aria-expanded="draftOpen" aria-controls="workflow-chat" data-testid="workflow-editor-ai-chat-toggle" @click="toggleDraft">AI chat</button>
         <button
           type="button"
           class="btn-secondary"
           :disabled="loading || saving"
+          data-testid="workflow-editor-cancel"
           @click="emit('cancel')"
         >
           Cancel
@@ -203,8 +486,9 @@ function onSubmit() {
         <button
           type="submit"
           class="btn-primary"
-          :disabled="loading || saving || !ready"
+          :disabled="loading || saving || generating || !ready"
           :aria-busy="saving"
+          data-testid="workflow-editor-save"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M20 6 9 17l-5-5" />
@@ -214,7 +498,7 @@ function onSubmit() {
       </div>
     </header>
 
-    <div v-if="error" role="alert" class="editor-alert">
+    <div v-if="error" role="alert" class="editor-alert" data-testid="workflow-editor-error">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="10" />
         <path d="M12 8v4" />
@@ -223,12 +507,57 @@ function onSubmit() {
       <span>{{ error }}</span>
     </div>
 
-    <p v-if="loading" aria-busy="true" class="muted">Loading workflow…</p>
+    <section v-if="draftOpen" id="workflow-chat" class="draft-panel" aria-label="Workflow AI chat" data-testid="workflow-assistant">
+      <div class="draft-header">
+        <span class="draft-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+          </svg>
+          <strong>Workflow assistant</strong>
+          <span v-if="!liveAgent" class="draft-mode-pill">Demo</span>
+        </span>
+        <button type="button" class="draft-close" title="Close assistant" aria-label="Close assistant" @click="draftOpen = false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="draft-body">
+        <div ref="transcript" class="chat-log" role="log" aria-label="Conversation" data-testid="workflow-assistant-log">
+          <p v-if="!liveAgent" class="chat-intro">Demo mode creates a sample step and appends follow-up requests to its prompt.</p>
+          <p v-else class="chat-intro">Describe your idea and I’ll fill the workflow form. You can ask for changes before saving.</p>
+          <p v-for="(message, index) in messages" :key="index" :class="['chat-msg', { outgoing: message.role === 'You' }]" :data-testid="`workflow-assistant-message-${index}`">
+            <strong class="chat-role">{{ message.role }}</strong>
+            <span>{{ message.text }}</span>
+          </p>
+        </div>
+        <textarea ref="composer" v-model="description" class="field-textarea" rows="2"
+          maxlength="8000" :disabled="generating" aria-label="Message the workflow assistant" data-testid="workflow-assistant-input"
+          placeholder="Describe a workflow or ask for a change…"
+          @keydown.enter.exact="if (!$event.isComposing) { $event.preventDefault(); generateDraft() }"></textarea>
+        <div class="draft-controls">
+          <div class="draft-agent-picker">
+            <label for="draft-provider">Agent</label>
+            <ProviderIcon v-if="draftProvider" :provider="draftProvider" size="sm" />
+            <select id="draft-provider" v-model="draftProvider" data-testid="workflow-assistant-provider" :disabled="generating">
+              <option v-for="provider in providers" :key="provider" :value="provider">{{ provider }}</option>
+            </select>
+          </div>
+          <button type="button" class="btn-primary" :aria-busy="generating"
+            :disabled="generating || saving || !description.trim() || !draftProvider" data-testid="workflow-assistant-send" @click="generateDraft">
+            {{ generating ? 'Filling workflow…' : 'Send' }}
+          </button>
+        </div>
+        <p v-if="draftError" role="alert" class="editor-alert" data-testid="workflow-assistant-error">{{ draftError }}</p>
+      </div>
+    </section>
+
+    <p v-if="loading" aria-busy="true" class="muted" data-testid="workflow-editor-loading">Loading workflow…</p>
 
     <!-- Master-Detail Pipeline Workbench -->
-    <div v-else-if="ready" class="workbench">
+    <div v-else-if="ready" class="workbench" data-testid="workflow-editor-workbench">
       <!-- Left Rail: Pipeline Steps -->
-      <aside class="steps-rail" aria-label="Pipeline steps">
+      <aside class="steps-rail" aria-label="Pipeline steps" data-testid="workflow-steps-rail">
         <div class="panel-bar">
           <span class="panel-bar-title">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -238,7 +567,7 @@ function onSubmit() {
             </svg>
             Pipeline steps
           </span>
-          <span class="panel-bar-meta">{{ steps.length }} step{{ steps.length === 1 ? '' : 's' }}</span>
+          <span class="panel-bar-meta" data-testid="workflow-steps-count">{{ steps.length }} step{{ steps.length === 1 ? '' : 's' }}</span>
         </div>
 
         <div class="rail-body">
@@ -260,19 +589,46 @@ function onSubmit() {
             </svg>
           </div>
 
-          <!-- Step Nodes -->
-          <div v-for="(step, idx) in steps" :key="step.key" class="step-node-wrap">
+          <!-- Step Nodes: a parallel group shows its agents side by side -->
+          <div
+            v-for="(group, stage) in groups"
+            :key="steps[group[0]!]!.key"
+            class="step-node-wrap"
+          >
+            <div
+              :class="{ 'parallel-lane': group.length > 1 }"
+              :data-testid="group.length > 1 ? `workflow-parallel-group-${stage}` : undefined"
+            >
+            <span v-if="group.length > 1" class="parallel-tag">Parallel · {{ group.length }}</span>
+            <div :class="{ 'parallel-nodes': group.length > 1 }">
+            <template v-for="idx in group" :key="steps[idx]!.key">
+            <template v-for="step in [steps[idx]!]" :key="step.key">
             <button
               type="button"
               :class="['step-node', { active: idx === selectedIndex }]"
+              :data-testid="`workflow-step-node-${idx}`"
               @click="selectStep(idx)"
             >
               <span :class="['node-num', { active: idx === selectedIndex }]">{{ idx + 1 }}</span>
               <div class="node-info">
                 <div class="node-id">{{ step.id.trim() || '(unnamed step)' }}</div>
                 <div class="node-meta">
-                  <ProviderIcon v-if="step.provider" :provider="step.provider" size="sm" />
-                  <span class="mono">{{ step.provider || 'no provider' }}</span>
+                  <template v-if="isWorkflowStep(step)">
+                    <ProviderIcon provider="workflow" size="sm" />
+                    <span class="mono">runs {{ step.uses || '(choose a workflow)' }}</span>
+                  </template>
+                  <template v-else-if="isGitHubStep(step)">
+                    <ProviderIcon provider="github" size="sm" />
+                    <span class="mono">github · {{ githubActionLabel(step) }}</span>
+                  </template>
+                  <template v-else-if="isJiraStep(step)">
+                    <ProviderIcon provider="jira" size="sm" />
+                    <span class="mono">jira · {{ jiraActionLabel(step) }}</span>
+                  </template>
+                  <template v-else>
+                    <ProviderIcon v-if="step.provider" :provider="step.provider" size="sm" />
+                    <span class="mono">{{ step.provider || 'no provider' }}</span>
+                  </template>
                   <span v-if="step.timeout?.trim()">· {{ step.timeout.trim() }}</span>
                   <span v-if="step.responseStructure?.trim()">· JSON</span>
                 </div>
@@ -283,8 +639,22 @@ function onSubmit() {
                 title="Has advanced options"
               ></span>
             </button>
+            </template>
+            </template>
+            </div>
+            <button
+              v-if="group.length > 1"
+              type="button"
+              class="group-add-btn"
+              :disabled="saving || steps.length >= 100"
+              :data-testid="`workflow-step-add-after-group-${stage}`"
+              @click="handleAddAfterGroup(group[0]!)"
+            >
+              + Step after group
+            </button>
+            </div>
 
-            <div v-if="idx < steps.length - 1" class="connector" aria-hidden="true">
+            <div v-if="stage < groups.length - 1" class="connector" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M12 5v14" />
                 <path d="m19 12-7 7-7-7" />
@@ -292,37 +662,80 @@ function onSubmit() {
             </div>
           </div>
 
-          <button
-            type="button"
-            class="add-step-btn"
-            :disabled="saving || steps.length >= 100"
-            @click="handleAddStep"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-              <path d="M12 5v14" />
-              <path d="M5 12h14" />
-            </svg>
-            Add step
-          </button>
+          <div class="add-step-wrap">
+            <button
+              type="button"
+              class="add-step-btn"
+              :disabled="saving || steps.length >= 100"
+              :aria-expanded="addMenuOpen"
+              data-testid="workflow-step-add"
+              @click="addMenuOpen = !addMenuOpen"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14" />
+                <path d="M5 12h14" />
+              </svg>
+              Add step
+            </button>
+            <div v-if="addMenuOpen" class="add-step-menu" role="menu" data-testid="workflow-step-add-menu">
+              <button type="button" role="menuitem" data-testid="workflow-step-add-agent" @click="handleAddStep()">
+                <strong>Agent, GitHub or Jira step</strong>
+                <span>A prompt for an AI provider, or a GitHub or Jira action</span>
+              </button>
+              <button type="button" role="menuitem" data-testid="workflow-step-add-workflow" @click="handleAddStep('workflow')">
+                <strong>Run workflow</strong>
+                <span>Run a saved workflow and use its result</span>
+              </button>
+            </div>
+          </div>
         </div>
       </aside>
 
       <!-- Right Pane: Focused Single-Step Editor -->
-      <section v-if="currentStep" class="step-pane">
+      <section v-if="currentStep" class="step-pane" data-testid="workflow-step-pane">
         <div class="panel-bar">
           <div class="step-pane-title">
             <span class="step-badge">Step {{ selectedIndex + 1 }}</span>
-            <ProviderIcon v-if="currentStep.provider" :provider="currentStep.provider" size="sm" />
+            <ProviderIcon v-if="isWorkflowStep(currentStep)" provider="workflow" size="sm" />
+            <ProviderIcon v-else-if="isGitHubStep(currentStep)" provider="github" size="sm" />
+            <ProviderIcon v-else-if="isJiraStep(currentStep)" provider="jira" size="sm" />
+            <ProviderIcon v-else-if="currentStep.provider" :provider="currentStep.provider" size="sm" />
             <strong class="truncate">{{ currentStep.id.trim() || 'Untitled step' }}</strong>
           </div>
 
           <div class="step-controls">
             <button
               type="button"
+              class="text-ctl"
+              title="Add an agent that runs at the same time as this step"
+              data-testid="workflow-step-add-parallel"
+              :disabled="saving || steps.length >= 100"
+              @click="handleAddParallel()"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M7 4v16M13 4v16M17 12h6M20 9v6" />
+              </svg>
+              Add parallel agent
+            </button>
+            <button
+              v-if="currentGroup.length > 1"
+              type="button"
+              class="text-ctl"
+              title="Add a step that waits for every agent in this group"
+              data-testid="workflow-step-add-after-group"
+              :disabled="saving || steps.length >= 100"
+              @click="handleAddAfterGroup()"
+            >
+              Add step after group
+            </button>
+            <span class="ctl-sep" aria-hidden="true"></span>
+            <button
+              type="button"
               class="icon-ctl"
               title="Move step up"
               aria-label="Move step up"
-              :disabled="saving || selectedIndex === 0"
+              data-testid="workflow-step-move-up"
+              :disabled="saving || !canMove(steps, selectedIndex, selectedIndex - 1)"
               @click="handleMoveStep(-1)"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -334,7 +747,8 @@ function onSubmit() {
               class="icon-ctl"
               title="Move step down"
               aria-label="Move step down"
-              :disabled="saving || selectedIndex === steps.length - 1"
+              data-testid="workflow-step-move-down"
+              :disabled="saving || !canMove(steps, selectedIndex, selectedIndex + 1)"
               @click="handleMoveStep(1)"
             >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -347,6 +761,7 @@ function onSubmit() {
               class="icon-ctl danger"
               title="Remove step"
               aria-label="Remove step"
+              data-testid="workflow-step-remove"
               :disabled="saving || steps.length <= 1"
               @click="handleRemoveStep"
             >
@@ -360,12 +775,16 @@ function onSubmit() {
         </div>
 
         <fieldset class="step-body" :disabled="saving">
+          <p class="starts-after" data-testid="workflow-step-starts-after">
+            {{ startsAfter }}<template v-if="currentGroup.length > 1">, alongside {{ currentGroup.length - 1 }} other {{ currentGroup.length > 2 ? 'agents' : 'agent' }}</template>.
+          </p>
           <!-- Row 1: Step ID & Provider -->
           <div class="two-col">
             <div class="field">
               <label for="wf-step-id">Step ID</label>
               <input
                 id="wf-step-id"
+                data-testid="workflow-step-id"
                 ref="stepIdRef"
                 v-model="currentStep.id"
                 type="text"
@@ -378,33 +797,415 @@ function onSubmit() {
             </div>
 
             <div class="field">
-              <label for="wf-step-provider">AI Provider</label>
+              <label for="wf-step-provider">Runs with</label>
               <div class="provider-select-wrap">
-                <ProviderIcon :provider="currentStep.provider || 'generic'" size="sm" />
+                <ProviderIcon
+                  :provider="isWorkflowStep(currentStep) ? 'workflow' : currentStep.provider || 'generic'"
+                  size="sm"
+                />
                 <select
                   id="wf-step-provider"
-                  v-model="currentStep.provider"
+                  data-testid="workflow-step-provider"
+                  v-model="stepSource"
                   class="field-select"
                   required
-                  @change="dirty = true"
                 >
                   <option disabled value="">Select a provider</option>
-                  <option
-                    v-if="currentStep.provider && !providers.includes(currentStep.provider)"
-                    :value="currentStep.provider"
-                  >
-                    {{ currentStep.provider }}
-                  </option>
-                  <option v-for="provider in providers" :key="provider" :value="provider">
-                    {{ provider }}
-                  </option>
+                  <optgroup label="AI providers">
+                    <option
+                      v-if="currentStep.provider && currentStep.provider !== GITHUB && currentStep.provider !== JIRA && !providers.includes(currentStep.provider)"
+                      :value="currentStep.provider"
+                    >
+                      {{ currentStep.provider }}
+                    </option>
+                    <option v-for="provider in providers" :key="provider" :value="provider">
+                      {{ provider }}
+                    </option>
+                  </optgroup>
+                  <optgroup label="Tools">
+                    <option :value="GITHUB">github</option>
+                    <option :value="JIRA">jira</option>
+                    <option :value="WORKFLOW_SOURCE">workflow</option>
+                  </optgroup>
                 </select>
               </div>
             </div>
           </div>
 
+          <!-- Row 2 for Run workflow steps: which workflow, and its brief -->
+          <template v-if="isWorkflowStep(currentStep)">
+            <div class="field">
+              <label for="wf-step-uses-search">Workflow</label>
+              <input
+                id="wf-step-uses-search"
+                v-model="workflowQuery"
+                type="search"
+                class="field-input"
+                placeholder="Search saved workflows"
+                data-testid="workflow-step-uses-search"
+              />
+              <ul class="workflow-choices" data-testid="workflow-step-uses-list">
+                <li v-for="workflow in runnableWorkflows" :key="workflow.id">
+                  <button
+                    type="button"
+                    :class="['workflow-choice', { active: currentStep.uses === workflow.id }]"
+                    :aria-pressed="currentStep.uses === workflow.id"
+                    :data-testid="`workflow-step-uses-${workflow.id}`"
+                    @click="chooseWorkflow(workflow.id)"
+                  >
+                    <span class="choice-head">
+                      <strong>{{ workflow.id }}</strong>
+                      <span class="opt">{{ workflow.steps.length }} step{{ workflow.steps.length === 1 ? '' : 's' }} · input: brief</span>
+                    </span>
+                    <span class="choice-steps">
+                      <span v-for="child in workflow.steps" :key="child.id" class="choice-step">
+                        <ProviderIcon :provider="child.uses ? 'workflow' : child.provider" size="sm" />
+                        {{ child.id }}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+                <li v-if="!runnableWorkflows.length" class="opt">No saved workflows match.</li>
+              </ul>
+            </div>
+            <div class="field">
+              <div class="prompt-head">
+                <label for="wf-step-brief">Brief for {{ currentStep.uses || 'the workflow' }} <span class="opt">(optional)</span></label>
+                <div class="var-chips">
+                  <span class="var-label">Insert:</span>
+                  <button type="button" class="var-chip" @click="insertVariable('{{ input.brief }}', 'brief')">+ brief</button>
+                  <button
+                    v-for="prevId in previousSteps"
+                    :key="prevId"
+                    type="button"
+                    class="var-chip"
+                    :data-testid="`workflow-step-brief-insert-${prevId}`"
+                    @click="insertVariable(`{{ steps.${prevId}.output }}`, 'brief')"
+                  >
+                    + {{ prevId }}.output
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="wf-step-brief"
+                ref="briefRef"
+                v-model="currentStep.brief"
+                rows="3"
+                class="field-textarea"
+                data-testid="workflow-step-brief"
+                placeholder="Empty passes this workflow's own brief"
+                @input="dirty = true"
+              ></textarea>
+              <p class="github-step-hint">
+                Its steps run inside this run, with the same folder, GitHub repository and Jira project. Later steps get their combined result as
+                <code>{{ outputVariable(currentStep) }}</code>.
+              </p>
+            </div>
+          </template>
+
+          <!-- Row 2 for GitHub steps: the action and its fields -->
+          <template v-else-if="isGitHubStep(currentStep)">
+            <div class="two-col">
+              <div class="field">
+                <label for="wf-step-action">Action</label>
+                <select
+                  id="wf-step-action"
+                  data-testid="workflow-step-action"
+                  :value="currentStep.action ?? ''"
+                  class="field-select no-icon"
+                  required
+                  @change="setAction(($event.target as HTMLSelectElement).value)"
+                >
+                  <option disabled value="">Select an action</option>
+                  <option v-for="action in GITHUB_ACTIONS" :key="action.id" :value="action.id">{{ action.label }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wf-step-repo">Repository <span class="opt">(optional)</span></label>
+                <input
+                  id="wf-step-repo"
+                  data-testid="workflow-step-repo"
+                  v-model.trim="currentStep.repo"
+                  type="text"
+                  class="field-input mono"
+                  pattern="[A-Za-z0-9\-]+/[A-Za-z0-9_.\-]+"
+                  placeholder="Chosen at start"
+                  @input="dirty = true"
+                />
+              </div>
+            </div>
+            <p v-if="currentAction" class="github-step-hint" data-testid="workflow-step-github-hint">
+              {{ actionHints[currentAction] }} Uses the GitHub CLI (gh). Later steps get the result as
+              <code>{{ outputVariable(currentStep) }}</code>.
+            </p>
+
+            <div v-if="currentAction === 'read_pull_request'" class="field">
+              <label for="wf-step-number">Pull request number <span class="opt">(optional)</span></label>
+              <input
+                id="wf-step-number"
+                data-testid="workflow-step-number"
+                :value="currentStep.number ?? ''"
+                type="number"
+                min="1"
+                step="1"
+                class="field-input mono"
+                placeholder="Ask at start"
+                @input="setPullRequestNumber(($event.target as HTMLInputElement).value)"
+              />
+            </div>
+
+            <div v-else-if="closesOnGitHub(currentAction)" class="two-col">
+              <div class="field">
+                <label for="wf-step-close-number">{{ currentAction === 'close_issue' ? 'Issue' : 'Pull request' }} number</label>
+                <input
+                  id="wf-step-close-number"
+                  data-testid="workflow-step-close-number"
+                  :value="currentStep.number ?? ''"
+                  type="number"
+                  min="1"
+                  step="1"
+                  class="field-input mono"
+                  required
+                  placeholder="e.g. 42"
+                  @input="setPullRequestNumber(($event.target as HTMLInputElement).value)"
+                />
+              </div>
+              <div v-if="currentAction === 'close_issue'" class="field">
+                <label for="wf-step-reason">Reason</label>
+                <select
+                  id="wf-step-reason"
+                  data-testid="workflow-step-reason"
+                  class="field-input"
+                  :value="currentStep.reason ?? 'completed'"
+                  @change="setCloseReason(($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="completed">Completed</option>
+                  <option value="not planned">Not planned</option>
+                </select>
+              </div>
+            </div>
+
+            <template v-else-if="currentAction">
+              <div class="field">
+                <label for="wf-step-title">Title</label>
+                <input
+                  id="wf-step-title"
+                  data-testid="workflow-step-title"
+                  v-model="currentStep.title"
+                  type="text"
+                  class="field-input"
+                  required
+                  placeholder="e.g. Bugs found in {{ input.brief }}"
+                  @input="dirty = true"
+                />
+              </div>
+              <div v-if="currentAction === 'create_pull_request'" class="two-col">
+                <div class="field">
+                  <label for="wf-step-head">Head branch</label>
+                  <input
+                    id="wf-step-head"
+                    data-testid="workflow-step-head"
+                    v-model.trim="currentStep.head"
+                    type="text"
+                    class="field-input mono"
+                    required
+                    placeholder="feature/my-change (already pushed)"
+                    @input="dirty = true"
+                  />
+                </div>
+                <div class="field">
+                  <label for="wf-step-base">Base branch <span class="opt">(optional)</span></label>
+                  <input
+                    id="wf-step-base"
+                    data-testid="workflow-step-base"
+                    v-model.trim="currentStep.base"
+                    type="text"
+                    class="field-input mono"
+                    placeholder="Default branch"
+                    @input="dirty = true"
+                  />
+                </div>
+              </div>
+              <div class="field">
+                <div class="prompt-head">
+                  <label for="wf-step-body">Body <span class="opt">(optional)</span></label>
+                  <div class="var-chips">
+                    <span class="var-label">Insert:</span>
+                    <button type="button" class="var-chip" @click="insertVariable('{{ input.brief }}', 'body')">+ brief</button>
+                    <button
+                      v-for="prevId in previousSteps"
+                      :key="prevId"
+                      type="button"
+                      class="var-chip"
+                      :data-testid="`workflow-step-body-insert-${prevId}`"
+                      @click="insertVariable(`{{ steps.${prevId}.output }}`, 'body')"
+                    >
+                      + {{ prevId }}.output
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="wf-step-body"
+                  data-testid="workflow-step-body"
+                  ref="bodyRef"
+                  v-model="currentStep.body"
+                  rows="5"
+                  class="field-textarea"
+                  placeholder="Markdown. Click a chip above to insert the brief or an earlier step's output."
+                  @input="dirty = true"
+                ></textarea>
+              </div>
+              <div class="two-col">
+                <div class="field">
+                  <label for="wf-step-labels">Labels <span class="opt">(optional, comma separated)</span></label>
+                  <input
+                    id="wf-step-labels"
+                    data-testid="workflow-step-labels"
+                    v-model.lazy="labelsText"
+                    type="text"
+                    class="field-input"
+                    placeholder="bug, ai-review"
+                  />
+                </div>
+                <label v-if="currentAction === 'create_pull_request'" class="draft-toggle">
+                  <input
+                    type="checkbox"
+                    data-testid="workflow-step-draft"
+                    :checked="!!currentStep.draft"
+                    @change="currentStep.draft = ($event.target as HTMLInputElement).checked || undefined; dirty = true"
+                  />
+                  Open as draft
+                </label>
+              </div>
+            </template>
+          </template>
+
+          <!-- Row 2 for Jira steps: the action and its fields -->
+          <template v-else-if="isJiraStep(currentStep)">
+            <div class="two-col">
+              <div class="field">
+                <label for="wf-step-jira-action">Action</label>
+                <select
+                  id="wf-step-jira-action"
+                  data-testid="workflow-step-jira-action"
+                  :value="currentStep.action ?? ''"
+                  class="field-select no-icon"
+                  required
+                  @change="setJiraAction(($event.target as HTMLSelectElement).value)"
+                >
+                  <option disabled value="">Select an action</option>
+                  <option v-for="action in JIRA_ACTIONS" :key="action.id" :value="action.id">{{ action.label }}</option>
+                </select>
+              </div>
+              <div v-if="currentJiraAction === 'create_issue'" class="field">
+                <label for="wf-step-project">Project key <span class="opt">(optional)</span></label>
+                <input
+                  id="wf-step-project"
+                  data-testid="workflow-step-project"
+                  :value="currentStep.project ?? ''"
+                  type="text"
+                  class="field-input mono"
+                  pattern="[A-Za-z][A-Za-z0-9_]*"
+                  placeholder="Chosen at start"
+                  @input="currentStep.project = ($event.target as HTMLInputElement).value.trim().toUpperCase() || undefined; dirty = true"
+                />
+              </div>
+              <div v-else-if="currentJiraAction" class="field">
+                <label for="wf-step-issue">Issue key <span class="opt">(optional)</span></label>
+                <input
+                  id="wf-step-issue"
+                  data-testid="workflow-step-issue"
+                  :value="currentStep.issue ?? ''"
+                  type="text"
+                  class="field-input mono"
+                  pattern="[A-Za-z][A-Za-z0-9_]*-[1-9][0-9]*"
+                  placeholder="Ask at start, e.g. ABC-123"
+                  @input="currentStep.issue = ($event.target as HTMLInputElement).value.trim().toUpperCase() || undefined; dirty = true"
+                />
+              </div>
+            </div>
+            <p v-if="currentJiraAction && jiraHints[currentJiraAction]" class="github-step-hint" data-testid="workflow-step-jira-hint">
+              {{ jiraHints[currentJiraAction] }} Uses the Jira site and API token the app runs with. Later steps get the result as
+              <code>{{ outputVariable(currentStep) }}</code>.
+            </p>
+
+            <template v-if="currentJiraAction === 'create_issue' || currentJiraAction === 'add_comment'">
+              <div v-if="currentJiraAction === 'create_issue'" class="two-col">
+                <div class="field">
+                  <label for="wf-step-title">Summary</label>
+                  <input
+                    id="wf-step-title"
+                    data-testid="workflow-step-title"
+                    v-model="currentStep.title"
+                    type="text"
+                    class="field-input"
+                    required
+                    placeholder="e.g. Follow up on {{ input.brief }}"
+                    @input="dirty = true"
+                  />
+                </div>
+                <div class="field">
+                  <label for="wf-step-issue-type">Issue type <span class="opt">(optional)</span></label>
+                  <input
+                    id="wf-step-issue-type"
+                    data-testid="workflow-step-issue-type"
+                    v-model.trim="currentStep.issueType"
+                    type="text"
+                    class="field-input"
+                    placeholder="Task"
+                    @input="dirty = true"
+                  />
+                </div>
+              </div>
+              <div class="field">
+                <div class="prompt-head">
+                  <label for="wf-step-body">
+                    {{ currentJiraAction === 'add_comment' ? 'Comment' : 'Description' }}
+                    <span v-if="currentJiraAction === 'create_issue'" class="opt">(optional)</span>
+                  </label>
+                  <div class="var-chips">
+                    <span class="var-label">Insert:</span>
+                    <button type="button" class="var-chip" @click="insertVariable('{{ input.brief }}', 'body')">+ brief</button>
+                    <button
+                      v-for="prevId in previousSteps"
+                      :key="prevId"
+                      type="button"
+                      class="var-chip"
+                      :data-testid="`workflow-step-body-insert-${prevId}`"
+                      @click="insertVariable(`{{ steps.${prevId}.output }}`, 'body')"
+                    >
+                      + {{ prevId }}.output
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="wf-step-body"
+                  data-testid="workflow-step-body"
+                  ref="bodyRef"
+                  v-model="currentStep.body"
+                  rows="5"
+                  class="field-textarea"
+                  :required="currentJiraAction === 'add_comment'"
+                  placeholder="Click a chip above to insert the brief or an earlier step's output."
+                  @input="dirty = true"
+                ></textarea>
+              </div>
+              <div v-if="currentJiraAction === 'create_issue'" class="field">
+                <label for="wf-step-labels">Labels <span class="opt">(optional, comma separated, no spaces)</span></label>
+                <input
+                  id="wf-step-labels"
+                  data-testid="workflow-step-labels"
+                  v-model.lazy="labelsText"
+                  type="text"
+                  class="field-input"
+                  placeholder="ai-triage"
+                />
+              </div>
+            </template>
+          </template>
+
           <!-- Row 2: Prompt + One-Click Variable Chips -->
-          <div class="field">
+          <div v-else class="field">
             <div class="prompt-head">
               <label for="wf-step-prompt">Prompt</label>
               <div class="var-chips">
@@ -412,6 +1213,7 @@ function onSubmit() {
                 <button
                   type="button"
                   class="var-chip"
+                  data-testid="workflow-step-insert-brief"
                   @click="insertVariable('{{ input.brief }}')"
                 >
                   + brief
@@ -421,6 +1223,7 @@ function onSubmit() {
                   :key="prevId"
                   type="button"
                   class="var-chip"
+                  :data-testid="`workflow-step-insert-${prevId}`"
                   @click="insertVariable(`{{ steps.${prevId}.output }}`)"
                 >
                   + {{ prevId }}.output
@@ -430,22 +1233,24 @@ function onSubmit() {
 
             <textarea
               id="wf-step-prompt"
+              data-testid="workflow-step-prompt"
               ref="promptRef"
               v-model="currentStep.prompt"
               rows="6"
               required
               class="field-textarea"
-              placeholder="Write instructions for this step. Click a chip above to insert the run brief or an earlier step's output…"
+              placeholder="Write instructions for this step. Click a chip above to insert the run brief or the output of a step it waits for…"
               @input="dirty = true"
             ></textarea>
           </div>
 
           <!-- Row 3: Collapsible Advanced Options -->
-          <div class="adv-card">
+          <div v-if="!isWorkflowStep(currentStep)" class="adv-card">
             <button
               type="button"
               class="adv-toggle"
               :aria-expanded="advancedOpen"
+              data-testid="workflow-step-advanced-toggle"
               @click="advancedOpen = !advancedOpen"
             >
               <span class="adv-toggle-left">
@@ -462,7 +1267,7 @@ function onSubmit() {
                   <path d="m9 18 6-6-6-6" />
                 </svg>
                 <span>Advanced options</span>
-                <span class="adv-hint">(Response structure, Timeout)</span>
+                <span class="adv-hint">{{ isGitHubStep(currentStep) || isJiraStep(currentStep) ? '(Timeout)' : '(Response structure, Timeout)' }}</span>
               </span>
               <span class="adv-badges">
                 <span v-if="currentStep.timeout?.trim()" class="adv-badge mono">
@@ -472,13 +1277,14 @@ function onSubmit() {
               </span>
             </button>
 
-            <div v-if="advancedOpen" class="adv-body">
-              <div class="field">
+            <div v-if="advancedOpen" class="adv-body" data-testid="workflow-step-advanced">
+              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field">
                 <label for="wf-step-structure">
                   Response structure <span class="opt">(optional)</span>
                 </label>
                 <textarea
                   id="wf-step-structure"
+                  data-testid="workflow-step-structure"
                   v-model="currentStep.responseStructure"
                   rows="3"
                   class="field-textarea mono-sm"
@@ -491,13 +1297,14 @@ function onSubmit() {
                 <div class="prompt-head">
                   <label for="wf-step-timeout">Timeout <span class="opt">(optional)</span></label>
                   <div class="preset-group">
-                    <button type="button" class="preset-btn" @click="setTimeoutPreset('1m')">1m</button>
-                    <button type="button" class="preset-btn" @click="setTimeoutPreset('2m')">2m</button>
-                    <button type="button" class="preset-btn" @click="setTimeoutPreset('5m')">5m</button>
+                    <button type="button" class="preset-btn" data-testid="workflow-step-timeout-1m" @click="setTimeoutPreset('1m')">1m</button>
+                    <button type="button" class="preset-btn" data-testid="workflow-step-timeout-2m" @click="setTimeoutPreset('2m')">2m</button>
+                    <button type="button" class="preset-btn" data-testid="workflow-step-timeout-5m" @click="setTimeoutPreset('5m')">5m</button>
                   </div>
                 </div>
                 <input
                   id="wf-step-timeout"
+                  data-testid="workflow-step-timeout"
                   v-model="currentStep.timeout"
                   type="text"
                   class="field-input mono timeout-input"
@@ -516,22 +1323,24 @@ function onSubmit() {
               type="button"
               class="btn-pager"
               :disabled="selectedIndex === 0"
+              data-testid="workflow-step-prev"
               @click="selectStep(selectedIndex - 1)"
             >
               ← Prev
             </button>
-            <span class="pager-label">{{ selectedIndex + 1 }} / {{ steps.length }}</span>
+            <span class="pager-label" data-testid="workflow-step-position">{{ selectedIndex + 1 }} / {{ steps.length }}</span>
             <button
               type="button"
               class="btn-pager"
               :disabled="selectedIndex === steps.length - 1"
+              data-testid="workflow-step-next"
               @click="selectStep(selectedIndex + 1)"
             >
               Next →
             </button>
           </div>
 
-          <button type="button" class="yaml-toggle" @click="yamlOpen = !yamlOpen">
+          <button type="button" class="yaml-toggle" data-testid="workflow-yaml-toggle" @click="yamlOpen = !yamlOpen">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="16 18 22 12 16 6" />
               <polyline points="8 6 2 12 8 18" />
@@ -540,7 +1349,7 @@ function onSubmit() {
           </button>
         </div>
 
-        <div v-if="yamlOpen" class="yaml-preview">
+        <div v-if="yamlOpen" class="yaml-preview" data-testid="workflow-yaml-preview">
           <pre><code>{{ yaml }}</code></pre>
         </div>
       </section>
@@ -549,6 +1358,136 @@ function onSubmit() {
 </template>
 
 <style scoped>
+.draft-panel {
+  border: 1px solid var(--app-border);
+  border-radius: 0.625rem;
+  background: var(--app-card-bg);
+  overflow: hidden;
+  box-shadow: var(--app-shadow-sm);
+}
+.draft-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.875rem;
+  background: var(--app-sidebar-bg);
+  border-bottom: 1px solid var(--app-border);
+}
+.draft-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+  color: var(--app-text);
+}
+.draft-title svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  color: var(--app-accent);
+}
+.draft-mode-pill {
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  background: var(--app-warning-bg);
+  color: var(--app-warning);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+.draft-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--app-muted);
+  cursor: pointer;
+  box-shadow: none;
+}
+.draft-close:hover {
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+}
+.draft-close svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.draft-body {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.9rem 1rem;
+}
+
+.chat-log {
+  max-height: 14rem;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.8125rem;
+}
+.chat-intro {
+  margin: 0 0 0.25rem;
+  color: var(--app-muted);
+  font-size: 0.8rem;
+}
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--app-border);
+  background: var(--app-sidebar-bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.chat-msg.outgoing {
+  background: var(--app-surface);
+  border-color: transparent;
+}
+.chat-role {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--app-muted);
+}
+
+.draft-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+.draft-agent-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.draft-agent-picker label {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--app-muted);
+}
+.draft-controls select {
+  width: auto;
+  height: 2rem;
+  margin: 0;
+  padding: 0 1.8rem 0 0.6rem;
+  font-size: 0.8rem;
+  border-radius: 0.45rem;
+  background-color: var(--app-bg);
+  border: 1px solid var(--app-border);
+}
+
 .editor-shell {
   display: flex;
   flex-direction: column;
@@ -762,6 +1701,14 @@ function onSubmit() {
   background: var(--app-card-bg);
   overflow: hidden;
 }
+/* The Add step menu opens below the last step and may reach past the rail,
+   so the rail does not clip; its header rounds its own top corners. */
+.steps-rail {
+  overflow: visible;
+}
+.steps-rail > .panel-bar {
+  border-radius: calc(0.625rem - 1px) calc(0.625rem - 1px) 0 0;
+}
 .panel-bar {
   display: flex;
   align-items: center;
@@ -913,6 +1860,175 @@ function onSubmit() {
   flex: none;
 }
 
+/* Agents that run at the same time share a dashed lane. */
+.parallel-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.45rem;
+  border: 1px dashed var(--app-border);
+  border-radius: 0.6rem;
+}
+.parallel-tag {
+  color: var(--app-muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.parallel-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.4rem;
+}
+.parallel-nodes .step-node {
+  min-width: 0;
+}
+.group-add-btn {
+  margin: 0;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.group-add-btn:hover:not(:disabled) {
+  color: var(--app-text);
+  background: var(--app-surface);
+}
+.text-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.375rem;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+}
+.text-ctl svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+.text-ctl:hover:not(:disabled) {
+  color: var(--app-text);
+  border-color: var(--app-text);
+}
+.starts-after {
+  margin: 0;
+  color: var(--app-muted);
+  font-size: 0.78rem;
+}
+.add-step-wrap {
+  position: relative;
+}
+
+.add-step-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: var(--app-card-bg);
+  box-shadow: var(--app-shadow);
+}
+
+.add-step-menu button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text);
+  text-align: left;
+  font-size: 13px;
+}
+
+.add-step-menu button:hover {
+  background: var(--app-surface-hover);
+}
+
+.add-step-menu span {
+  color: var(--app-muted);
+  font-size: 12px;
+}
+
+.workflow-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.workflow-choices li {
+  margin: 0;
+  list-style: none;
+}
+
+.workflow-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--app-text);
+  text-align: left;
+  font-size: 13px;
+}
+
+.workflow-choice.active {
+  border-color: var(--app-accent);
+  background: var(--app-accent-bg);
+}
+
+.choice-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.choice-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.choice-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--app-muted);
+}
+
 .add-step-btn {
   display: flex;
   align-items: center;
@@ -962,7 +2078,14 @@ function onSubmit() {
 .step-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 0.15rem;
+  margin-left: auto;
+}
+/* The step pane bar holds more controls; let them wrap below the title. */
+.step-pane > .panel-bar {
+  flex-wrap: wrap;
 }
 .icon-ctl {
   display: inline-flex;
@@ -1056,6 +2179,25 @@ function onSubmit() {
   border-color: var(--app-info);
   box-shadow: none;
 }
+.field-select.no-icon {
+  padding-left: 0.75rem;
+}
+
+.draft-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: end;
+  padding-bottom: 10px;
+  font-size: 14px;
+}
+
+.github-step-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--app-muted);
+}
+
 .provider-select-wrap {
   position: relative;
   display: flex;

@@ -1,86 +1,146 @@
 /*
- * App theme: a neutral, ChatGPT/Claude-style palette layered on top of Pico.
- * The --app-* variables drive the shell (sidebar, chat, composer); the
- * --pico-* overrides keep Pico's tables, cards and buttons in the same palette.
+ * App theme: crisp Light mode and Antigravity-inspired Dark mode layered on Pico.
+ * The --app-* variables drive the shell (sidebar, chat, workflows, composer);
+ * the --pico-* overrides keep Pico's tables, cards, and inputs in the same palette.
  */
 [data-theme='light'],
 :root:not([data-theme='dark']) {
+  color-scheme: light;
   --app-bg: #ffffff;
-  --app-sidebar-bg: #f9f9f9;
+  --app-sidebar-bg: #f7f8fa;
   --app-card-bg: #ffffff;
-  --app-surface: #f4f4f4;
-  --app-surface-hover: #ececec;
-  --app-border: #e5e5e5;
-  --app-text: #0d0d0d;
-  --app-muted: #6b6b6b;
-  --app-accent: #d97757;
-  --app-info: #0969da;
-  --app-info-bg: rgba(9, 105, 218, 0.1);
-  --app-success: #1a7f37;
-  --app-success-bg: rgba(26, 127, 55, 0.12);
-  --app-warning: #9a6700;
-  --app-warning-bg: rgba(154, 103, 0, 0.12);
-  --app-danger: #cf222e;
-  --app-danger-bg: rgba(207, 34, 46, 0.1);
-  --app-shadow: 0 4px 24px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.06);
+  --app-composer-bg: #ffffff;
+  --app-surface: #f0f2f6;
+  --app-surface-hover: #e6e9f0;
+  --app-border: #e1e5ed;
+  --app-text: #111318;
+  --app-muted: #5e6678;
+  --app-accent: #2563eb;
+  --app-accent-bg: rgba(37, 99, 235, 0.1);
+  --app-info: #2563eb;
+  --app-info-bg: rgba(37, 99, 235, 0.1);
+  --app-success: #15803d;
+  --app-success-bg: rgba(21, 128, 61, 0.11);
+  --app-warning: #b45309;
+  --app-warning-bg: rgba(180, 83, 9, 0.11);
+  --app-danger: #dc2626;
+  --app-danger-bg: rgba(220, 38, 38, 0.1);
+  --app-code-bg: #f6f8fb;
+  --app-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --app-shadow: 0 6px 24px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --app-ring: 0 0 0 3px rgba(37, 99, 235, 0.16);
 
   --pico-background-color: var(--app-bg);
   --pico-color: var(--app-text);
   --pico-muted-color: var(--app-muted);
   --pico-muted-border-color: var(--app-border);
-  --pico-primary: #0d0d0d;
-  --pico-primary-background: #0d0d0d;
-  --pico-primary-hover: #000;
-  --pico-primary-hover-background: #2f2f2f;
-  --pico-primary-underline: rgba(13, 13, 13, 0.35);
-  --pico-primary-focus: rgba(13, 13, 13, 0.2);
-  --pico-primary-inverse: #fff;
-  --pico-card-background-color: var(--app-bg);
+  --pico-primary: #111318;
+  --pico-primary-background: #111318;
+  --pico-primary-hover: #000000;
+  --pico-primary-hover-background: #272c38;
+  --pico-primary-underline: rgba(17, 19, 24, 0.35);
+  --pico-primary-focus: rgba(37, 99, 235, 0.22);
+  --pico-primary-inverse: #ffffff;
+  --pico-card-background-color: var(--app-card-bg);
   --pico-card-sectioning-background-color: var(--app-sidebar-bg);
   --pico-card-border-color: var(--app-border);
   --pico-form-element-background-color: var(--app-bg);
   --pico-form-element-border-color: var(--app-border);
-  --pico-code-background-color: var(--app-surface);
+  --pico-code-background-color: var(--app-code-bg);
+}
+
+/* Antigravity Dark Mode: deep obsidian canvas, cool slate surfaces, luminous periwinkle accent. */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --app-bg: #0e1015;
+  --app-sidebar-bg: #0a0c10;
+  --app-card-bg: #151821;
+  --app-composer-bg: #141720;
+  --app-surface: #1c202c;
+  --app-surface-hover: #242938;
+  --app-border: #262b38;
+  --app-text: #eef1f7;
+  --app-muted: #8b94a8;
+  --app-accent: #8ab4f8;
+  --app-accent-bg: rgba(138, 180, 248, 0.14);
+  --app-info: #60a5fa;
+  --app-info-bg: rgba(96, 165, 250, 0.14);
+  --app-success: #34d399;
+  --app-success-bg: rgba(52, 211, 153, 0.14);
+  --app-warning: #fbbf24;
+  --app-warning-bg: rgba(251, 191, 36, 0.14);
+  --app-danger: #f87171;
+  --app-danger-bg: rgba(248, 113, 113, 0.14);
+  --app-code-bg: #0b0d12;
+  --app-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.45);
+  --app-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(138, 180, 248, 0.06);
+  --app-ring: 0 0 0 3px rgba(138, 180, 248, 0.22);
+
+  --pico-background-color: var(--app-bg);
+  --pico-color: var(--app-text);
+  --pico-muted-color: var(--app-muted);
+  --pico-muted-border-color: var(--app-border);
+  --pico-primary: #eef1f7;
+  --pico-primary-background: #e8edf7;
+  --pico-primary-hover: #ffffff;
+  --pico-primary-hover-background: #ffffff;
+  --pico-primary-underline: rgba(238, 241, 247, 0.35);
+  --pico-primary-focus: rgba(138, 180, 248, 0.28);
+  --pico-primary-inverse: #0b0d12;
+  --pico-card-background-color: var(--app-card-bg);
+  --pico-card-sectioning-background-color: var(--app-sidebar-bg);
+  --pico-card-border-color: var(--app-border);
+  --pico-form-element-background-color: var(--app-surface);
+  --pico-form-element-border-color: var(--app-border);
+  --pico-code-background-color: var(--app-code-bg);
+  --pico-table-row-stripped-background-color: rgba(255, 255, 255, 0.025);
 }
 
 @media only screen and (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
-    --app-bg: #212121;
-    --app-sidebar-bg: #171717;
-    --app-card-bg: #262626;
-    --app-surface: #303030;
-    --app-surface-hover: #3a3a3a;
-    --app-border: #383838;
-    --app-text: #ececec;
-    --app-muted: #a3a3a3;
-    --app-info: #58a6ff;
-    --app-info-bg: rgba(88, 166, 255, 0.14);
-    --app-success: #3fb950;
-    --app-success-bg: rgba(63, 185, 80, 0.15);
-    --app-warning: #d29922;
-    --app-warning-bg: rgba(210, 153, 34, 0.15);
-    --app-danger: #f85149;
-    --app-danger-bg: rgba(248, 81, 73, 0.14);
-    --app-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+    --app-bg: #0e1015;
+    --app-sidebar-bg: #0a0c10;
+    --app-card-bg: #151821;
+    --app-composer-bg: #141720;
+    --app-surface: #1c202c;
+    --app-surface-hover: #242938;
+    --app-border: #262b38;
+    --app-text: #eef1f7;
+    --app-muted: #8b94a8;
+    --app-accent: #8ab4f8;
+    --app-accent-bg: rgba(138, 180, 248, 0.14);
+    --app-info: #60a5fa;
+    --app-info-bg: rgba(96, 165, 250, 0.14);
+    --app-success: #34d399;
+    --app-success-bg: rgba(52, 211, 153, 0.14);
+    --app-warning: #fbbf24;
+    --app-warning-bg: rgba(251, 191, 36, 0.14);
+    --app-danger: #f87171;
+    --app-danger-bg: rgba(248, 113, 113, 0.14);
+    --app-code-bg: #0b0d12;
+    --app-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.45);
+    --app-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(138, 180, 248, 0.06);
+    --app-ring: 0 0 0 3px rgba(138, 180, 248, 0.22);
 
     --pico-background-color: var(--app-bg);
     --pico-color: var(--app-text);
     --pico-muted-color: var(--app-muted);
     --pico-muted-border-color: var(--app-border);
-    --pico-primary: #ececec;
-    --pico-primary-background: #ececec;
-    --pico-primary-hover: #fff;
-    --pico-primary-hover-background: #fff;
-    --pico-primary-underline: rgba(236, 236, 236, 0.35);
-    --pico-primary-focus: rgba(236, 236, 236, 0.25);
-    --pico-primary-inverse: #0d0d0d;
-    --pico-card-background-color: #2a2a2a;
-    --pico-card-sectioning-background-color: #262626;
+    --pico-primary: #eef1f7;
+    --pico-primary-background: #e8edf7;
+    --pico-primary-hover: #ffffff;
+    --pico-primary-hover-background: #ffffff;
+    --pico-primary-underline: rgba(238, 241, 247, 0.35);
+    --pico-primary-focus: rgba(138, 180, 248, 0.28);
+    --pico-primary-inverse: #0b0d12;
+    --pico-card-background-color: var(--app-card-bg);
+    --pico-card-sectioning-background-color: var(--app-sidebar-bg);
     --pico-card-border-color: var(--app-border);
     --pico-form-element-background-color: var(--app-surface);
     --pico-form-element-border-color: var(--app-border);
-    --pico-code-background-color: #1a1a1a;
-    --pico-table-row-stripped-background-color: rgba(255, 255, 255, 0.03);
+    --pico-code-background-color: var(--app-code-bg);
+    --pico-table-row-stripped-background-color: rgba(255, 255, 255, 0.025);
   }
 }
 
@@ -138,13 +198,31 @@ pre {
   color: var(--app-muted);
   cursor: pointer;
   box-shadow: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 .icon-button:hover,
 .icon-button:focus-visible {
   background: var(--app-surface-hover);
   color: var(--app-text);
+  outline: none;
 }
 .icon-button svg {
   width: 1.25rem;
   height: 1.25rem;
+}
+
+/* Subtle custom scrollbars for sidebar and main scroll regions. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--app-muted) 28%, transparent);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--app-muted) 45%, transparent);
 }

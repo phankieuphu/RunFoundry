@@ -22,11 +22,15 @@ type Checked struct {
 }
 
 func (p Checked) Generate(ctx context.Context, prompt string) (string, error) {
+	return p.GenerateStream(ctx, prompt, nil)
+}
+
+func (p Checked) GenerateStream(ctx context.Context, prompt string, onText func(string)) (string, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	_, _, err := p.Check(checkCtx)
 	cancel()
 	if err != nil {
 		return "", fmt.Errorf("%s unavailable, run -check-providers for details: %w", p.ID, err)
 	}
-	return p.Provider.Generate(ctx, prompt)
+	return p.Provider.GenerateStream(ctx, prompt, onText)
 }

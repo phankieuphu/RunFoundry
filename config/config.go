@@ -17,6 +17,8 @@ type Config struct {
 	Database       string
 	Live           bool
 	CheckProviders bool
+	// MaxParallel limits how many steps of a run call providers at once.
+	MaxParallel int
 }
 
 // ErrUsage means the arguments were invalid; usage has already been printed.
@@ -33,6 +35,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
 	flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $DATABASE_URL, then postgres://localhost:5432/ai_workflow_runner)")
 	flags.BoolVar(&cfg.Live, "live", false, "use signed-in provider CLIs in the web app")
+	flags.IntVar(&cfg.MaxParallel, "max-parallel", 4, "maximum steps of one run that call providers at the same time")
 	flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
 	flags.Usage = func() {
 		fmt.Fprintln(output, "Usage: go run ./cmd/server [-live] or go run ./cmd/server -provider codex < prompt.txt")
@@ -44,7 +47,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		}
 		return cfg, ErrUsage
 	}
-	if flags.NArg() != 0 || cfg.Timeout <= 0 || cfg.Port < 0 || cfg.Port > 65535 || (cfg.CheckProviders && cfg.Provider != "") {
+	if flags.NArg() != 0 || cfg.Timeout <= 0 || cfg.MaxParallel < 1 || cfg.Port < 0 || cfg.Port > 65535 || (cfg.CheckProviders && cfg.Provider != "") {
 		flags.Usage()
 		return cfg, ErrUsage
 	}

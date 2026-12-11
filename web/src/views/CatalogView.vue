@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, type RunState, type RunSummary, type Workflow } from '@/api/client'
+import { api, errorMessage, GITHUB, JIRA, type EditableStep, type RunState, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
+import { groupOf, insertAfterGroup, insertParallel, removeStep as removeGraphStep } from '@/lib/parallel'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import { pickProvider, settings } from '@/stores/settings'
 import WorkflowEditor, { type DraftStep } from '@/components/WorkflowEditor.vue'
 
 const router = useRouter()
@@ -26,6 +28,7 @@ const adding = ref(false)
 const editId = ref('')
 const draftId = ref('')
 const draftSteps = ref<DraftStep[]>([])
+const liveAgent = ref(false)
 const providers = ref<string[]>([])
 const editReady = ref(false)
 let nextStepKey = 0
@@ -33,22 +36,98 @@ let nextStepKey = 0
 const editYaml = computed(() => {
   const lines = ['version: 1', `id: ${JSON.stringify(draftId.value.trim())}`, 'steps:']
   for (const step of draftSteps.value) {
-    lines.push(
-      `  - id: ${JSON.stringify(step.id.trim())}`,
-      `    provider: ${JSON.stringify(step.provider)}`,
-      `    prompt: ${JSON.stringify(step.prompt)}`,
-    )
-    if (step.responseStructure?.trim()) {
-      lines.push(`    response_structure: ${JSON.stringify(step.responseStructure)}`)
+    lines.push(`  - id: ${JSON.stringify(step.id.trim())}`)
+    if (step.uses !== undefined) {
+      // A Run workflow step has no provider, prompt or timeout of its own.
+      lines.push(`    uses: ${JSON.stringify(step.uses)}`)
+      if (step.brief?.trim()) lines.push('    with:', `      brief: ${JSON.stringify(step.brief)}`)
+    } else if (step.provider === GITHUB) {
+      lines.push(`    provider: ${JSON.stringify(step.provider)}`)
+      lines.push(`    action: ${JSON.stringify(step.action ?? '')}`)
+      if (step.repo?.trim()) lines.push(`    repo: ${JSON.stringify(step.repo.trim())}`)
+      if (step.action === 'read_pull_request') {
+        if (step.number) lines.push(`    number: ${step.number}`)
+      } else if (step.action === 'close_issue' || step.action === 'close_pull_request') {
+        lines.push(`    number: ${step.number ?? 0}`)
+        if (step.action === 'close_issue' && step.reason) lines.push(`    reason: ${JSON.stringify(step.reason)}`)
+      } else {
+        lines.push(`    title: ${JSON.stringify(step.title ?? '')}`)
+        if (step.body?.trim()) lines.push(`    body: ${JSON.stringify(step.body)}`)
+        if (step.labels?.length) lines.push(`    labels: ${JSON.stringify(step.labels)}`)
+        if (step.action === 'create_pull_request') {
+          lines.push(`    head: ${JSON.stringify(step.head?.trim() ?? '')}`)
+          if (step.base?.trim()) lines.push(`    base: ${JSON.stringify(step.base.trim())}`)
+          if (step.draft) lines.push('    draft: true')
+        }
+      }
+    } else if (step.provider === JIRA) {
+      lines.push(`    provider: ${JSON.stringify(step.provider)}`)
+      lines.push(`    action: ${JSON.stringify(step.action ?? '')}`)
+      if (step.action === 'create_issue') {
+        if (step.project?.trim()) lines.push(`    project: ${JSON.stringify(step.project.trim())}`)
+        if (step.issueType?.trim()) lines.push(`    issue_type: ${JSON.stringify(step.issueType.trim())}`)
+        lines.push(`    title: ${JSON.stringify(step.title ?? '')}`)
+        if (step.labels?.length) lines.push(`    labels: ${JSON.stringify(step.labels)}`)
+      } else if (step.issue?.trim()) {
+        lines.push(`    issue: ${JSON.stringify(step.issue.trim())}`)
+      }
+      if (step.action !== 'read_issue' && step.body?.trim()) lines.push(`    body: ${JSON.stringify(step.body)}`)
+    } else {
+      lines.push(`    provider: ${JSON.stringify(step.provider)}`, `    prompt: ${JSON.stringify(step.prompt)}`)
+      if (step.responseStructure?.trim()) {
+        lines.push(`    response_structure: ${JSON.stringify(step.responseStructure)}`)
+      }
     }
-    if (step.timeout?.trim()) lines.push(`    timeout: ${JSON.stringify(step.timeout.trim())}`)
+    if (step.uses === undefined && step.timeout?.trim()) lines.push(`    timeout: ${JSON.stringify(step.timeout.trim())}`)
+    // Steps without needs follow the step before them, as in older workflows.
+    if (step.needs) {
+      const ids = step.needs.map((key) => idByKey.value.get(key)).filter((id) => id !== undefined)
+      lines.push(`    needs: ${JSON.stringify(ids)}`)
+    }
   }
   return lines.join('\n') + '\n'
 })
 
-function appendStep() {
-  const defaultProvider = providers.value[0] ?? ''
-  draftSteps.value.push({ key: nextStepKey++, id: '', provider: defaultProvider, prompt: '', timeout: '' })
+// Step IDs by editor key, for writing needs.
+const idByKey = computed(() => new Map(draftSteps.value.map((step) => [step.key, step.id.trim()])))
+
+// Converts API steps, whose needs hold IDs, to editor steps, whose needs hold keys.
+function toDraftSteps(steps: EditableStep[]): DraftStep[] {
+  const drafts = steps.map(({ needs: _needs, sequential: _sequential, ...step }) => ({ ...step, key: nextStepKey++ }) as DraftStep)
+  const keyById = new Map(drafts.map((step) => [step.id, step.key]))
+  steps.forEach((step, index) => {
+    if (!step.sequential) {
+      drafts[index]!.needs = step.needs.map((id) => keyById.get(id)).filter((key) => key !== undefined)
+    }
+  })
+  return drafts
+}
+
+function newStep(provider?: string): DraftStep {
+  const defaultProvider = providers.value.length ? pickProvider(settings.workflowProvider, providers.value) : ''
+  return { key: nextStepKey++, id: '', provider: provider ?? defaultProvider, prompt: '', timeout: '' }
+}
+
+function appendStep(kind?: 'workflow') {
+  const step = newStep()
+  if (kind === 'workflow') {
+    step.provider = ''
+    step.uses = ''
+  }
+  // In a workflow with explicit needs, a new last step follows the one before it.
+  const last = draftSteps.value[draftSteps.value.length - 1]
+  if (last && draftSteps.value.some((s) => s.needs)) step.needs = [last.key]
+  draftSteps.value.push(step)
+}
+
+// A parallel agent defaults to a provider its siblings do not use yet.
+function addParallelStep(index: number) {
+  const used = new Set(groupOf(draftSteps.value, index).map((i) => draftSteps.value[i]!.provider))
+  insertParallel(draftSteps.value, index, newStep(providers.value.find((p) => !used.has(p))))
+}
+
+function addStepAfterGroup(index: number) {
+  insertAfterGroup(draftSteps.value, index, newStep())
 }
 
 function moveStep(index: number, destination: number) {
@@ -60,7 +139,7 @@ function moveStep(index: number, destination: number) {
 
 function removeStep(index: number) {
   if (draftSteps.value.length <= 1) return
-  draftSteps.value.splice(index, 1)
+  removeGraphStep(draftSteps.value, index)
 }
 
 function cancelEdit() {
@@ -207,9 +286,11 @@ async function addWorkflow() {
   editReady.value = false
   editLoading.value = true
   try {
-    providers.value = (await api.info()).providers
+    const info = await api.info()
+    providers.value = info.providers
+    liveAgent.value = info.live
     if (draftSteps.value[0] && !draftSteps.value[0].provider && providers.value[0]) {
-      draftSteps.value[0].provider = providers.value[0]
+      draftSteps.value[0].provider = pickProvider(settings.workflowProvider, providers.value)
     }
     editReady.value = true
   } catch (e) {
@@ -229,14 +310,21 @@ async function editWorkflow(id: string) {
   editLoading.value = true
   try {
     const [definition, info] = await Promise.all([api.workflowDefinition(id), api.info()])
-    draftSteps.value = definition.steps.map((step) => ({ ...step, key: nextStepKey++ }))
+    draftSteps.value = toDraftSteps(definition.steps)
     providers.value = info.providers
+    liveAgent.value = info.live
     editReady.value = true
   } catch (e) {
     editError.value = errorMessage(e)
   } finally {
     editLoading.value = false
   }
+}
+
+function applyWorkflowDraft(draft: WorkflowDraft) {
+  if (adding.value) draftId.value = draft.id
+  draftSteps.value = toDraftSteps(draft.steps)
+  editError.value = ''
 }
 
 async function saveWorkflow() {
@@ -357,22 +445,23 @@ function formatRelative(value: string): string {
 </script>
 
 <template>
-  <Teleport to="#topbar-title">
+  <Teleport defer to="#topbar-title">
     <div class="topbar-slot">
       <span class="topbar-heading">Workflows</span>
-      <span v-if="selectedWorkflow && activeRunCount > 0" class="live-pill">
+      <span v-if="selectedWorkflow && activeRunCount > 0" class="live-pill" data-testid="active-run-count">
         <span class="live-dot" aria-hidden="true"></span>
         {{ activeRunCount }} active
       </span>
     </div>
   </Teleport>
 
-  <div class="workspace">
+  <div class="workspace" data-testid="catalog-page">
     <!-- Left Workflows Sub-Sidebar (Desktop) -->
-    <aside class="wf-rail" aria-label="Workflows navigation">
+    <aside class="wf-rail" aria-label="Workflows navigation" data-testid="workflow-rail">
       <button
         type="button"
         :class="['rail-item', 'rail-all', { active: selectedWorkflowId === '' }]"
+        data-testid="workflow-rail-all"
         @click="selectWorkflow('')"
       >
         <span class="rail-item-left">
@@ -395,13 +484,14 @@ function formatRelative(value: string): string {
           <span>Workflows</span>
         </div>
 
-        <p v-if="!loading && workflows.length === 0" class="rail-empty">No YAML workflows</p>
+        <p v-if="!loading && workflows.length === 0" class="rail-empty" data-testid="workflow-rail-empty">No YAML workflows</p>
         <nav v-else class="rail-list">
           <button
             v-for="wf in workflows"
             :key="wf.id"
             type="button"
             :class="['rail-item', { active: selectedWorkflowId === wf.id }]"
+            :data-testid="`workflow-rail-item-${wf.id}`"
             :title="wf.id"
             @click="selectWorkflow(wf.id)"
           >
@@ -424,25 +514,31 @@ function formatRelative(value: string): string {
     <!-- Main Right Pane -->
     <div class="wf-main">
       <div class="wf-inner">
-        <p v-if="loading" aria-busy="true" class="muted">Loading workflows…</p>
-        <div v-else-if="error" role="alert" class="alert-box">Could not load: {{ error }}</div>
+        <p v-if="loading" aria-busy="true" class="muted" data-testid="catalog-loading">Loading workflows…</p>
+        <div v-else-if="error" role="alert" class="alert-box" data-testid="catalog-load-error">Could not load: {{ error }}</div>
 
         <!-- Focused Master-Detail Workflow Editor -->
         <WorkflowEditor
           v-else-if="adding || editId"
+          :key="adding ? 'create' : 'edit-' + editId"
           v-model:draft-id="draftId"
           :adding="adding"
           :edit-id="editId"
           :steps="draftSteps"
           :providers="providers"
+          :workflows="workflows"
+          :live-agent="liveAgent"
           :loading="editLoading"
           :ready="editReady"
           :saving="editSaving"
           :error="editError"
           :yaml="editYaml"
           @add-step="appendStep"
+          @add-parallel="addParallelStep"
+          @add-after-group="addStepAfterGroup"
           @move-step="moveStep"
           @remove-step="removeStep"
+          @apply-draft="applyWorkflowDraft"
           @save="saveWorkflow"
           @cancel="cancelEdit"
         />
@@ -451,6 +547,7 @@ function formatRelative(value: string): string {
           <!-- Mobile workflow picker -->
           <div class="mobile-wf-picker">
             <select
+              data-testid="workflow-picker-mobile"
               :value="selectedWorkflowId"
               aria-label="Filter by workflow"
               @change="selectWorkflow(($event.target as HTMLSelectElement).value)"
@@ -473,10 +570,10 @@ function formatRelative(value: string): string {
                     <path d="M10 6.5h4a3 3 0 0 1 3 3V14" />
                   </svg>
                 </span>
-                <h1>{{ selectedWorkflow ? selectedWorkflow.id : 'All workflows' }}</h1>
+                <h1 data-testid="catalog-title">{{ selectedWorkflow ? selectedWorkflow.id : 'All workflows' }}</h1>
                 <span v-if="selectedWorkflow" class="version-badge">v{{ selectedWorkflow.version }}</span>
               </div>
-              <p class="pane-subtitle">
+              <p class="pane-subtitle" data-testid="catalog-subtitle">
                 <template v-if="selectedWorkflow">
                   {{ selectedWorkflow.steps.length }} sequential step{{ selectedWorkflow.steps.length === 1 ? '' : 's' }}
                 </template>
@@ -493,6 +590,7 @@ function formatRelative(value: string): string {
               <button
                 type="button"
                 :class="selectedWorkflow ? 'secondary-cta' : 'primary-cta'"
+                data-testid="workflow-add"
                 @click="addWorkflow"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
@@ -507,6 +605,7 @@ function formatRelative(value: string): string {
                   type="button"
                   class="primary-cta"
                   :aria-expanded="pickerOpen"
+                  data-testid="workflow-actions-toggle"
                   @click="pickerOpen = !pickerOpen"
                 >
                   <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -527,15 +626,15 @@ function formatRelative(value: string): string {
                   </svg>
                 </button>
 
-                <div v-if="pickerOpen" class="dropdown-menu picker-menu">
+                <div v-if="pickerOpen" class="dropdown-menu picker-menu" data-testid="workflow-actions-menu">
                   <div class="dropdown-header">{{ selectedWorkflow.id }}</div>
-                  <button type="button" class="dropdown-item" @click="goToNewRun(selectedWorkflow.id)">
+                  <button type="button" class="dropdown-item" data-testid="workflow-actions-new-run" @click="goToNewRun(selectedWorkflow.id)">
                     <span class="menu-item-left">
                       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
                       New Run
                     </span>
                   </button>
-                  <button type="button" class="dropdown-item" @click="editWorkflow(selectedWorkflow.id)">
+                  <button type="button" class="dropdown-item" data-testid="workflow-actions-edit" @click="editWorkflow(selectedWorkflow.id)">
                     <span class="menu-item-left">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M12 20h9" />
@@ -547,6 +646,7 @@ function formatRelative(value: string): string {
                   <button
                     type="button"
                     class="dropdown-item danger dropdown-divider"
+                    data-testid="workflow-actions-delete"
                     @click="askDeleteWorkflow(selectedWorkflow.id)"
                   >
                     <span class="menu-item-left">
@@ -564,10 +664,10 @@ function formatRelative(value: string): string {
           </header>
 
           <!-- Selected Workflow Pipeline Banner -->
-          <div v-if="selectedWorkflow" class="pipeline-banner" aria-label="Workflow steps">
+          <div v-if="selectedWorkflow" class="pipeline-banner" aria-label="Workflow steps" data-testid="workflow-pipeline">
             <div class="pipeline-steps">
               <template v-for="(step, idx) in selectedWorkflow.steps" :key="step.id">
-                <span class="step-chip">
+                <span class="step-chip" :data-testid="`workflow-pipeline-step-${step.id}`">
                   <span class="step-num">{{ idx + 1 }}.</span>
                   <ProviderIcon :provider="step.provider" size="sm" />
                   <span class="step-name">{{ step.id }}</span>
@@ -580,8 +680,8 @@ function formatRelative(value: string): string {
           </div>
 
           <!-- All Workflows Management List -->
-          <ul v-if="!selectedWorkflow && workflows.length" class="workflow-list" aria-label="Manage workflows">
-            <li v-for="workflow in workflows" :key="workflow.id" class="workflow-row" @click="selectWorkflow(workflow.id)">
+          <ul v-if="!selectedWorkflow && workflows.length" class="workflow-list" aria-label="Manage workflows" data-testid="workflow-list">
+            <li v-for="workflow in workflows" :key="workflow.id" class="workflow-row" :data-testid="`workflow-row-${workflow.id}`" @click="selectWorkflow(workflow.id)">
               <div class="wf-row-left">
                 <span class="wf-row-logo" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -592,12 +692,12 @@ function formatRelative(value: string): string {
                 </span>
                 <div class="wf-row-info">
                   <div class="wf-row-title-line">
-                    <button type="button" class="workflow-name" @click.stop="selectWorkflow(workflow.id)">
+                    <button type="button" class="workflow-name" data-testid="workflow-row-name" @click.stop="selectWorkflow(workflow.id)">
                       {{ workflow.id }}
                     </button>
                     <span class="version-badge">v{{ workflow.version }}</span>
                   </div>
-                  <p class="wf-row-summary">{{ pipelineSummary(workflow.id) }}</p>
+                  <p class="wf-row-summary" data-testid="workflow-row-summary">{{ pipelineSummary(workflow.id) }}</p>
                 </div>
               </div>
 
@@ -610,6 +710,7 @@ function formatRelative(value: string): string {
                   type="button"
                   class="row-quick-btn"
                   title="New run"
+                  data-testid="workflow-row-run"
                   @click="goToNewRun(workflow.id)"
                 >
                   <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
@@ -622,6 +723,7 @@ function formatRelative(value: string): string {
                     class="dots-btn"
                     :aria-label="'Actions for ' + workflow.id"
                     :aria-expanded="workflowMenuId === workflow.id"
+                    data-testid="workflow-row-menu-toggle"
                     @click="workflowMenuId = workflowMenuId === workflow.id ? '' : workflow.id"
                   >
                     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -630,14 +732,14 @@ function formatRelative(value: string): string {
                       <circle cx="19" cy="12" r="1.5" />
                     </svg>
                   </button>
-                  <div v-if="workflowMenuId === workflow.id" class="dropdown-menu row-menu">
-                    <button type="button" class="dropdown-item" @click="goToNewRun(workflow.id)">
+                  <div v-if="workflowMenuId === workflow.id" class="dropdown-menu row-menu" data-testid="workflow-row-menu">
+                    <button type="button" class="dropdown-item" data-testid="workflow-row-menu-new-run" @click="goToNewRun(workflow.id)">
                       <span class="menu-item-left">
                         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z" /></svg>
                         New Run
                       </span>
                     </button>
-                    <button type="button" class="dropdown-item" @click="editWorkflow(workflow.id)">
+                    <button type="button" class="dropdown-item" data-testid="workflow-row-menu-edit" @click="editWorkflow(workflow.id)">
                       <span class="menu-item-left">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M12 20h9" />
@@ -646,7 +748,7 @@ function formatRelative(value: string): string {
                         Edit workflow
                       </span>
                     </button>
-                    <button type="button" class="dropdown-item danger dropdown-divider" @click="askDeleteWorkflow(workflow.id)">
+                    <button type="button" class="dropdown-item danger dropdown-divider" data-testid="workflow-row-menu-delete" @click="askDeleteWorkflow(workflow.id)">
                       <span class="menu-item-left">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M3 6h18" />
@@ -663,7 +765,7 @@ function formatRelative(value: string): string {
           </ul>
 
           <template v-if="selectedWorkflow">
-          <div v-if="actionError" role="alert" class="alert-box">{{ actionError }}</div>
+          <div v-if="actionError" role="alert" class="alert-box" data-testid="runs-action-error">{{ actionError }}</div>
 
           <!-- Search bar -->
           <div class="search-wrap">
@@ -673,6 +775,7 @@ function formatRelative(value: string): string {
               class="search-input"
               placeholder="Search runs by workflow, run ID, or status…"
               aria-label="Search workflow runs"
+              data-testid="runs-search"
             />
             <button
               v-if="searchQuery"
@@ -680,6 +783,7 @@ function formatRelative(value: string): string {
               class="clear-btn"
               title="Clear search"
               aria-label="Clear search"
+              data-testid="runs-search-clear"
               @click="searchQuery = ''"
             >
               ✕
@@ -693,16 +797,16 @@ function formatRelative(value: string): string {
           </div>
 
           <!-- Bordered Workflow Runs Box -->
-          <section class="runs-box" aria-label="Workflow runs">
+          <section class="runs-box" aria-label="Workflow runs" data-testid="runs-box">
             <div class="runs-toolbar">
               <div class="toolbar-left">
-                <span class="runs-count">
+                <span class="runs-count" data-testid="runs-count">
                   {{ filteredRuns.length }} workflow run{{ filteredRuns.length === 1 ? '' : 's' }}
                 </span>
 
                 <label class="toolbar-select-label">
                   <span>Auto-refresh:</span>
-                  <select v-model="autoRefresh" class="toolbar-select" aria-label="Auto-refresh interval">
+                  <select v-model="autoRefresh" class="toolbar-select" aria-label="Auto-refresh interval" data-testid="runs-auto-refresh">
                     <option value="10">10s</option>
                     <option value="30">30s</option>
                     <option value="off">Off</option>
@@ -716,13 +820,14 @@ function formatRelative(value: string): string {
                   :value="selectedWorkflowId"
                   class="toolbar-select"
                   aria-label="Filter by workflow"
+                  data-testid="runs-workflow-filter"
                   @change="selectWorkflow(($event.target as HTMLSelectElement).value)"
                 >
                   <option value="">Workflow: All</option>
                   <option v-for="wf in workflows" :key="wf.id" :value="wf.id">Workflow: {{ wf.id }}</option>
                 </select>
 
-                <select v-model="statusFilter" class="toolbar-select" aria-label="Filter by status">
+                <select v-model="statusFilter" class="toolbar-select" aria-label="Filter by status" data-testid="runs-status-filter">
                   <option value="all">Status: All</option>
                   <option value="running">Status: Running</option>
                   <option value="succeeded">Status: Succeeded</option>
@@ -734,32 +839,34 @@ function formatRelative(value: string): string {
             </div>
 
             <!-- Empty states -->
-            <div v-if="workflows.length === 0" class="empty-state">
+            <div v-if="workflows.length === 0" class="empty-state" data-testid="runs-no-workflows">
               <p class="empty-title">No workflows configured</p>
               <p class="empty-desc">
-                Add a YAML workflow definition to your <code>workflows/</code> directory and restart the server.
+                Click "Add workflow" above to create one in the editor, or add a YAML file to <code>workflows/</code>.
               </p>
             </div>
 
-            <div v-else-if="filteredRuns.length === 0" class="empty-state">
+            <div v-else-if="filteredRuns.length === 0" class="empty-state" data-testid="runs-empty">
               <p class="empty-title">
                 {{ runs.length === 0 ? 'No runs yet' : 'No matching workflow runs' }}
               </p>
               <p class="empty-desc">
                 {{
                   runs.length === 0
-                    ? 'Click "Run workflow" above to start your first run.'
+                    ? 'Click "New Run" above to start your first run.'
                     : 'Try adjusting your search query or status filter.'
                 }}
               </p>
             </div>
 
             <!-- Run rows -->
-            <div v-else class="runs-list">
+            <div v-else class="runs-list" data-testid="runs-list">
               <div
                 v-for="run in filteredRuns"
                 :key="run.id"
                 class="run-row"
+                :data-testid="`run-row-${run.id}`"
+                :data-state="run.state"
                 @click="openRun(run.id)"
               >
                 <div class="run-left">
@@ -793,6 +900,7 @@ function formatRelative(value: string): string {
                       <RouterLink
                         :to="{ name: 'run', params: { id: run.id } }"
                         class="run-title"
+                        data-testid="run-row-link"
                         @click.stop
                       >
                         {{ run.workflow }}
@@ -800,7 +908,7 @@ function formatRelative(value: string): string {
                       <span class="run-id-tag">#{{ shortId(run.id) }}</span>
                     </div>
                     <div class="run-sub">
-                      <span class="run-state-text">{{ run.state }}</span>
+                      <span :class="['run-state-text', run.state]" data-testid="run-row-state">{{ run.state }}</span>
                       <template v-if="pipelineSummary(run.workflow)">
                         <span aria-hidden="true">·</span>
                         <span class="truncate">{{ pipelineSummary(run.workflow) }}</span>
@@ -810,7 +918,7 @@ function formatRelative(value: string): string {
                 </div>
 
                 <div class="run-middle">
-                  <span class="wf-pill">
+                  <span :class="['wf-pill', selectedWorkflowId ? ['state-pill', run.state] : '']">
                     {{ selectedWorkflowId ? run.state : run.workflow }}
                   </span>
                 </div>
@@ -843,6 +951,7 @@ function formatRelative(value: string): string {
                       class="dots-btn"
                       :disabled="actingRunId === run.id"
                       aria-label="Run actions"
+                      data-testid="run-row-menu-toggle"
                       title="Run actions"
                       @click="toggleRowMenu(run.id)"
                     >
@@ -853,8 +962,8 @@ function formatRelative(value: string): string {
                       </svg>
                     </button>
 
-                    <div v-if="openMenuRunId === run.id" class="dropdown-menu row-menu" role="menu">
-                      <button type="button" class="dropdown-item" role="menuitem" @click="openRun(run.id)">
+                    <div v-if="openMenuRunId === run.id" class="dropdown-menu row-menu" role="menu" data-testid="run-row-menu">
+                      <button type="button" class="dropdown-item" role="menuitem" data-testid="run-row-menu-view" @click="openRun(run.id)">
                         View run
                       </button>
                       <button
@@ -862,6 +971,7 @@ function formatRelative(value: string): string {
                         type="button"
                         class="dropdown-item"
                         role="menuitem"
+                        data-testid="run-row-menu-new-run"
                         @click="goToNewRun(run.workflow)"
                       >
                         New run
@@ -871,6 +981,7 @@ function formatRelative(value: string): string {
                         type="button"
                         class="dropdown-item"
                         role="menuitem"
+                        data-testid="run-row-menu-retry"
                         @click="runRowAction(run.id, api.retryRun)"
                       >
                         {{ run.state === 'failed' ? 'Retry failed step' : 'Resume run' }}
@@ -880,6 +991,7 @@ function formatRelative(value: string): string {
                         type="button"
                         class="dropdown-item danger"
                         role="menuitem"
+                        data-testid="run-row-menu-cancel"
                         @click="runRowAction(run.id, api.cancelRun)"
                       >
                         Cancel run
@@ -890,6 +1002,7 @@ function formatRelative(value: string): string {
                         download
                         class="dropdown-item dropdown-divider"
                         role="menuitem"
+                        data-testid="run-row-menu-export"
                         @click="openMenuRunId = ''"
                       >
                         Download Markdown
@@ -1657,7 +1770,23 @@ function formatRelative(value: string): string {
 }
 .run-state-text {
   text-transform: capitalize;
+  font-weight: 500;
   flex: none;
+}
+.run-state-text.succeeded {
+  color: var(--app-success);
+}
+.run-state-text.failed {
+  color: var(--app-danger);
+}
+.run-state-text.running {
+  color: var(--app-info);
+}
+.run-state-text.interrupted {
+  color: var(--app-warning);
+}
+.run-state-text.canceled {
+  color: var(--app-muted);
 }
 
 .run-middle {
@@ -1671,6 +1800,30 @@ function formatRelative(value: string): string {
   color: var(--app-info);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.75rem;
+  font-weight: 500;
+}
+.wf-pill.state-pill {
+  text-transform: capitalize;
+}
+.wf-pill.state-pill.succeeded {
+  background: var(--app-success-bg);
+  color: var(--app-success);
+}
+.wf-pill.state-pill.failed {
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
+}
+.wf-pill.state-pill.running {
+  background: var(--app-info-bg);
+  color: var(--app-info);
+}
+.wf-pill.state-pill.interrupted {
+  background: var(--app-warning-bg);
+  color: var(--app-warning);
+}
+.wf-pill.state-pill.canceled {
+  background: var(--app-surface);
+  color: var(--app-muted);
 }
 
 .run-right {

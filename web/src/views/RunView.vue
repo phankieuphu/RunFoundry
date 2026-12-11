@@ -1,23 +1,238 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api, errorMessage, type Run } from '@/api/client'
+import ProviderIcon from '@/components/ProviderIcon.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import StepList from '@/components/StepList.vue'
 
 const props = defineProps<{ id: string }>()
 
-// Polls while the run is active. Phase 1 replaces this with the SSE stream.
-const POLL_MS = 1500
+// Live updates come from the run's event stream. Polling is only the fallback
+// when the stream cannot be opened.
+const POLL_MS = 1000
 
 const run = ref<Run | null>(null)
 const loadError = ref('')
 const actionError = ref('')
 const acting = ref(false)
+const briefCopied = ref(false)
+const logsOpen = ref(false)
+const resultsHidden = ref(true)
+const logsCopied = ref(false)
+const logsBodyEl = ref<HTMLElement>()
+const now = ref(Date.now())
+
 let timer: ReturnType<typeof setTimeout> | undefined
+let stopWatching: (() => void) | undefined
+let clockTimer: ReturnType<typeof setInterval> | undefined
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+let logsCopyTimer: ReturnType<typeof setTimeout> | undefined
 
 const canCancel = computed(() => run.value?.state === 'running')
 const canRetry = computed(() => run.value?.state === 'failed' || run.value?.state === 'interrupted')
+// Continue needs a stopped step with partial output; the server lists them.
+const canContinue = computed(() => canRetry.value && (run.value?.continuable.length ?? 0) > 0)
 
+// Steps whose latest attempt failed; parallel agents can fail together.
+const failedSteps = computed(() => {
+  if (!run.value) return 0
+  const latest = new Map<number, string>()
+  for (const attempt of run.value.attempts) latest.set(attempt.step, attempt.state)
+  return [...latest.values()].filter((state) => state === 'failed').length
+})
+
+const completedSteps = computed(() => {
+  if (!run.value) return 0
+  let done = 0
+  for (let i = 0; i < run.value.steps.length; i++) {
+    const attempts = run.value.attempts.filter((a) => a.step === i)
+    if (attempts.some((a) => a.state === 'succeeded')) done++
+  }
+  return done
+})
+
+const progressPct = computed(() => {
+  if (!run.value || run.value.steps.length === 0) return 0
+  return Math.round((completedSteps.value / run.value.steps.length) * 100)
+})
+
+const hasResults = computed(() => run.value?.attempts.some((a) => Boolean(a.output)) ?? false)
+
+interface FlattenedLog {
+  time: string
+  level: string
+  stepId: string
+  message: string
+}
+
+const allLogs = computed<FlattenedLog[]>(() => {
+  if (!run.value) return []
+  const items: FlattenedLog[] = []
+  for (const attempt of run.value.attempts) {
+    const stepId = run.value.steps[attempt.step]?.id ?? `step-${attempt.step + 1}`
+    if (attempt.logs && attempt.logs.length > 0) {
+      for (const entry of attempt.logs) {
+        items.push({
+          time: entry.time,
+          level: entry.level,
+          stepId,
+          message: entry.message,
+        })
+      }
+    } else if (attempt.state !== 'running') {
+      items.push({
+        time: attempt.finishedAt ?? attempt.startedAt ?? run.value.created,
+        level: attempt.state === 'failed' ? 'error' : 'info',
+        stepId,
+        message: attempt.error ? `Step ${attempt.state}: ${attempt.error}` : `Step ${attempt.state}`,
+      })
+    }
+  }
+  // Parallel steps log at the same time; keep the combined log in time order.
+  return items
+    .map((item, order) => ({ item, order, time: new Date(item.time).getTime() || 0 }))
+    .sort((a, b) => a.time - b.time || a.order - b.order)
+    .map(({ item }) => item)
+})
+
+// Busy time: the union of attempt intervals, so parallel attempts count once
+// and the pause before a retry does not count.
+const totalDurationMs = computed<number | null>(() => {
+  if (!run.value) return null
+  const attempts = run.value.attempts
+  if (attempts.length > 0) {
+    const intervals: [number, number][] = []
+    for (const attempt of attempts) {
+      if (!attempt.startedAt) continue
+      const start = new Date(attempt.startedAt).getTime()
+      const end =
+        attempt.durationMs !== undefined
+          ? start + attempt.durationMs
+          : attempt.finishedAt
+            ? new Date(attempt.finishedAt).getTime()
+            : now.value
+      if (!Number.isNaN(start) && !Number.isNaN(end)) intervals.push([start, Math.max(start, end)])
+    }
+    if (intervals.length > 0) {
+      intervals.sort((a, b) => a[0] - b[0])
+      let total = 0
+      let [from, to] = intervals[0]!
+      for (const [start, end] of intervals.slice(1)) {
+        if (start > to) {
+          total += to - from
+          from = start
+        }
+        to = Math.max(to, end)
+      }
+      return total + (to - from)
+    }
+  }
+  if (run.value.state === 'running') {
+    const created = new Date(run.value.created).getTime()
+    if (!Number.isNaN(created)) return Math.max(0, now.value - created)
+  }
+  return null
+})
+
+function formatDuration(ms: number | null): string {
+  if (ms === null || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const mins = Math.floor(sec / 60)
+  const rem = Math.round(sec % 60)
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+function formatLogTime(value: string): string {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return '--:--:--'
+  return d.toLocaleTimeString(undefined, {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+function shortId(id: string): string {
+  return id.length > 12 ? id.slice(0, 12) : id
+}
+
+function formatCreated(value: string): string {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return value
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+}
+
+function syncClock() {
+  if (run.value?.state === 'running') {
+    if (!clockTimer) {
+      now.value = Date.now()
+      clockTimer = setInterval(() => {
+        now.value = Date.now()
+      }, 250)
+    }
+  } else if (clockTimer) {
+    clearInterval(clockTimer)
+    clockTimer = undefined
+  }
+}
+
+async function copyBrief() {
+  if (!run.value?.brief) return
+  try {
+    await navigator.clipboard.writeText(run.value.brief)
+    briefCopied.value = true
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => (briefCopied.value = false), 1500)
+  } catch {
+    // Ignore clipboard permission errors.
+  }
+}
+
+async function copyLogs() {
+  if (allLogs.value.length === 0) return
+  const text = allLogs.value
+    .map((entry) => `[${formatLogTime(entry.time)}] [${entry.level.toUpperCase()}] [${entry.stepId}] ${entry.message}`)
+    .join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    logsCopied.value = true
+    clearTimeout(logsCopyTimer)
+    logsCopyTimer = setTimeout(() => (logsCopied.value = false), 1500)
+  } catch {
+    // Ignore clipboard errors.
+  }
+}
+
+function startWatching() {
+  stopWatching?.()
+  stopWatching = api.watchRun(props.id, {
+    snapshot(value) {
+      run.value = value
+      loadError.value = ''
+      syncClock()
+    },
+    text(text, index) {
+      // Parallel steps stream at once: the event names its attempt.
+      const attempts = run.value?.attempts ?? []
+      const attempt = index === undefined ? attempts[attempts.length - 1] : attempts[index]
+      if (attempt?.state === 'running') attempt.output += text
+    },
+    failed() {
+      stopWatching = undefined
+      load()
+    },
+  })
+}
+
+// Fallback: poll while the run is active.
 async function load() {
   clearTimeout(timer)
   try {
@@ -26,6 +241,7 @@ async function load() {
   } catch (e) {
     loadError.value = errorMessage(e)
   }
+  syncClock()
   if (!run.value || run.value.state === 'running') {
     timer = setTimeout(load, POLL_MS)
   }
@@ -41,64 +257,841 @@ async function act(action: (id: string) => Promise<void>) {
   } finally {
     acting.value = false
   }
-  await load()
+  // The stream sends the new state; refresh directly only without it.
+  if (!stopWatching) await load()
 }
+
+watch(
+  () => [logsOpen.value, allLogs.value.length],
+  async ([open]) => {
+    if (open) {
+      await nextTick()
+      if (logsBodyEl.value) {
+        logsBodyEl.value.scrollTop = logsBodyEl.value.scrollHeight
+      }
+    }
+  },
+)
 
 watch(
   () => props.id,
   () => {
     run.value = null
-    load()
+    logsOpen.value = false
+    clearTimeout(timer)
+    startWatching()
   },
   { immediate: true },
 )
-onBeforeUnmount(() => clearTimeout(timer))
+
+onBeforeUnmount(() => {
+  stopWatching?.()
+  clearTimeout(timer)
+  if (clockTimer) clearInterval(clockTimer)
+  clearTimeout(copyTimer)
+  clearTimeout(logsCopyTimer)
+})
 </script>
 
 <template>
-  <div class="page">
-    <nav aria-label="breadcrumb">
-      <ul>
-        <li><RouterLink to="/workflows">Workflows and run history</RouterLink></li>
-        <li>Run</li>
-      </ul>
+  <Teleport defer to="#topbar-title">
+    <div v-if="run" class="topbar-slot">
+      <RouterLink to="/workflows" class="topbar-crumb">Workflows</RouterLink>
+      <span class="topbar-sep" aria-hidden="true">/</span>
+      <span class="topbar-heading">{{ run.workflow }}</span>
+      <StateBadge :state="run.state" />
+    </div>
+  </Teleport>
+
+  <div class="page run-page" data-testid="run-page">
+    <nav class="breadcrumb" aria-label="breadcrumb">
+      <RouterLink to="/workflows" class="back-link">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m15 18-6-6 6-6" />
+        </svg>
+        Workflows and run history
+      </RouterLink>
     </nav>
-    <p v-if="!run && loadError" role="alert">Could not load run: {{ loadError }}</p>
-    <p v-else-if="!run" aria-busy="true">Loading…</p>
+
+    <div v-if="!run && loadError" role="alert" class="alert-box" data-testid="run-load-error">
+      Could not load run: {{ loadError }}
+    </div>
+    <p v-else-if="!run" aria-busy="true" class="muted loading-note" data-testid="run-loading">Loading run…</p>
+
     <template v-else>
-      <hgroup>
-        <h1>{{ run.workflow }}</h1>
-        <p>Status <StateBadge :state="run.state" /></p>
-      </hgroup>
+      <header class="run-header-card">
+        <div class="run-header-top">
+          <div class="run-title-block">
+            <div class="run-title-row">
+              <span class="run-logo" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                  <path d="M10 6.5h4a3 3 0 0 1 3 3V14" />
+                </svg>
+              </span>
+              <h1 data-testid="run-title">{{ run.workflow }}</h1>
+              <span class="run-id-tag" :title="run.id">#{{ shortId(run.id) }}</span>
+            </div>
+            <div class="run-meta-row">
+              <span class="run-status-wrap" data-testid="run-status">
+                <StateBadge :state="run.state" />
+              </span>
+              <span class="meta-dot" aria-hidden="true">·</span>
+              <time class="meta-text" :datetime="run.created">Started {{ formatCreated(run.created) }}</time>
+              <span class="meta-dot" aria-hidden="true">·</span>
+              <span class="meta-text">{{ completedSteps }} of {{ run.steps.length }} steps completed</span>
+              <template v-if="run.workspace">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="meta-text workspace-meta" :title="`Agents work in ${run.workspace}`" data-testid="run-workspace">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                  </svg>
+                  <code>{{ run.workspace }}</code>
+                </span>
+              </template>
+              <template v-if="run.githubRepo">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <a
+                  class="meta-text workspace-meta"
+                  :href="`https://github.com/${run.githubRepo}`"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="run-github-repo"
+                >
+                  <ProviderIcon provider="github" size="sm" />
+                  <code>{{ run.githubRepo }}</code>
+                </a>
+              </template>
+              <template v-if="run.jiraProject">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="meta-text workspace-meta" title="Jira project for created issues" data-testid="run-jira-project">
+                  <ProviderIcon provider="jira" size="sm" />
+                  <code>{{ run.jiraProject }}</code>
+                </span>
+              </template>
+              <template v-if="totalDurationMs !== null">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span :class="['duration-pill', { live: run.state === 'running' }]" data-testid="run-duration">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 7v5l3 2" />
+                  </svg>
+                  {{ formatDuration(totalDurationMs) }}
+                </span>
+              </template>
+            </div>
+          </div>
 
-      <div class="actions">
-        <button v-if="canCancel" class="secondary" :aria-busy="acting" :disabled="acting" @click="act(api.cancelRun)">
-          Cancel run
-        </button>
-        <button v-if="canRetry" :aria-busy="acting" :disabled="acting" @click="act(api.retryRun)">
-          {{ run.state === 'failed' ? 'Retry failed step' : 'Resume run' }}
-        </button>
-        <a v-if="run.state === 'succeeded'" :href="api.exportUrl(run.id)" role="button" download>
-          Download Markdown
-        </a>
-      </div>
-      <p v-if="actionError" role="alert">{{ actionError }}</p>
-      <p v-if="loadError" role="alert" class="muted">Refresh failed: {{ loadError }}</p>
+          <div class="actions">
+            <button
+              v-if="canCancel"
+              type="button"
+              class="btn-danger-outline"
+              data-testid="run-cancel"
+              :aria-busy="acting"
+              :disabled="acting"
+              @click="act(api.cancelRun)"
+            >
+              Cancel run
+            </button>
+            <button
+              v-if="canRetry"
+              type="button"
+              class="btn-primary"
+              data-testid="run-retry"
+              :aria-busy="acting"
+              :disabled="acting"
+              @click="act(api.retryRun)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+              {{ run.state !== 'failed' ? 'Resume run' : failedSteps > 1 ? 'Retry failed steps' : 'Retry failed step' }}
+            </button>
+            <button
+              v-if="canContinue"
+              type="button"
+              class="btn-secondary"
+              data-testid="run-continue"
+              title="Ask the provider to finish the partial output instead of starting the step over"
+              :aria-busy="acting"
+              :disabled="acting"
+              @click="act(api.continueRun)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+              {{ run.continuable.length > 1 ? 'Continue all from partial output' : 'Continue from partial output' }}
+            </button>
+            <a
+              v-if="run.state === 'succeeded'"
+              :href="api.exportUrl(run.id)"
+              class="btn-primary"
+              data-testid="run-export"
+              download
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              Download Markdown
+            </a>
+            <RouterLink
+              :to="{ name: 'new-run', params: { id: run.workflow } }"
+              class="btn-secondary"
+            >
+              New run
+            </RouterLink>
+          </div>
+        </div>
 
-      <details>
-        <summary>Original brief</summary>
-        <pre>{{ run.brief }}</pre>
+        <div class="progress-track" role="progressbar" :aria-valuenow="progressPct" aria-valuemin="0" aria-valuemax="100" aria-label="Workflow progress">
+          <div :class="['progress-fill', run.state]" :style="{ width: `${Math.max(progressPct, run.state === 'running' ? 8 : 0)}%` }"></div>
+        </div>
+      </header>
+
+      <div v-if="actionError" role="alert" class="alert-box" data-testid="run-action-error">{{ actionError }}</div>
+      <div v-if="loadError" role="alert" class="notice-box" data-testid="run-refresh-error">Refresh failed: {{ loadError }}</div>
+
+      <details class="brief-card" data-testid="run-brief">
+        <summary class="brief-summary">
+          <span class="brief-summary-left">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+            </svg>
+            <span>Original brief</span>
+          </span>
+          <button
+            type="button"
+            class="brief-copy-btn"
+            :title="briefCopied ? 'Copied' : 'Copy brief'"
+            @click.prevent.stop="copyBrief"
+          >
+            {{ briefCopied ? 'Copied' : 'Copy' }}
+          </button>
+        </summary>
+        <pre class="brief-pre">{{ run.brief }}</pre>
       </details>
 
-      <StepList :steps="run.steps" :attempts="run.attempts" />
+      <section class="timeline-section" aria-label="Execution steps">
+        <div class="section-bar">
+          <h2 class="section-heading">Pipeline execution</h2>
+          <div class="section-actions">
+          <button
+            v-if="hasResults"
+            type="button"
+            class="logs-toggle-btn"
+            :aria-pressed="resultsHidden"
+            data-testid="run-results-toggle"
+            @click="resultsHidden = !resultsHidden"
+          >
+            <svg v-if="resultsHidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m7 15 5 5 5-5" />
+              <path d="m7 9 5-5 5 5" />
+            </svg>
+            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m7 20 5-5 5 5" />
+              <path d="m7 4 5 5 5-5" />
+            </svg>
+            <span>{{ resultsHidden ? 'Show all results' : 'Hide all results' }}</span>
+          </button>
+          <button
+            type="button"
+            :class="['logs-toggle-btn', { active: logsOpen }]"
+            :aria-expanded="logsOpen"
+            data-testid="run-logs-toggle"
+            @click="logsOpen = !logsOpen"
+          >
+            <span v-if="run.state === 'running'" class="live-dot" aria-hidden="true"></span>
+            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+            <span>{{ logsOpen ? 'Hide live logs' : 'View live logs' }}</span>
+            <span v-if="allLogs.length > 0" class="logs-count">{{ allLogs.length }}</span>
+          </button>
+          </div>
+        </div>
+
+        <div v-if="logsOpen" class="logs-panel" data-testid="run-logs-panel">
+          <div class="logs-header">
+            <div class="logs-header-left">
+              <span :class="['live-dot', { idle: run.state !== 'running' }]" aria-hidden="true"></span>
+              <strong>Execution logs</strong>
+              <span v-if="run.state === 'running'" class="logs-streaming-tag">Live</span>
+              <span v-if="totalDurationMs !== null" class="logs-elapsed">· {{ formatDuration(totalDurationMs) }}</span>
+            </div>
+            <div class="logs-header-actions">
+              <button
+                v-if="allLogs.length > 0"
+                type="button"
+                class="brief-copy-btn"
+                @click="copyLogs"
+              >
+                {{ logsCopied ? 'Copied' : 'Copy logs' }}
+              </button>
+              <button
+                type="button"
+                class="brief-copy-btn"
+                aria-label="Close logs"
+                @click="logsOpen = false"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+          <div ref="logsBodyEl" class="logs-body" role="log" aria-live="polite">
+            <p v-if="allLogs.length === 0" class="logs-empty">Waiting for execution logs…</p>
+            <div v-for="(entry, idx) in allLogs" :key="idx" :class="['log-line', entry.level]">
+              <span class="log-time">{{ formatLogTime(entry.time) }}</span>
+              <span class="log-step">[{{ entry.stepId }}]</span>
+              <span class="log-msg">{{ entry.message }}</span>
+            </div>
+            <div v-if="run.state === 'running'" class="log-line live-cursor">
+              <span class="log-time">{{ formatLogTime(new Date(now).toISOString()) }}</span>
+              <span class="log-step">[live]</span>
+              <span class="log-msg">Executing… ({{ formatDuration(totalDurationMs) }})</span>
+            </div>
+          </div>
+        </div>
+
+        <StepList
+          :steps="run.steps"
+          :attempts="run.attempts"
+          :now="now"
+          :results-hidden="resultsHidden"
+          :blocked="run.blocked"
+          :continuable="canRetry ? run.continuable : []"
+          :acting="acting"
+          :github-repo="run.githubRepo"
+          :pull-requests="run.pullRequests"
+          :jira-project="run.jiraProject"
+          :jira-issues="run.jiraIssues"
+          @continue="(step) => act((id) => api.continueRun(id, step))"
+        />
+      </section>
     </template>
   </div>
 </template>
 
 <style scoped>
+.workspace-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.workspace-meta svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex: none;
+}
+.workspace-meta code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.05rem 0.35rem;
+  font-size: 0.78rem;
+}
+.topbar-slot {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+.topbar-crumb {
+  color: var(--app-muted);
+  text-decoration: none;
+  font-size: 0.875rem;
+}
+.topbar-crumb:hover {
+  color: var(--app-text);
+  text-decoration: underline;
+}
+.topbar-sep {
+  color: var(--app-muted);
+  font-size: 0.875rem;
+}
+.topbar-heading {
+  font-weight: 600;
+  font-size: 0.925rem;
+  color: var(--app-text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.run-page {
+  max-width: 54rem;
+  padding-top: 1rem;
+}
+
+.breadcrumb {
+  margin-bottom: 0.875rem;
+}
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--app-muted);
+  text-decoration: none;
+}
+.back-link:hover {
+  color: var(--app-text);
+}
+.back-link svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.loading-note {
+  padding: 2rem 0;
+  text-align: center;
+}
+
+.run-header-card {
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  overflow: hidden;
+  margin-bottom: 1rem;
+  box-shadow: var(--app-shadow-sm);
+}
+.run-header-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding: 1.15rem 1.25rem 1rem;
+}
+.run-title-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.run-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+.run-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.5rem;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  color: var(--app-accent);
+  flex: none;
+}
+.run-logo svg {
+  width: 1.05rem;
+  height: 1.05rem;
+}
+.run-title-row h1 {
+  margin: 0;
+  font-size: 1.3rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+.run-id-tag {
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.375rem;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  color: var(--app-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+}
+.run-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  font-size: 0.8125rem;
+  color: var(--app-muted);
+}
+.meta-dot {
+  opacity: 0.6;
+}
+.duration-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.duration-pill.live {
+  border-color: color-mix(in srgb, var(--app-info) 45%, var(--app-border));
+  background: var(--app-info-bg);
+  color: var(--app-info);
+}
+.duration-pill svg {
+  width: 0.8rem;
+  height: 0.8rem;
+}
+
 .actions {
   display: flex;
-  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.btn-primary,
+.btn-secondary,
+.btn-danger-outline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.45rem 0.85rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.35;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
+}
+.btn-primary {
+  border: 1px solid transparent;
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+}
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  color: var(--pico-primary-inverse);
+}
+.btn-secondary {
+  border: 1px solid var(--app-border);
+  background: var(--app-bg);
+  color: var(--app-text);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--app-surface);
+  color: var(--app-text);
+}
+.btn-danger-outline {
+  border: 1px solid color-mix(in srgb, var(--app-danger) 45%, var(--app-border));
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
+}
+.btn-danger-outline:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--app-danger) 18%, transparent);
+}
+.btn-primary svg,
+.btn-secondary svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+.progress-track {
+  height: 4px;
+  width: 100%;
+  background: var(--app-surface);
+}
+.progress-fill {
+  height: 100%;
+  background: var(--app-muted);
+  transition: width 0.35s ease;
+}
+.progress-fill.running {
+  background: var(--app-info);
+}
+.progress-fill.succeeded {
+  background: var(--app-success);
+}
+.progress-fill.failed {
+  background: var(--app-danger);
+}
+.progress-fill.interrupted {
+  background: var(--app-warning);
+}
+
+.alert-box {
   margin-bottom: 1rem;
+  padding: 0.7rem 0.95rem;
+  border-radius: 0.625rem;
+  border: 1px solid color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
+  font-size: 0.85rem;
+}
+.notice-box {
+  margin-bottom: 1rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-size: 0.8125rem;
+}
+
+.brief-card {
+  margin: 0 0 1.25rem;
+  padding: 0;
+  border: 1px solid var(--app-border);
+  border-radius: 0.625rem;
+  background: var(--app-card-bg);
+  overflow: hidden;
+}
+.brief-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0.7rem 1rem;
+  background: var(--app-sidebar-bg);
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--app-text);
+  cursor: pointer;
+  list-style: none;
+}
+.brief-summary::-webkit-details-marker {
+  display: none;
+}
+.brief-summary::after {
+  display: none !important;
+}
+.brief-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.brief-summary-left svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  color: var(--app-muted);
+}
+.brief-copy-btn {
+  width: auto;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.375rem;
+  background: var(--app-card-bg);
+  color: var(--app-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.brief-copy-btn:hover {
+  color: var(--app-text);
+  background: var(--app-surface);
+}
+.brief-pre {
+  margin: 0;
+  padding: 0.9rem 1rem;
+  border-top: 1px solid var(--app-border);
+  border-radius: 0;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-family: inherit;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.timeline-section {
+  margin-top: 0.5rem;
+}
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+.section-heading {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--app-muted);
+}
+.section-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.logs-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.32rem 0.7rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.logs-toggle-btn:hover {
+  background: var(--app-surface);
+}
+.logs-toggle-btn.active {
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border));
+  background: var(--app-accent-bg);
+  color: var(--app-accent);
+}
+.logs-toggle-btn svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.logs-count {
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+.logs-toggle-btn.active .logs-count {
+  background: color-mix(in srgb, var(--app-accent) 20%, transparent);
+  color: var(--app-accent);
+}
+
+.live-dot {
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 50%;
+  background: var(--app-success);
+  animation: pulse-live 1.5s ease-in-out infinite;
+  flex: none;
+}
+.live-dot.idle {
+  background: var(--app-muted);
+  animation: none;
+}
+@keyframes pulse-live {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.8);
+  }
+}
+
+.logs-panel {
+  margin-bottom: 1rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.625rem;
+  background: var(--app-code-bg);
+  overflow: hidden;
+  box-shadow: var(--app-shadow-sm);
+}
+.logs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  background: var(--app-sidebar-bg);
+  border-bottom: 1px solid var(--app-border);
+  font-size: 0.8rem;
+}
+.logs-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.logs-streaming-tag {
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--app-success-bg);
+  color: var(--app-success);
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.logs-elapsed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  color: var(--app-muted);
+  font-variant-numeric: tabular-nums;
+}
+.logs-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.logs-body {
+  max-height: 18rem;
+  overflow-y: auto;
+  padding: 0.75rem 0.9rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+.logs-empty {
+  margin: 0;
+  color: var(--app-muted);
+}
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  padding: 0.1rem 0;
+  color: var(--app-text);
+}
+.log-line.warn {
+  color: var(--app-warning);
+}
+.log-line.error {
+  color: var(--app-danger);
+}
+.log-line.live-cursor {
+  color: var(--app-info);
+}
+.log-time {
+  color: var(--app-muted);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.log-step {
+  color: var(--app-accent);
+  font-weight: 600;
+  flex: none;
+}
+.log-msg {
+  overflow-wrap: anywhere;
 }
 </style>
