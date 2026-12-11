@@ -2,7 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, errorMessage, GITHUB, JIRA, type EditableStep, type RunState, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
-import { groupOf, insertAfterGroup, insertParallel, removeStep as removeGraphStep } from '@/lib/parallel'
+import {
+  groupOf,
+  insertAfterGroup,
+  insertParallel,
+  moveStepToTarget,
+  removeStep as removeGraphStep,
+  type DropTarget,
+} from '@/lib/parallel'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import { pickProvider, settings } from '@/stores/settings'
@@ -135,6 +142,10 @@ function moveStep(index: number, destination: number) {
   if (!step || destination < 0 || destination >= draftSteps.value.length) return
   draftSteps.value.splice(index, 1)
   draftSteps.value.splice(destination, 0, step)
+}
+
+function dropStep(from: number, target: DropTarget) {
+  moveStepToTarget(draftSteps.value, from, target)
 }
 
 function removeStep(index: number) {
@@ -537,6 +548,7 @@ function formatRelative(value: string): string {
           @add-parallel="addParallelStep"
           @add-after-group="addStepAfterGroup"
           @move-step="moveStep"
+          @drop-step="dropStep"
           @remove-step="removeStep"
           @apply-draft="applyWorkflowDraft"
           @save="saveWorkflow"
