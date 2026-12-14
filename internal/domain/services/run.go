@@ -7,17 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 var (
+	// modelName is a model ID a CLI accepts, such as claude-opus-5-5 or
+	// gemini-4-neon-medium. It may not start with "-", so it is never a flag.
+	modelName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$`)
 	identifier  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	placeholder = regexp.MustCompile(`\{\{\s*([^{}]*?)\s*\}\}`)
 )
@@ -36,16 +41,38 @@ type RunService struct {
 	feed        *feed
 	repository  ports.RunRepository
 	maxParallel int
+	// retryDelay is how long to wait before automatic retry n (1-based) of
+	// a failed step.
+	retryDelay func(n int) time.Duration
+	// runFolders, when set, is where runs without a workspace get a folder of
+	// their own that every step shares and that is kept afterwards, so work
+	// survives a failure and Retry or Continue pick it up. Empty keeps the
+	// temporary folder per step.
+	runFolders string
+	// titler writes run titles from briefs; nil keeps the brief's start.
+	titler TitleFunc
+	// titles holds AI titles of runs that are executing, so the executing
+	// copy of the run saves with its new title.
+	titles map[string]string
 	// github reads pull requests for GitHub steps; nil rejects them.
 	github ports.GitHub
 	// jira reads and writes Jira for Jira steps; nil rejects them.
 	jira ports.Jira
 	// workflows finds the workflows Run workflow steps run; nil rejects them.
-	workflows  entity.WorkflowLookup
-	mu         sync.Mutex
-	active     string
-	cancel     context.CancelFunc
-	done       chan struct{}
+	workflows entity.WorkflowLookup
+	mu        sync.Mutex
+	active    string
+	cancel    context.CancelFunc
+	done      chan struct{}
+	// retryNow asks the active run to retry one of its failed steps while
+	// its other steps keep running.
+	retryNow chan retryRequest
+	// library holds the skills and scripts steps may use; toolsDir is where
+	// they are written for the CLIs.
+	library  ports.Library
+	toolsDir string
+	// pausing makes the active run stop as paused instead of canceled.
+	pausing    bool
 	closed     bool
 	storageErr error
 }
@@ -60,6 +87,17 @@ func WithGitHub(github ports.GitHub) RunOption {
 
 // WithMaxParallel limits how many steps of a run call providers at the same
 // time. Values below 1 keep the default.
+// WithRunFolders gives every run started without a workspace a kept folder
+// under dir, cloned from the run's GitHub repository when it has one.
+func WithRunFolders(dir string) RunOption {
+	return func(s *RunService) { s.runFolders = dir }
+}
+
+// WithTitler names new runs with short AI-written titles.
+func WithTitler(titler TitleFunc) RunOption {
+	return func(s *RunService) { s.titler = titler }
+}
+
 func WithMaxParallel(n int) RunOption {
 	return func(s *RunService) {
 		if n >= 1 {
@@ -95,7 +133,8 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 			logger.Warn("run interrupted by previous shutdown", "run", run.ID, "workflow", run.Definition.ID)
 		}
 	}
-	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel}
+	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
+		titles: make(map[string]string)}
 	for _, option := range options {
 		option(service)
 	}
@@ -131,6 +170,9 @@ func (s *RunService) validateSteps(def entity.Definition, expanded bool) error {
 	if def.Version != 1 || !identifier.MatchString(def.ID) || len(def.Steps) == 0 || len(def.Steps) > limit {
 		return errors.New("workflow requires version 1, a valid ID, and 1 to 100 steps")
 	}
+	if def.Retries < 0 || def.Retries > entity.MaxRetries {
+		return fmt.Errorf("workflow retries must be between 0 and %d", entity.MaxRetries)
+	}
 	listed := make(map[string]bool, len(def.Steps))
 	for _, step := range def.Steps {
 		listed[step.ID] = true
@@ -148,6 +190,15 @@ func (s *RunService) validateSteps(def entity.Definition, expanded bool) error {
 		}
 		if _, err := stepTimeout(step); err != nil {
 			return err
+		}
+		if err := validateModel(step); err != nil {
+			return err
+		}
+		if err := s.validateLibrary(step); err != nil {
+			return err
+		}
+		if step.Retries != nil && (*step.Retries < 0 || *step.Retries > entity.MaxRetries) {
+			return fmt.Errorf("step %q: retries must be between 0 and %d", step.ID, entity.MaxRetries)
 		}
 		ancestors[i] = make(map[string]bool)
 		needed := make(map[string]bool)
@@ -230,6 +281,39 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	return nil
 }
 
+// efforts are the reasoning effort levels the provider CLIs accept.
+var efforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+// validateModel checks a step's model and effort, which only agent steps take.
+func validateModel(step entity.Step) error {
+	if step.Model == "" && step.Effort == "" {
+		return nil
+	}
+	if step.Uses != "" || step.IsGitHub() || step.IsJira() {
+		return fmt.Errorf("step %q: model and effort are only for agent steps", step.ID)
+	}
+	if step.Model != "" && !modelName.MatchString(step.Model) {
+		return fmt.Errorf("step %q has an invalid model %q", step.ID, step.Model)
+	}
+	if step.Effort != "" && !slices.Contains(efforts, step.Effort) {
+		return fmt.Errorf("step %q: effort must be one of %s", step.ID, strings.Join(efforts, ", "))
+	}
+	return nil
+}
+
+// defaultRetryDelay waits 10 s, 30 s, then 60 s between automatic retries,
+// so a rate limit or a brief outage has time to clear.
+func defaultRetryDelay(n int) time.Duration {
+	switch n {
+	case 1:
+		return 10 * time.Second
+	case 2:
+		return 30 * time.Second
+	default:
+		return time.Minute
+	}
+}
+
 func stepTimeout(step entity.Step) (time.Duration, error) {
 	if step.Timeout == "" {
 		return 2 * time.Minute, nil
@@ -283,14 +367,101 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	if _, err := rand.Read(id[:]); err != nil {
 		return "", err
 	}
+	if workspace == "" && s.runFolders != "" && hasAgentSteps(def) {
+		if workspace, err = s.makeRunFolder(hex.EncodeToString(id[:]), repo); err != nil {
+			return "", err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run := entity.Run{
-		ID: hex.EncodeToString(id[:]), Definition: def, Brief: brief, Workspace: workspace,
+		ID: hex.EncodeToString(id[:]), Title: entity.ChatTitle(brief), Definition: def, Brief: brief, Workspace: workspace,
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	return run.ID, s.launch(run, nil)
+	if err := s.launch(run, nil, nil); err != nil {
+		return "", err
+	}
+	if s.titler != nil {
+		go s.nameRun(run.ID, brief)
+	}
+	return run.ID, nil
+}
+
+// hasAgentSteps reports whether def calls an AI, which is what needs a folder.
+func hasAgentSteps(def entity.Definition) bool {
+	return slices.ContainsFunc(def.Steps, func(step entity.Step) bool {
+		return step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+	})
+}
+
+// makeRunFolder creates the kept folder of run id: a clone of repo when the
+// run has one, so agents can commit and push, otherwise an empty folder.
+func (s *RunService) makeRunFolder(id, repo string) (string, error) {
+	dir := filepath.Join(s.runFolders, id)
+	if err := os.MkdirAll(s.runFolders, 0o755); err != nil {
+		return "", fmt.Errorf("create run folder: %w", err)
+	}
+	if repo != "" && s.github != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := s.github.Clone(ctx, repo, dir); err != nil {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("clone %s into a run folder: %w; choose a workspace folder instead", repo, err)
+		}
+	} else if err := os.Mkdir(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create run folder: %w", err)
+	}
+	s.log.Info("created run folder", "run", id, "folder", dir, "cloned", repo)
+	return ResolveWorkspace(dir)
+}
+
+// nameRun asks the titler for a title and stores it. A failure keeps the
+// brief's start as the title.
+func (s *RunService) nameRun(id, brief string) {
+	title, err := s.titler(context.Background(), brief)
+	if err != nil {
+		s.log.Debug("could not write run title", "run", id, "error", err)
+		return
+	}
+	if err := s.SetTitle(id, title); err != nil {
+		s.log.Debug("could not save run title", "run", id, "error", err)
+	}
+}
+
+// SetTitle renames a run. A run that is executing keeps the title in every
+// later save.
+func (s *RunService) SetTitle(id, title string) error {
+	title = entity.ChatTitle(title)
+	if title == "" {
+		return fmt.Errorf("%w: title must not be empty", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("run service is shutting down")
+	}
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if s.active == id {
+		s.titles[id] = title
+	}
+	run.Title = title
+	if err := s.repository.Save(run); err != nil {
+		return err
+	}
+	s.feed.changed(runKey(id))
+	return nil
+}
+
+// withTitle gives run the title set while it executes. The caller holds s.mu.
+func (s *RunService) withTitle(run entity.Run) entity.Run {
+	if title, ok := s.titles[run.ID]; ok {
+		run.Title = title
+	}
+	return run
 }
 
 // pullRequestInputs checks that every GitHub step has a repository and a pull
@@ -334,13 +505,72 @@ func (s *RunService) Retry(id string) error {
 	if err != nil {
 		return err
 	}
-	if run.State != entity.Failed && run.State != entity.Interrupted {
+	if !resumable(run.State) {
 		return entity.ErrState
 	}
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil)
+	return s.launch(run, nil, nil)
+}
+
+func (s *RunService) RetryStep(id, step string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
+	if run.State == entity.Running && s.active == id && index >= 0 {
+		// Parallel steps are still running: the failed step joins them.
+		request := retryRequest{index: index, reply: make(chan error, 1)}
+		retryNow, done := s.retryNow, s.done
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		select {
+		case retryNow <- request:
+			return <-request.reply
+		case <-done:
+			return fmt.Errorf("%w: the run finished; retry the step again", entity.ErrState)
+		}
+	}
+	if !resumable(run.State) {
+		return entity.ErrState
+	}
+	if index < 0 {
+		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
+	}
+	// A step that succeeded runs again too, with every step after it: its
+	// output may have been wrong, or its files lost.
+	outputs := run.Outputs()
+	for _, need := range run.Definition.Prerequisites(index) {
+		if _, done := outputs[need]; !done {
+			return fmt.Errorf("%w: step %q needs %q, which has not succeeded; retry that step first", entity.ErrState, step, need)
+		}
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	return s.launch(run, nil, downstream(run.Definition, index))
+}
+
+// downstream returns step index and every step that needs it, directly or
+// through other steps.
+func downstream(def entity.Definition, index int) map[int]bool {
+	included := map[int]bool{index: true}
+	// Steps only need steps listed before them, so one pass in order finds
+	// every step that waits on an included one.
+	for i := index + 1; i < len(def.Steps); i++ {
+		for _, need := range def.Prerequisites(i) {
+			j := slices.IndexFunc(def.Steps[:i], func(candidate entity.Step) bool { return candidate.ID == need })
+			if j >= 0 && included[j] {
+				included[i] = true
+				break
+			}
+		}
+	}
+	return included
 }
 
 func (s *RunService) Continue(id, step string) error {
@@ -350,7 +580,7 @@ func (s *RunService) Continue(id, step string) error {
 	if err != nil {
 		return err
 	}
-	if run.State != entity.Failed && run.State != entity.Interrupted {
+	if !resumable(run.State) {
 		return entity.ErrState
 	}
 	partials := run.ContinuablePartials()
@@ -376,14 +606,25 @@ func (s *RunService) Continue(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, partials)
+	return s.launch(run, partials, nil)
 }
 
 // launch starts executing run. resume maps step indexes to partial output
 // that the provider is asked to continue instead of starting over.
-func (s *RunService) launch(run entity.Run, resume map[int]string) error {
+// launch executes run's unfinished steps. only, when not nil, limits which
+// steps may start.
+func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
+	}
+	// A run from before run folders, or started without one, gets its kept
+	// folder when it is retried or continued.
+	if run.Workspace == "" && s.runFolders != "" && len(run.Attempts) > 0 && hasAgentSteps(run.Definition) {
+		folder, err := s.makeRunFolder(run.ID, run.GitHubRepo)
+		if err != nil {
+			return err
+		}
+		run.Workspace = folder
 	}
 	// A retry must not run in some other folder when the saved one is gone.
 	if run.Workspace != "" {
@@ -396,7 +637,7 @@ func (s *RunService) launch(run entity.Run, resume map[int]string) error {
 	}
 	previous := run.State
 	run.State = entity.Running
-	if err := s.repository.Save(run); err != nil {
+	if err := s.repository.Save(s.withTitle(run)); err != nil {
 		return err
 	}
 	s.feed.changed(runKey(run.ID))
@@ -414,7 +655,8 @@ func (s *RunService) launch(run entity.Run, resume map[int]string) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
-	go s.execute(ctx, run, resume)
+	s.retryNow = make(chan retryRequest)
+	go s.execute(ctx, run, resume, only, s.retryNow)
 	return nil
 }
 
@@ -427,6 +669,42 @@ func (s *RunService) Cancel(id string) error {
 	s.log.Info("run cancel requested", "run", id)
 	s.cancel()
 	return nil
+}
+
+// resumable reports whether Retry, Retry step and Continue may pick up a run
+// in state.
+func resumable(state entity.State) bool {
+	return state == entity.Failed || state == entity.Interrupted || state == entity.Paused
+}
+
+func (s *RunService) Pause(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel == nil || s.active != id {
+		return entity.ErrState
+	}
+	s.log.Info("run pause requested", "run", id)
+	s.pausing = true
+	s.cancel()
+	return nil
+}
+
+func (s *RunService) Resume(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if run.State != entity.Paused {
+		return fmt.Errorf("%w: only a paused run can be resumed", entity.ErrState)
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	// Steps stopped with a session or partial output pick up from there;
+	// the rest of the unfinished steps start as usual.
+	return s.launch(run, run.ContinuablePartials(), nil)
 }
 
 func (s *RunService) Close() error {
@@ -452,6 +730,37 @@ func (s *RunService) Get(id string) (entity.Run, error) {
 }
 
 func (s *RunService) List() ([]entity.Run, error) { return s.repository.List() }
+
+// estimateSamples is how many recent succeeded attempts of a step an
+// estimate looks at, so it follows changes such as a new model.
+const estimateSamples = 10
+
+func (s *RunService) Estimates(workflow string) (map[string]entity.Estimate, error) {
+	durations, err := s.repository.StepDurations(workflow, estimateSamples)
+	if err != nil {
+		return nil, err
+	}
+	estimates := make(map[string]entity.Estimate, len(durations))
+	for step, list := range durations {
+		if len(list) == 0 {
+			continue
+		}
+		estimates[step] = entity.Estimate{Duration: median(list), Samples: len(list)}
+	}
+	return estimates, nil
+}
+
+// median returns the middle duration, or the mean of the two middle ones.
+// Unlike a mean, one unusually slow attempt barely moves it.
+func median(list []time.Duration) time.Duration {
+	sorted := slices.Clone(list)
+	slices.Sort(sorted)
+	middle := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[middle]
+	}
+	return (sorted[middle-1] + sorted[middle]) / 2
+}
 
 func (s *RunService) Watch(ctx context.Context, id string) (<-chan entity.Update[entity.Run], error) {
 	return watch(ctx, s.feed, runKey(id), func() (entity.Run, uint64, error) { return s.snapshot(id) })
@@ -489,9 +798,42 @@ type stepResult struct {
 const (
 	stepWaiting = iota
 	stepRunning
-	stepDone    // succeeded, now or in an earlier execution
-	stepStopped // failed, canceled or interrupted
+	stepDone     // succeeded, now or in an earlier execution
+	stepStopped  // failed, canceled or interrupted
+	stepRetrying // failed, waiting to be retried automatically
 )
+
+// retryWhileRunning puts failed step i back in line, with the steps that
+// need it, while the run's other steps keep running. Like Retry step, it
+// starts the step over.
+func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prerequisites [][]int, only map[int]bool, resume map[int]string) error {
+	step := run.Definition.Steps[i]
+	switch {
+	case step.Uses != "":
+		return fmt.Errorf("%w: retry the steps inside workflow step %q", entity.ErrState, step.ID)
+	case status[i] == stepRetrying:
+		return fmt.Errorf("%w: step %q is already waiting for its automatic retry", entity.ErrState, step.ID)
+	case status[i] != stepStopped:
+		return fmt.Errorf("%w: step %q has not failed", entity.ErrState, step.ID)
+	}
+	for _, j := range prerequisites[i] {
+		if status[j] != stepDone {
+			return fmt.Errorf("%w: step %q needs %q, which has not succeeded", entity.ErrState, step.ID, run.Definition.Steps[j].ID)
+		}
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	delete(resume, i)
+	status[i] = stepWaiting
+	if only != nil {
+		for j := range downstream(run.Definition, i) {
+			only[j] = true
+		}
+	}
+	s.runLog(run).Info("step retried while the run is running", "step", step.ID)
+	return nil
+}
 
 // execute runs every step that has not succeeded yet. A step starts once all
 // the steps it needs have succeeded, up to maxParallel at a time. A failure
@@ -499,7 +841,13 @@ const (
 // waiting (blocked) and the run fails when nothing else can run. Run fields
 // are only touched while holding s.mu, since step goroutines save partial
 // output concurrently.
-func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string) {
+// retryRequest asks a running execution to retry its failed step index.
+type retryRequest struct {
+	index int
+	reply chan error
+}
+
+func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, retryNow <-chan retryRequest) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -536,9 +884,14 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		if _, ok := outputs[step.ID]; ok {
 			status[i] = stepDone
 		}
+		// Retry step runs its steps again even when they succeeded before.
+		if only[i] {
+			status[i] = stepWaiting
+			delete(outputs, step.ID)
+		}
 	}
 	ready := func(i int) bool {
-		if status[i] != stepWaiting {
+		if status[i] != stepWaiting || (only != nil && !only[i]) {
 			return false
 		}
 		for _, j := range prerequisites[i] {
@@ -554,7 +907,10 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	defer stopSteps()
 	key := runKey(run.ID)
 	results := make(chan stepResult)
-	running, failed, broken := 0, false, false
+	// wake receives a step index when its automatic retry is due.
+	wake := make(chan int)
+	retried := make([]int, len(steps))
+	running, retrying, failed, broken := 0, 0, false, false
 	for {
 		s.mu.Lock()
 		for i := range steps {
@@ -564,23 +920,42 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			if !ready(i) {
 				continue
 			}
-			attempt, prompt, call, err := s.startAttempt(&run, i, resume[i], outputs)
+			prefix, continuing := resume[i]
+			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, outputs)
+			if call.session != "" {
+				// A resumed session writes a fresh final answer.
+				prefix = ""
+			}
 			if !s.saveAttempt(run, attempt) {
 				broken = true
 				stopSteps()
 				break
 			}
-			s.feed.start(key, attempt, resume[i])
+			s.feed.start(key, attempt, prefix)
 			status[i] = stepRunning
 			running++
-			go s.runStep(stepCtx, runLog, &run, steps[i], i, attempt, prompt, call, resume[i], run.Workspace, err, results)
+			go s.runStep(stepCtx, runLog, &run, steps[i], i, attempt, prompt, call, prefix, run.Workspace, err, results)
 		}
 		s.mu.Unlock()
-		if running == 0 {
+		if running == 0 && retrying == 0 {
 			break
 		}
 
-		result := <-results
+		var result stepResult
+		select {
+		case result = <-results:
+		case i := <-wake:
+			s.mu.Lock()
+			retrying--
+			status[i] = stepWaiting
+			s.mu.Unlock()
+			continue
+		case request := <-retryNow:
+			s.mu.Lock()
+			request.reply <- s.retryWhileRunning(run, request.index, status, prerequisites, only, resume)
+			s.mu.Unlock()
+			continue
+		}
 		running--
 		step := steps[result.step]
 		elapsed := result.elapsed.Round(time.Millisecond)
@@ -595,7 +970,6 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			status[result.step] = stepStopped
 			stepLog.Warn("step stopped", "state", stopped, "duration", elapsed)
 		case result.err != nil:
-			failed = true
 			detail := result.err.Error()
 			var summarized interface{ Summary() string }
 			if errors.As(result.err, &summarized) {
@@ -603,8 +977,34 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			}
 			run.AppendLog(result.attempt, "error", fmt.Sprintf("Step failed after %s: %s%s", elapsed, detail, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, entity.Failed, result.partial, detail)
-			status[result.step] = stepStopped
 			stepLog.Error("step failed", "duration", elapsed, "error", detail, "partial_bytes", len(result.partial))
+			if allowed := run.Definition.RetriesOf(result.step); retried[result.step] < allowed && !broken {
+				retried[result.step]++
+				delay := s.retryDelay(retried[result.step])
+				run.AppendLog(result.attempt, "warn", fmt.Sprintf("Retrying automatically in %s (retry %d of %d)", delay, retried[result.step], allowed))
+				stepLog.Warn("step will be retried", "retry", retried[result.step], "of", allowed, "delay", delay)
+				// A retry resumes the step's CLI session when it kept one
+				// (Claude), so finished work is not redone; otherwise it
+				// starts over rather than continuing partial output.
+				if resume == nil {
+					resume = make(map[int]string)
+				}
+				resume[result.step] = ""
+				status[result.step] = stepRetrying
+				retrying++
+				go func(i int) {
+					timer := time.NewTimer(delay)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-stepCtx.Done():
+					}
+					wake <- i
+				}(result.step)
+				break
+			}
+			failed = true
+			status[result.step] = stepStopped
 		default:
 			outputs[step.ID] = result.output
 			run.AppendLog(result.attempt, "info", fmt.Sprintf("Step succeeded in %s (%d bytes output)", elapsed, len(result.output)))
@@ -635,7 +1035,8 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		default:
 			// A step failed; whatever needs it is blocked.
 			run.State = entity.Failed
-			if !failed {
+			// Retrying one step leaves the run's other unfinished steps alone.
+			if !failed && only == nil {
 				runLog.Error("run ended with steps that could not start")
 			}
 		}
@@ -651,13 +1052,18 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 type stepCall struct {
 	github githubCall
 	jira   jiraCall
+	// session is the CLI session an agent step resumes on Continue.
+	session string
 }
 
-func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, outputs map[string]string) (int, string, stepCall, error) {
+// continuing is true when Continue picks the step up: it resumes the step's
+// CLI session when the last attempt kept one, otherwise it continues from
+// prefix, the partial output.
+func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continuing bool, outputs map[string]string) (int, string, stepCall, error) {
 	step := run.Definition.Steps[i]
 	now := time.Now().UTC()
 	timeout, _ := stepTimeout(step)
-	started := fmt.Sprintf("Step %q started (provider=%s, timeout=%s)", step.ID, step.Provider, timeout)
+	started := fmt.Sprintf("Step %q started (provider=%s%s, timeout=%s)", step.ID, step.Provider, modelNote(step), timeout)
 	switch {
 	case step.Uses != "":
 		started = fmt.Sprintf("Step %q started (workflow %s)", step.ID, step.Uses)
@@ -668,6 +1074,22 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, outputs
 	}
 	// An earlier attempt of a GitHub write may have created the item already.
 	retried := slices.ContainsFunc(run.Attempts, func(a entity.Attempt) bool { return a.Step == i })
+	var previous *entity.Attempt
+	for j := len(run.Attempts) - 1; j >= 0; j-- {
+		if run.Attempts[j].Step == i {
+			previous = &run.Attempts[j]
+			break
+		}
+	}
+	session := ""
+	if continuing && previous != nil && previous.SessionID != "" && step.Uses == "" && !step.IsGitHub() && !step.IsJira() {
+		session = previous.SessionID
+		prefix = ""
+	}
+	previousError := ""
+	if previous != nil {
+		previousError = previous.Error
+	}
 	run.Attempts = append(run.Attempts, entity.Attempt{
 		Step:      i,
 		State:     entity.Running,
@@ -698,6 +1120,11 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, outputs
 	}
 	if run.Workspace != "" {
 		run.AppendLog(attempt, "info", "Working directory: "+run.Workspace)
+	}
+	if session != "" {
+		run.Attempts[attempt].SessionID = session
+		run.AppendLog(attempt, "info", fmt.Sprintf("Resuming session %s with everything the step did so far", session))
+		return attempt, resumePrompt(previousError), stepCall{session: session}, nil
 	}
 	if prefix != "" {
 		run.AppendLog(attempt, "info", fmt.Sprintf("Continuing from %d bytes of partial output", len(prefix)))
@@ -762,14 +1189,36 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			err = fmt.Errorf("%v. Restore the folder and retry", checkErr)
 		}
 	}
+	var tools ports.Tools
+	if err == nil {
+		var note string
+		tools, note, err = s.prepareTools(run.ID, step)
+		// A resumed session already has the note from its first prompt.
+		if err == nil && note != "" && call.session == "" {
+			prompt += note
+		}
+		if err == nil && note != "" {
+			s.logAttempt(run, attempt, toolsNote(step, tools))
+		}
+	}
 	if err == nil {
 		timeout, _ := stepTimeout(step)
 		runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider,
 			"timeout", timeout, "prompt_bytes", len(prompt))
 		stepCtx, cancel := context.WithTimeout(ctx, timeout)
+		if tools != (ports.Tools{}) {
+			stepCtx = ports.WithTools(stepCtx, tools)
+		}
 		if workspace != "" {
 			stepCtx = ports.WithWorkDir(stepCtx, workspace)
 		}
+		if step.Model != "" || step.Effort != "" {
+			stepCtx = ports.WithModel(stepCtx, ports.Model{Name: step.Model, Effort: step.Effort})
+		}
+		if call.session != "" {
+			stepCtx = ports.WithResumeSession(stepCtx, call.session)
+		}
+		stepCtx = ports.WithSessionRecorder(stepCtx, func(id string) { s.saveSession(run, attempt, id) })
 		lastSave := time.Now()
 		output, err = s.runner.StreamStep(stepCtx, step.Provider, prompt, func(text string) {
 			partial.WriteString(text)
@@ -784,32 +1233,57 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 		}
 		cancel()
 		output = prefix + output
+		if err == nil {
+			if status := reportedFailure(output); status != "" {
+				// Keep the reply, so the run page shows why and Continue
+				// can pick it up.
+				partial.Reset()
+				partial.WriteString(output)
+				err = fmt.Errorf("the agent reported %s; see its output", status)
+			}
+		}
 	}
 	results <- stepResult{step: i, attempt: attempt, output: output, partial: partial.String(), err: err, elapsed: time.Since(started)}
 }
 
+// modelNote describes the model and effort a step asks for, for its log.
+func modelNote(step entity.Step) string {
+	note := ""
+	if step.Model != "" {
+		note += ", model=" + step.Model
+	}
+	if step.Effort != "" {
+		note += ", effort=" + step.Effort
+	}
+	return note
+}
+
 func (s *RunService) finishRun() {
+	delete(s.titles, s.active)
 	s.cancel()
 	close(s.done)
-	s.active, s.cancel, s.done = "", nil, nil
+	s.active, s.cancel, s.done, s.retryNow, s.pausing = "", nil, nil, nil, false
 }
 
 func (s *RunService) cancellationState() entity.State {
-	if s.closed {
+	switch {
+	case s.closed:
 		return entity.Interrupted
+	case s.pausing:
+		return entity.Paused
 	}
 	return entity.Canceled
 }
 
 // save stores run with all its attempts and tells watchers. The caller holds s.mu.
 func (s *RunService) save(run entity.Run) bool {
-	return s.storeResult(run, s.repository.Save(run))
+	return s.storeResult(run, s.repository.Save(s.withTitle(run)))
 }
 
 // saveAttempt stores run with only attempt i and tells watchers. The caller
 // holds s.mu.
 func (s *RunService) saveAttempt(run entity.Run, i int) bool {
-	return s.storeResult(run, s.repository.SaveAttempt(run, i))
+	return s.storeResult(run, s.repository.SaveAttempt(s.withTitle(run), i))
 }
 
 func (s *RunService) storeResult(run entity.Run, err error) bool {
@@ -832,7 +1306,7 @@ func (s *RunService) savePartial(run *entity.Run, attempt int, text string) {
 		return
 	}
 	run.Attempts[attempt].Output = text
-	if err := s.repository.SaveAttempt(*run, attempt); err != nil {
+	if err := s.repository.SaveAttempt(s.withTitle(*run), attempt); err != nil {
 		s.runLog(*run).Warn("could not save partial output", "error", err)
 	}
 }
@@ -852,6 +1326,82 @@ const continueInstruction = "\n\n---\nYou already started answering the request 
 const continueEnd = "\nPARTIAL ANSWER>>>\n"
 
 // continuePrompt asks the provider to finish partial instead of starting over.
+// statusLine matches a status line such as "STATUS: BLOCKED" or
+// "RETRY_STATUS: FAILED" that an agent writes when it could not do its task.
+var statusLine = regexp.MustCompile(`^([A-Z][A-Z_]*_)?STATUS:\s*(BLOCKED|FAILED)\b`)
+
+// reportedFailure returns the status line when an agent's reply says, near
+// its start, that the step is BLOCKED or FAILED. Such a step fails instead of
+// passing an empty result to the next steps, so Retry and Continue apply.
+func reportedFailure(output string) string {
+	lines := 0
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.Trim(strings.TrimSpace(line), "*`# ")
+		if line == "" || strings.HasPrefix(line, "text") && len(line) <= 8 {
+			continue
+		}
+		if match := statusLine.FindString(line); match != "" {
+			return match
+		}
+		if lines++; lines >= 20 {
+			break
+		}
+	}
+	return ""
+}
+
+// resumePrompt asks a resumed session to finish its step. The session already
+// holds the step's instructions and everything it did.
+func resumePrompt(failure string) string {
+	prompt := "You were stopped before you finished this task"
+	if failure != "" {
+		prompt += " (" + failure + ")"
+	}
+	return prompt + ". Continue the same task from where you stopped. The files you already created or changed " +
+		"are still in the working directory: check them instead of starting over. When you are done, reply with " +
+		"the final answer the task asked for."
+}
+
+// saveSession records the CLI session attempt runs in, so Continue can resume
+// it even after a crash.
+// logAttempt adds an info line to a running attempt's log.
+func (s *RunService) logAttempt(run *entity.Run, attempt int, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if attempt < len(run.Attempts) {
+		run.AppendLog(attempt, "info", message)
+	}
+}
+
+// toolsNote describes the skills and scripts a step got, for its log.
+func toolsNote(step entity.Step, tools ports.Tools) string {
+	var parts []string
+	if len(step.Skills) > 0 {
+		how := "in the prompt"
+		if tools.PluginDir != "" {
+			how = "as Claude skills"
+		}
+		parts = append(parts, fmt.Sprintf("skills %s (%s)", strings.Join(step.Skills, ", "), how))
+	}
+	if len(step.Scripts) > 0 {
+		parts = append(parts, fmt.Sprintf("scripts %s in %s", strings.Join(step.Scripts, ", "), tools.ScriptsDir))
+	}
+	return "Library: " + strings.Join(parts, "; ")
+}
+
+func (s *RunService) saveSession(run *entity.Run, attempt int, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if attempt >= len(run.Attempts) || run.Attempts[attempt].SessionID == id {
+		return
+	}
+	run.Attempts[attempt].SessionID = id
+	run.AppendLog(attempt, "info", "Session "+id+" (Continue resumes it if the step stops)")
+	if err := s.repository.SaveAttempt(s.withTitle(*run), attempt); err != nil {
+		s.runLog(*run).Warn("could not save session", "error", err)
+	}
+}
+
 func continuePrompt(prompt, partial string) (string, error) {
 	if len(prompt)+len(continueInstruction)+len(partial)+len(continueEnd) > entity.MaxPromptBytes {
 		return "", errors.New("prompt with the partial output exceeds 1 MiB; use Retry to start the step over")

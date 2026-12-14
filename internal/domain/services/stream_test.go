@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 type memoryRuns struct {
@@ -48,6 +48,36 @@ func (m *memoryRuns) List() ([]entity.Run, error) {
 		runs = append(runs, run)
 	}
 	return runs, nil
+}
+
+func (m *memoryRuns) StepDurations(workflow string, perStep int) (map[string][]time.Duration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type sample struct {
+		started  time.Time
+		duration time.Duration
+	}
+	byStep := make(map[string][]sample)
+	for _, run := range m.runs {
+		if run.Definition.ID != workflow {
+			continue
+		}
+		for _, attempt := range run.Attempts {
+			if attempt.State != entity.Succeeded || attempt.StartedAt.IsZero() || attempt.FinishedAt.IsZero() {
+				continue
+			}
+			id := run.Definition.Steps[attempt.Step].ID
+			byStep[id] = append(byStep[id], sample{attempt.StartedAt, attempt.FinishedAt.Sub(attempt.StartedAt)})
+		}
+	}
+	durations := make(map[string][]time.Duration)
+	for id, samples := range byStep {
+		slices.SortFunc(samples, func(a, b sample) int { return b.started.Compare(a.started) })
+		for _, s := range samples[:min(len(samples), perStep)] {
+			durations[id] = append(durations[id], s.duration)
+		}
+	}
+	return durations, nil
 }
 
 // streamFunc is a provider that streams through onText.
