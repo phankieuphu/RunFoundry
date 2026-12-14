@@ -1,0 +1,76 @@
+---
+name: runfoundry-workflow
+description: Write or change a RunFoundry workflow YAML (steps, providers, parallel needs, model/effort/retries, GitHub and Jira steps, Run workflow steps). Use when the user wants a new workflow, wants to edit one, or asks why a workflow is refused on save or start.
+---
+
+# Writing RunFoundry workflows
+
+The full reference is `README.md` → "Configuring a workflow". The bundled examples are in
+`workflows/*.yaml`; `architecture-debate.yaml` shows parallel rounds.
+
+## Where the file goes
+
+- Bundled (read-only, embedded): `workflows/<id>.yaml`. Loaded from disk with `make run-dev`.
+- The user's own and edited workflows:
+  `~/Library/Application Support/ai-workflow-runner/workflow-edits/<id>.yaml`. A file here
+  overrides a bundled workflow with the same ID. Edit this file when changing a workflow the user
+  runs. Do not change a bundled one unless they ask.
+- Or save it through the API: `PUT /api/workflows/{id}/definition`. It validates exactly like a
+  run start and returns the reason when it refuses.
+
+## Shape
+
+```yaml
+version: 1
+id: feature-loop             # kebab-case, unique
+retries: 2                   # optional default for every step (0-5)
+steps:
+  - id: plan
+    provider: claude         # claude | codex | antigravity | github | jira   (or uses: <workflow-id>)
+    model: claude-opus-5-5   # optional; the CLI's default when omitted
+    effort: high             # none minimal low medium high xhigh max
+    timeout: 20m             # default 2m (the server's -timeout); give long coding steps 30m-60m
+    retries: 3               # overrides the workflow; 0 = never retry
+    needs: []                # [] = start at once; omitted = after the previous step
+    skills: [go-conventions] # Library skills it follows (agent steps only)
+    scripts: [run-tests]     # Library scripts it may run (full access only)
+    prompt: |
+      Plan: {{ input.brief }}
+  - id: build
+    provider: codex
+    needs: [plan]
+    prompt: |
+      {{ steps.plan.output }}
+```
+
+## Rules the validator enforces
+
+- `needs` may name only steps listed earlier, so there are no cycles.
+- `{{ steps.<id>.output }}` may only name a step this step needs, directly or through other
+  steps.
+- `model` and `effort` are allowed on agent steps only. `retries` must be between 0 and 5.
+- GitHub actions: `read_pull_request`, `create_issue`, `create_pull_request` (the branch must
+  already be pushed), `close_issue`, `close_pull_request`. There is no merge or delete action.
+- Jira actions: `read_issue`, `create_issue`, `add_comment`.
+- `skills` and `scripts` must exist in the Library (`GET /api/skills`, `GET /api/scripts`;
+  files in `~/Library/Application Support/runfoundry/library/`) and are allowed on agent steps only.
+- `uses:` takes only `with: {brief: …}`. Nesting is limited to 8 levels.
+
+## Prompts that survive failures
+
+- Agents run in the run folder: a clone of the run's GitHub repo when one is chosen. Tell coding
+  steps to commit on a feature branch and never touch `main`, `master` or `develop` directly.
+- Ask steps that can get stuck to start their reply with a status line, such as
+  `PUSH_STATUS: BLOCKED - <reason>`. Any `…STATUS: BLOCKED|FAILED` within the first 20 lines fails
+  the step, so retries and Continue apply, instead of passing an empty result on.
+- Tell implementation steps to check the existing files and commits first, so a retry finishes the
+  work instead of redoing it.
+- Pick each provider for what it is good at: `claude` for code and repo work, `codex` for
+  planning and review, `antigravity` for UI. Keep fast steps on low effort.
+- Steps with `needs: []` or the same prerequisites run in parallel (up to `-max-parallel`, default
+  4). Parallel coding steps share one folder, so give them separate directories or branches.
+
+## Check it
+
+- Save it through the UI or the API to see validation errors. Start a demo run with
+  `make run-dev` (demo provider, no cost) to check the order of steps and the parallel layout.
