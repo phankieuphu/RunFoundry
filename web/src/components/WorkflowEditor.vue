@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
   errorMessage,
@@ -13,6 +13,7 @@ import {
   type EditableStep,
   type GitHubAction,
   type JiraAction,
+  type LibraryItem,
   type Workflow,
   type WorkflowDraft,
 } from '@/api/client'
@@ -43,6 +44,8 @@ const props = defineProps<{
   adding: boolean
   editId: string
   draftId: string
+  /** Automatic retries for steps that set none. */
+  retries: number
   steps: DraftStep[]
   liveAgent: boolean
   providers: string[]
@@ -57,6 +60,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:draftId': [value: string]
+  'update:retries': [value: number]
   /** Add a step at the end; 'workflow' adds a Run workflow step. */
   'add-step': [kind?: 'workflow']
   /** Add an agent that runs alongside the step at index. */
@@ -579,6 +583,60 @@ function insertVariable(token: string, field: 'prompt' | 'body' | 'brief' = 'pro
   })
 }
 
+/** Models offered for each provider; any model ID the CLI accepts can be typed. */
+const MODEL_SUGGESTIONS: Record<string, string[]> = {
+  claude: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'opus', 'sonnet', 'haiku'],
+  codex: ['gpt-6.2-sol'],
+  antigravity: [
+    'gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh',
+    'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high',
+    'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh',
+  ],
+}
+const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+// The user's skills and scripts, offered on agent steps.
+const librarySkills = ref<LibraryItem[]>([])
+const libraryScripts = ref<LibraryItem[]>([])
+onMounted(async () => {
+  try {
+    ;[librarySkills.value, libraryScripts.value] = await Promise.all([api.library('skills'), api.library('scripts')])
+  } catch {
+    // The library is optional; the editor works without it.
+  }
+})
+
+// Names listed on a step but missing from the library, so they can be seen and removed.
+function libraryChoices(items: LibraryItem[], chosen: string[] | undefined): LibraryItem[] {
+  const missing = (chosen ?? [])
+    .filter((name) => !items.some((item) => item.name === name))
+    .map((name) => ({ name, description: 'Not in the library: remove it or create it', content: '' }))
+  return [...items, ...missing]
+}
+
+function toggleLibrary(kind: 'skills' | 'scripts', name: string, on: boolean) {
+  const step = currentStep.value
+  if (!step) return
+  const list = (step[kind] ?? []).filter((item) => item !== name)
+  if (on) list.push(name)
+  step[kind] = list.length ? list : undefined
+  dirty.value = true
+}
+
+/** Parses a retries input: undefined when empty, otherwise an integer from 0 to 5. */
+function clampRetries(value: string): number | undefined {
+  if (value.trim() === '') return undefined
+  const n = Math.trunc(Number(value))
+  return Number.isFinite(n) ? Math.min(5, Math.max(0, n)) : undefined
+}
+
+function setStepRetries(value: string) {
+  const step = currentStep.value
+  if (!step) return
+  step.retries = clampRetries(value)
+  dirty.value = true
+}
+
 function setTimeoutPreset(preset: string) {
   const step = currentStep.value
   if (!step) return
@@ -657,13 +715,39 @@ function onSubmit() {
               @input="emit('update:draftId', ($event.target as HTMLInputElement).value); dirty = true"
             />
             <span class="version-tag">v1</span>
+            <label class="retries-field" title="How many times a failed step runs again automatically, for steps that set no retries of their own">
+              <span>Retries</span>
+              <input
+                :value="retries"
+                type="number"
+                min="0"
+                max="5"
+                class="retries-input mono"
+                aria-label="Workflow retries"
+                data-testid="workflow-editor-retries"
+                @input="emit('update:retries', clampRetries(($event.target as HTMLInputElement).value) ?? 0); dirty = true"
+              />
+            </label>
           </div>
         </div>
       </div>
 
       <div class="editor-head-actions">
-        <button type="button" class="btn-secondary" :disabled="!ready || saving || !providers.length"
-          :aria-expanded="draftOpen" aria-controls="workflow-chat" data-testid="workflow-editor-ai-chat-toggle" @click="toggleDraft">AI chat</button>
+        <button
+          type="button"
+          :class="['btn-secondary', 'btn-ai-chat', { active: draftOpen }]"
+          :disabled="!ready || saving || !providers.length"
+          :aria-expanded="draftOpen"
+          aria-controls="workflow-chat"
+          data-testid="workflow-editor-ai-chat-toggle"
+          @click="toggleDraft"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 20.5l1.4-5.2A8.5 8.5 0 1 1 21 11.5Z" />
+            <path d="M12 7.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9z" fill="currentColor" stroke="none" />
+          </svg>
+          <span>AI chat</span>
+        </button>
         <button
           type="button"
           class="btn-secondary"
@@ -701,7 +785,8 @@ function onSubmit() {
       <div class="draft-header">
         <span class="draft-title">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+            <path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 20.5l1.4-5.2A8.5 8.5 0 1 1 21 11.5Z" />
+            <path d="M12 7.5l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9z" fill="currentColor" stroke="none" />
           </svg>
           <strong>Workflow assistant</strong>
           <span v-if="!liveAgent" class="draft-mode-pill">Demo</span>
@@ -1532,17 +1617,89 @@ function onSubmit() {
                   <path d="m9 18 6-6-6-6" />
                 </svg>
                 <span>Advanced options</span>
-                <span class="adv-hint">{{ isGitHubStep(currentStep) || isJiraStep(currentStep) ? '(Timeout)' : '(Response structure, Timeout)' }}</span>
+                <span class="adv-hint">{{ isGitHubStep(currentStep) || isJiraStep(currentStep) ? '(Timeout, Retries)' : '(Model, Effort, Skills, Scripts, Response structure, Timeout, Retries)' }}</span>
               </span>
               <span class="adv-badges">
                 <span v-if="currentStep.timeout?.trim()" class="adv-badge mono">
                   {{ currentStep.timeout.trim() }}
                 </span>
                 <span v-if="currentStep.responseStructure?.trim()" class="adv-badge">Structured</span>
+                <span v-if="currentStep.model?.trim()" class="adv-badge mono">{{ currentStep.model.trim() }}</span>
+                <span v-if="currentStep.effort" class="adv-badge">{{ currentStep.effort }}</span>
+                <span v-if="currentStep.skills?.length" class="adv-badge">{{ currentStep.skills.length }} skill{{ currentStep.skills.length > 1 ? 's' : '' }}</span>
+                <span v-if="currentStep.scripts?.length" class="adv-badge">{{ currentStep.scripts.length }} script{{ currentStep.scripts.length > 1 ? 's' : '' }}</span>
+                <span v-if="currentStep.retries !== undefined" class="adv-badge">retries {{ currentStep.retries }}</span>
               </span>
             </button>
 
             <div v-if="advancedOpen" class="adv-body" data-testid="workflow-step-advanced">
+              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field model-row">
+                <div class="model-col">
+                  <label for="wf-step-model">Model <span class="opt">(optional, CLI default)</span></label>
+                  <input
+                    id="wf-step-model"
+                    data-testid="workflow-step-model"
+                    v-model="currentStep.model"
+                    type="text"
+                    class="field-input mono"
+                    list="wf-step-model-options"
+                    placeholder="default"
+                    @input="dirty = true"
+                  />
+                  <datalist id="wf-step-model-options">
+                    <option v-for="model in MODEL_SUGGESTIONS[currentStep.provider] ?? []" :key="model" :value="model" />
+                  </datalist>
+                </div>
+                <div class="model-col">
+                  <label for="wf-step-effort">Effort <span class="opt">(optional)</span></label>
+                  <select
+                    id="wf-step-effort"
+                    data-testid="workflow-step-effort"
+                    v-model="currentStep.effort"
+                    class="field-input"
+                    @change="dirty = true"
+                  >
+                    <option :value="undefined">default</option>
+                    <option v-for="effort in EFFORTS" :key="effort" :value="effort">{{ effort }}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field model-row">
+                <fieldset class="model-col lib-pick" data-testid="workflow-step-skills">
+                  <legend>Skills <span class="opt">(instructions it follows)</span></legend>
+                  <p v-if="libraryChoices(librarySkills, currentStep.skills).length === 0" class="lib-empty">
+                    No skills yet. <RouterLink to="/library">Add one in the Library</RouterLink>.
+                  </p>
+                  <label v-for="item in libraryChoices(librarySkills, currentStep.skills)" :key="item.name" class="lib-option" :title="item.description">
+                    <input
+                      type="checkbox"
+                      :checked="currentStep.skills?.includes(item.name) ?? false"
+                      :data-testid="`workflow-step-skill-${item.name}`"
+                      @change="toggleLibrary('skills', item.name, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span class="mono">{{ item.name }}</span>
+                    <span class="lib-desc">{{ item.description }}</span>
+                  </label>
+                </fieldset>
+                <fieldset class="model-col lib-pick" data-testid="workflow-step-scripts">
+                  <legend>Scripts <span class="opt">(it may run; needs full access)</span></legend>
+                  <p v-if="libraryChoices(libraryScripts, currentStep.scripts).length === 0" class="lib-empty">
+                    No scripts yet. <RouterLink :to="{ path: '/library', query: { tab: 'scripts' } }">Add one in the Library</RouterLink>.
+                  </p>
+                  <label v-for="item in libraryChoices(libraryScripts, currentStep.scripts)" :key="item.name" class="lib-option" :title="item.description">
+                    <input
+                      type="checkbox"
+                      :checked="currentStep.scripts?.includes(item.name) ?? false"
+                      :data-testid="`workflow-step-script-${item.name}`"
+                      @change="toggleLibrary('scripts', item.name, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span class="mono">{{ item.name }}</span>
+                    <span class="lib-desc">{{ item.description }}</span>
+                  </label>
+                </fieldset>
+              </div>
+
               <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field">
                 <label for="wf-step-structure">
                   Response structure <span class="opt">(optional)</span>
@@ -1575,6 +1732,21 @@ function onSubmit() {
                   class="field-input mono timeout-input"
                   placeholder="e.g. 2m"
                   @input="dirty = true"
+                />
+              </div>
+
+              <div class="field">
+                <label for="wf-step-retries">Retries <span class="opt">(optional, 0–5; empty uses the workflow's {{ retries }})</span></label>
+                <input
+                  id="wf-step-retries"
+                  data-testid="workflow-step-retries"
+                  :value="currentStep.retries ?? ''"
+                  type="number"
+                  min="0"
+                  max="5"
+                  class="field-input mono timeout-input"
+                  placeholder="inherit"
+                  @input="setStepRetries(($event.target as HTMLInputElement).value)"
                 />
               </div>
             </div>
@@ -1927,9 +2099,19 @@ function onSubmit() {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.btn-primary svg {
-  width: 0.875rem;
-  height: 0.875rem;
+.btn-primary svg,
+.btn-secondary svg {
+  width: 0.92rem;
+  height: 0.92rem;
+  flex: none;
+}
+.btn-ai-chat svg {
+  color: var(--app-accent);
+}
+.btn-ai-chat.active {
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border));
+  background: var(--app-accent-bg);
+  color: var(--app-accent);
 }
 
 .editor-alert {
@@ -2650,6 +2832,71 @@ function onSubmit() {
   color: var(--app-muted);
   font-variant-numeric: tabular-nums;
 }
+.retries-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--text-muted, inherit);
+}
+.retries-input {
+  width: 52px;
+  padding: 2px 6px;
+}
+.model-row {
+  display: flex;
+  /* .field stacks its children; these sit side by side and wrap. */
+  flex-direction: row;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.model-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.lib-pick {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.lib-pick legend {
+  padding: 0;
+  margin-bottom: 4px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--app-muted);
+}
+.lib-option {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  padding: 3px 0;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.lib-option input {
+  margin: 0;
+}
+.lib-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-muted);
+  font-size: 0.76rem;
+}
+.lib-empty {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--app-muted);
+}
+
 .yaml-toggle {
   display: inline-flex;
   align-items: center;

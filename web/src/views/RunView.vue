@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { refreshRuns } from '@/stores/runs'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { api, errorMessage, type Run } from '@/api/client'
+import { api, errorMessage, type Attempt, type Run, type StepEstimate } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import StepList from '@/components/StepList.vue'
@@ -29,9 +30,13 @@ let copyTimer: ReturnType<typeof setTimeout> | undefined
 let logsCopyTimer: ReturnType<typeof setTimeout> | undefined
 
 const canCancel = computed(() => run.value?.state === 'running')
-const canRetry = computed(() => run.value?.state === 'failed' || run.value?.state === 'interrupted')
+const canResume = computed(() => run.value?.state === 'paused')
+// Run-level Retry and Continue; a paused run offers Resume instead.
+const canRetryRun = computed(() => run.value?.state === 'failed' || run.value?.state === 'interrupted')
+// Retry step works on any run that can be picked up again.
+const canRetry = computed(() => canRetryRun.value || canResume.value)
 // Continue needs a stopped step with partial output; the server lists them.
-const canContinue = computed(() => canRetry.value && (run.value?.continuable.length ?? 0) > 0)
+const canContinue = computed(() => canRetryRun.value && (run.value?.continuable.length ?? 0) > 0)
 
 // Steps whose latest attempt failed; parallel agents can fail together.
 const failedSteps = computed(() => {
@@ -93,6 +98,54 @@ const allLogs = computed<FlattenedLog[]>(() => {
     .map((item, order) => ({ item, order, time: new Date(item.time).getTime() || 0 }))
     .sort((a, b) => a.time - b.time || a.order - b.order)
     .map(({ item }) => item)
+})
+
+// Estimated step durations from earlier runs of the same workflow, keyed by
+// step ID. Loaded once per workflow; an error just hides the estimates.
+const estimates = ref<Record<string, StepEstimate>>({})
+let estimatesFor = ''
+watch(
+  () => run.value?.workflow,
+  async (workflow) => {
+    if (!workflow || workflow === estimatesFor) return
+    estimatesFor = workflow
+    try {
+      estimates.value = (await api.estimates(workflow)).steps
+    } catch {
+      estimates.value = {}
+    }
+  },
+)
+
+// Estimated time left: the longest chain of unfinished steps through their
+// needs, each counting its estimate minus the time it has already run.
+// Steps without an estimate count as zero, so `partial` marks a lower bound.
+const remaining = computed<{ ms: number; partial: boolean } | null>(() => {
+  const current = run.value
+  if (!current || current.state !== 'running' || Object.keys(estimates.value).length === 0) return null
+  const latest = new Map<number, Attempt>()
+  for (const attempt of current.attempts) latest.set(attempt.step, attempt)
+  const finish = new Map<string, number>()
+  let longest = 0
+  let partial = false
+  for (const [index, step] of current.steps.entries()) {
+    const attempt = latest.get(index)
+    const start = Math.max(0, ...step.needs.map((id) => finish.get(id) ?? 0))
+    let left = 0
+    if (attempt?.state !== 'succeeded' && !step.uses) {
+      const estimate = estimates.value[step.id]
+      if (!estimate) {
+        partial = true
+      } else if (attempt?.state === 'running' && attempt.startedAt) {
+        left = Math.max(0, estimate.ms - (now.value - new Date(attempt.startedAt).getTime()))
+      } else {
+        left = estimate.ms
+      }
+    }
+    finish.set(step.id, start + left)
+    longest = Math.max(longest, start + left)
+  }
+  return { ms: longest, partial }
 })
 
 // Busy time: the union of attempt intervals, so parallel attempts count once
@@ -215,6 +268,8 @@ function startWatching() {
   stopWatching?.()
   stopWatching = api.watchRun(props.id, {
     snapshot(value) {
+      // The AI-written title arrives shortly after the run starts.
+      if (run.value && run.value.title !== value.title) refreshRuns()
       run.value = value
       loadError.value = ''
       syncClock()
@@ -298,7 +353,7 @@ onBeforeUnmount(() => {
     <div v-if="run" class="topbar-slot">
       <RouterLink to="/workflows" class="topbar-crumb">Workflows</RouterLink>
       <span class="topbar-sep" aria-hidden="true">/</span>
-      <span class="topbar-heading">{{ run.workflow }}</span>
+      <span class="topbar-heading" :title="`Run of ${run.workflow}`">{{ run.title || run.workflow }}</span>
       <StateBadge :state="run.state" />
     </div>
   </Teleport>
@@ -380,10 +435,53 @@ onBeforeUnmount(() => {
                   {{ formatDuration(totalDurationMs) }}
                 </span>
               </template>
+              <template v-if="remaining">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span
+                  class="eta-pill"
+                  data-testid="run-remaining"
+                  :title="remaining.partial
+                    ? 'Estimated from earlier runs; some steps have no history yet, so it may take longer'
+                    : 'Estimated from earlier runs of this workflow'"
+                >
+                  {{ remaining.ms < 1000 ? 'almost done' : `${remaining.partial ? '≥ ' : '~'}${formatDuration(remaining.ms)} left` }}
+                </span>
+              </template>
             </div>
           </div>
 
           <div class="actions">
+            <button
+              v-if="canCancel"
+              type="button"
+              class="btn-secondary"
+              data-testid="run-pause"
+              title="Stop the running steps and keep their work and sessions, to resume later"
+              :aria-busy="acting"
+              :disabled="acting"
+              @click="act(api.pauseRun)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 5v14" />
+                <path d="M15 5v14" />
+              </svg>
+              Pause
+            </button>
+            <button
+              v-if="canResume"
+              type="button"
+              class="btn-primary"
+              data-testid="run-resume"
+              title="Resume the paused steps' sessions and run the rest"
+              :aria-busy="acting"
+              :disabled="acting"
+              @click="act(api.resumeRun)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 4v16l13-8z" />
+              </svg>
+              Resume
+            </button>
             <button
               v-if="canCancel"
               type="button"
@@ -396,7 +494,7 @@ onBeforeUnmount(() => {
               Cancel run
             </button>
             <button
-              v-if="canRetry"
+              v-if="canRetryRun"
               type="button"
               class="btn-primary"
               data-testid="run-retry"
@@ -564,6 +662,7 @@ onBeforeUnmount(() => {
           :steps="run.steps"
           :attempts="run.attempts"
           :now="now"
+          :estimates="estimates"
           :results-hidden="resultsHidden"
           :blocked="run.blocked"
           :continuable="canRetry ? run.continuable : []"
@@ -572,7 +671,11 @@ onBeforeUnmount(() => {
           :pull-requests="run.pullRequests"
           :jira-project="run.jiraProject"
           :jira-issues="run.jiraIssues"
+          :retryable="canRetry || canCancel"
+          :running="canCancel"
+          :stale="run.stale ?? []"
           @continue="(step) => act((id) => api.continueRun(id, step))"
+          @retry="(step) => act((id) => api.retryRun(id, step))"
         />
       </section>
     </template>
@@ -728,6 +831,15 @@ onBeforeUnmount(() => {
 .meta-dot {
   opacity: 0.6;
 }
+.eta-pill {
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  border: 1px dashed var(--app-border);
+  color: var(--app-muted);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .duration-pill {
   display: inline-flex;
   align-items: center;
@@ -826,7 +938,8 @@ onBeforeUnmount(() => {
 .progress-fill.failed {
   background: var(--app-danger);
 }
-.progress-fill.interrupted {
+.progress-fill.interrupted,
+.progress-fill.paused {
   background: var(--app-warning);
 }
 
