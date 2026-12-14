@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/ports"
 )
 
 // Demo returns a fixed response so the app can run without signed-in CLIs.
