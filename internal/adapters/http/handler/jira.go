@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // The Jira endpoints serve the run form. Without credentials they answer 503

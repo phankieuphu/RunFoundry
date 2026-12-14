@@ -14,20 +14,21 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/config"
-	"ai-workflow-runner/internal/adapters/aiprovider"
-	database_provider "ai-workflow-runner/internal/adapters/database/provider"
-	"ai-workflow-runner/internal/adapters/github"
-	apphttp "ai-workflow-runner/internal/adapters/http"
-	"ai-workflow-runner/internal/adapters/http/handler"
-	"ai-workflow-runner/internal/adapters/jira"
-	"ai-workflow-runner/internal/adapters/repository"
-	"ai-workflow-runner/internal/adapters/yaml"
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
-	"ai-workflow-runner/internal/domain/services"
-	"ai-workflow-runner/web"
-	"ai-workflow-runner/workflows"
+	"runfoundry/config"
+	"runfoundry/internal/adapters/aiprovider"
+	database_provider "runfoundry/internal/adapters/database/provider"
+	"runfoundry/internal/adapters/github"
+	apphttp "runfoundry/internal/adapters/http"
+	"runfoundry/internal/adapters/http/handler"
+	"runfoundry/internal/adapters/jira"
+	"runfoundry/internal/adapters/library"
+	"runfoundry/internal/adapters/repository"
+	"runfoundry/internal/adapters/yaml"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
+	"runfoundry/internal/domain/services"
+	"runfoundry/web"
+	"runfoundry/workflows"
 )
 
 // shutdownTimeout bounds how long in-flight HTTP requests get to finish.
@@ -39,7 +40,7 @@ func Run(ctx context.Context, cfg config.Config, stdin io.Reader, stdout io.Writ
 	case cfg.CheckProviders:
 		return checkProviders(ctx, stdout)
 	case cfg.Provider != "":
-		return runOnce(ctx, cfg.Provider, cfg.Timeout, stdin, stdout)
+		return runOnce(ctx, cfg.Provider, cfg.FullAccess, cfg.Timeout, stdin, stdout)
 	default:
 		return serve(ctx, cfg, stdout)
 	}
@@ -56,8 +57,21 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		if err != nil {
 			return err
 		}
-		editsDir = filepath.Join(configDir, "ai-workflow-runner", "workflow-edits")
+		editsDir = resolveCompatDir(
+			filepath.Join(configDir, "runfoundry", "workflow-edits"),
+			filepath.Join(configDir, "ai-workflow-runner", "workflow-edits"),
+		)
 	}
+
+	// The user's skills and scripts, for agent steps.
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	skillsAndScripts := library.New(resolveCompatDir(
+		filepath.Join(configDir, "runfoundry", "library"),
+		filepath.Join(configDir, "ai-workflow-runner", "library"),
+	))
 
 	// database
 	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
@@ -68,7 +82,13 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// repository & service
 	runRepository := repository.NewRunRepository(database.DB)
-	runner := services.NewRunner(providers(cfg.Live))
+	providerLimits := make(map[string]int)
+	for _, desc := range aiprovider.Catalog() {
+		if desc.Implemented && desc.DefaultConcurrency > 0 {
+			providerLimits[desc.ID] = desc.DefaultConcurrency
+		}
+	}
+	runner := services.NewRunner(providers(cfg.Live, cfg.FullAccess)).WithProviderLimits(providerLimits)
 	// GitHub steps and the picker use the signed-in gh CLI. Demo mode reads
 	// from GitHub but creates no issues or pull requests.
 	var gh ports.GitHub = github.New()
@@ -84,9 +104,35 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		jiraClient = jira.DryRun{Jira: jiraClient}
 	}
 	var workflowService *services.WorkflowService
-	runService, err := services.NewRunService(runner, runRepository, slog.Default(),
+	runOptions := []services.RunOption{
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
-		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }))
+		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
+		services.WithLibrary(skillsAndScripts),
+	}
+	var chatOptions []services.ChatOption
+	// Live runs and chats get short AI-written titles; demo providers would
+	// only return sample text.
+	// A live run without a chosen workspace gets a kept folder of its own (a
+	// clone of its GitHub repository, if any) instead of a temporary folder
+	// per step: agent work is never deleted, and Retry or Continue pick it up.
+	if cfg.Live {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		runsDir := resolveCompatDir(
+			filepath.Join(home, "runfoundry", "runs"),
+			filepath.Join(home, "ai-workflow-runner", "runs"),
+		)
+		runOptions = append(runOptions, services.WithRunFolders(runsDir),
+			services.WithToolsDir(filepath.Join(filepath.Dir(runsDir), "tools")))
+	}
+	if cfg.Live {
+		titler := services.NewTitler(runner)
+		runOptions = append(runOptions, services.WithTitler(titler))
+		chatOptions = append(chatOptions, services.WithChatTitler(titler))
+	}
+	runService, err := services.NewRunService(runner, runRepository, slog.Default(), runOptions...)
 	if err != nil {
 		return err
 	}
@@ -95,15 +141,23 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	chatService, err := services.NewChatService(runner, repository.NewChatRepository(database.DB))
+	chatService, err := services.NewChatService(runner, repository.NewChatRepository(database.DB), chatOptions...)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, chatService.Close()) }()
 
+	authToken := cfg.AuthToken
+	if authToken == "" {
+		authToken = os.Getenv("RUNFOUNDRY_AUTH_TOKEN")
+	}
+	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" {
+		slog.Warn("RunFoundry is binding to a non-loopback address without an auth token; set -auth-token or RUNFOUNDRY_AUTH_TOKEN", "bind", cfg.Bind)
+	}
+
 	// HTTP server
-	httpServer, err := apphttp.NewServer(cfg.Port, handler.Options{
-		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, GitHub: gh, Jira: jiraClient, Live: cfg.Live, UI: web.Dist(),
+	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
+		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
 	})
 	if err != nil {
 		return err
@@ -112,7 +166,10 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if cfg.Live {
 		mode = "live providers"
 	}
-	fmt.Fprintf(out, "AI Workflow Runner at http://%s (%s)\n", httpServer.Addr(), mode)
+	if cfg.Live && cfg.FullAccess {
+		mode = "live providers, FULL ACCESS: agents can edit files and run any command"
+	}
+	fmt.Fprintf(out, "RunFoundry (Jenkins for the AI agent era) at http://%s (%s)\n", httpServer.Addr(), mode)
 
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- httpServer.Start() }()
@@ -139,12 +196,27 @@ func workflowBase(directory string) (fs.FS, error) {
 	return files, nil
 }
 
-// defaultDatabaseURL is used when neither -db nor DATABASE_URL is set.
-const defaultDatabaseURL = "postgres://localhost:5432/ai_workflow_runner?sslmode=disable"
+// resolveCompatDir prefers preferred, but falls back to legacy if legacy
+// already exists on disk and preferred does not yet exist.
+func resolveCompatDir(preferred, legacy string) string {
+	if _, err := os.Stat(preferred); err == nil {
+		return preferred
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return preferred
+}
+
+// defaultDatabaseURL is used when neither -db nor RUNFOUNDRY_DATABASE_URL / DATABASE_URL is set.
+const defaultDatabaseURL = "postgres://localhost:5432/runfoundry?sslmode=disable"
 
 func databaseURL(flag string) string {
 	if flag != "" {
 		return flag
+	}
+	if env := os.Getenv("RUNFOUNDRY_DATABASE_URL"); env != "" {
+		return env
 	}
 	if env := os.Getenv("DATABASE_URL"); env != "" {
 		return env
@@ -160,20 +232,20 @@ func databaseSchema(live bool) string {
 	return "demo"
 }
 
-func providers(live bool) map[string]ports.Provider {
+func providers(live, fullAccess bool) map[string]ports.Provider {
 	if !live {
 		return aiprovider.DemoProviders()
 	}
 	result := make(map[string]ports.Provider)
-	for id, provider := range aiprovider.CLIProviders() {
+	for id, provider := range aiprovider.CLIProviders(fullAccess) {
 		result[id] = aiprovider.Checked{Provider: provider, ID: id}
 	}
 	return result
 }
 
-func runOnce(ctx context.Context, provider string, timeout time.Duration, input io.Reader, output io.Writer) error {
+func runOnce(ctx context.Context, provider string, fullAccess bool, timeout time.Duration, input io.Reader, output io.Writer) error {
 	providers := make(map[string]ports.Provider)
-	for id, cli := range aiprovider.CLIProviders() {
+	for id, cli := range aiprovider.CLIProviders(fullAccess) {
 		providers[id] = cli
 	}
 	if _, ok := providers[provider]; !ok {
@@ -201,7 +273,7 @@ func runOnce(ctx context.Context, provider string, timeout time.Duration, input 
 }
 
 func checkProviders(ctx context.Context, out io.Writer) error {
-	providers := aiprovider.CLIProviders()
+	providers := aiprovider.CLIProviders(false)
 	var failed []string
 	for _, id := range aiprovider.IDs {
 		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

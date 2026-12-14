@@ -3,8 +3,8 @@ package handler
 import (
 	"net/http"
 
-	"ai-workflow-runner/internal/adapters/yaml"
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/adapters/yaml"
+	"runfoundry/internal/domain/entity"
 )
 
 type workflowYAMLRequest struct {
@@ -27,6 +27,28 @@ func (h *handler) getWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.toWorkflowJSON(definition))
+}
+
+// getEstimates returns how long each step of a workflow usually takes, from
+// its earlier runs. It works for workflows that were since deleted, so old
+// runs still show estimates.
+func (h *handler) getEstimates(w http.ResponseWriter, r *http.Request) {
+	estimates, err := h.service.Estimates(r.PathValue("id"))
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	type estimateJSON struct {
+		Ms      int64 `json:"ms"`
+		Samples int   `json:"samples"`
+	}
+	steps := make(map[string]estimateJSON, len(estimates))
+	for step, estimate := range estimates {
+		steps[step] = estimateJSON{Ms: estimate.Duration.Milliseconds(), Samples: estimate.Samples}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Steps map[string]estimateJSON `json:"steps"`
+	}{steps})
 }
 
 func (h *handler) createWorkflow(w http.ResponseWriter, r *http.Request) {
@@ -95,11 +117,12 @@ func writeWorkflowDefinition(w http.ResponseWriter, definition entity.Definition
 		})
 	}
 	writeJSON(w, http.StatusOK, struct {
-		ID     string         `json:"id"`
-		ChatID string         `json:"chatId,omitempty"`
-		YAML   string         `json:"yaml"`
-		Steps  []editableStep `json:"steps"`
-	}{ChatID: chatID, ID: definition.ID, YAML: string(data), Steps: steps})
+		ID      string         `json:"id"`
+		ChatID  string         `json:"chatId,omitempty"`
+		YAML    string         `json:"yaml"`
+		Retries int            `json:"retries,omitempty"`
+		Steps   []editableStep `json:"steps"`
+	}{ChatID: chatID, ID: definition.ID, YAML: string(data), Retries: definition.Retries, Steps: steps})
 }
 
 // decodeWorkflowYAML reads {"yaml": "..."} and parses it strictly.

@@ -11,12 +11,12 @@ import (
 	"testing/fstest"
 	"time"
 
-	database_provider "ai-workflow-runner/internal/adapters/database/provider"
-	"ai-workflow-runner/internal/adapters/http/handler"
-	"ai-workflow-runner/internal/adapters/repository"
-	"ai-workflow-runner/internal/adapters/yaml"
-	"ai-workflow-runner/internal/domain/ports"
-	"ai-workflow-runner/internal/domain/services"
+	database_provider "runfoundry/internal/adapters/database/provider"
+	"runfoundry/internal/adapters/http/handler"
+	"runfoundry/internal/adapters/repository"
+	"runfoundry/internal/adapters/yaml"
+	"runfoundry/internal/domain/ports"
+	"runfoundry/internal/domain/services"
 )
 
 type streamProvider func(ctx context.Context, prompt string, onText func(string)) (string, error)

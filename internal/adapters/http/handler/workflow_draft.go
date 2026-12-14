@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/internal/adapters/yaml"
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/adapters/yaml"
+	"runfoundry/internal/domain/entity"
 )
 
 func (h *handler) draftWorkflow(w http.ResponseWriter, r *http.Request) {

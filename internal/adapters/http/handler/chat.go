@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 type chatSummaryJSON struct {

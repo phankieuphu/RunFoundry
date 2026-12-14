@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"ai-workflow-runner/internal/adapters/http/handler"
+	"runfoundry/internal/adapters/http/handler"
 )
 
 type Server struct {
@@ -18,7 +18,15 @@ type Server struct {
 
 // NewServer binds to IPv4 loopback. Port 0 picks a free port.
 func NewServer(port int, options handler.Options) (*Server, error) {
-	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	return NewServerOn("127.0.0.1", port, options)
+}
+
+// NewServerOn binds to bind:port. Defaults to 127.0.0.1 when bind is empty.
+func NewServerOn(bind string, port int, options handler.Options) (*Server, error) {
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort(bind, strconv.Itoa(port)))
 	if err != nil {
 		return nil, err
 	}
