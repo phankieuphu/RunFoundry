@@ -1,5 +1,5 @@
 {
-  "name": "ai-workflow-runner-web",
+  "name": "runfoundry-web",
   "private": true,
   "type": "module",
   "engines": {

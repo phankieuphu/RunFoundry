@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // TestLiveCloseIssue closes a real issue with the real gh. It is skipped

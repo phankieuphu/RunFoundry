@@ -7,6 +7,7 @@ import "time"
 
 type Run struct {
 	ID         string
+	Title      string `json:",omitempty"`
 	Definition Definition
 	Brief      string
 	Workspace  string `json:",omitempty"`
@@ -24,6 +25,8 @@ type Run struct {
 type Definition struct {
 	Version int
 	ID      string
+	Mode    string `json:",omitempty"`
+	Retries int    `json:",omitempty"`
 	Steps   []Step
 }
 
@@ -35,6 +38,14 @@ type Step struct {
 	ResponseStructure string `json:",omitempty"`
 	// Needs is omitted for steps that follow the previous step.
 	Needs *[]string `json:",omitempty"`
+	// Retries, Model and Effort are omitted when unset.
+	Retries  *int     `json:",omitempty"`
+	Model    string   `json:",omitempty"`
+	Effort   string   `json:",omitempty"`
+	Skills   []string `json:",omitempty"`
+	Scripts  []string `json:",omitempty"`
+	When     string   `json:",omitempty"`
+	Approval bool     `json:",omitempty"`
 	// The GitHub fields are omitted for agent steps. They must stay in the
 	// order of entity.Step, which the repository converts directly.
 	Action string   `json:",omitempty"`
@@ -72,4 +83,5 @@ type Attempt struct {
 	StartedAt  time.Time  `json:",omitempty"`
 	FinishedAt time.Time  `json:",omitempty"`
 	Logs       []LogEntry `json:",omitempty"`
+	SessionID  string     `json:",omitempty"`
 }

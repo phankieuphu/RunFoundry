@@ -1,8 +1,18 @@
-# AI Workflow Runner
+# RunFoundry
 
-A local app for running multi-step AI work. You pick a workflow from a catalog, fill in its form, and the app runs the steps with the AI CLIs you are already signed in to (Codex, Claude Code, Antigravity). Each step's output can feed the next step. Every run is stored in Postgres, so you can follow progress, retry a failed step, and export the result.
+> **Jenkins for the AI agent era.**
 
-> **Status.** Sequential workflows from YAML files and the Vue web UI (phase 0) work today. User-configurable workflows, generated forms, and the orchestrator agent are **planned**. This README describes both. Sections marked *(planned)* are not built yet.
+A lightweight, self-hosted AI automation and orchestration platform built with Go, Vue 3, and PostgreSQL. Define declarative YAML workflows, execute sequential and DAG-based parallel steps using your locally signed-in AI CLIs (Codex, Claude Code, Antigravity), integrate with GitHub and Jira, and inspect live streaming logs, runs, and downloadable artifacts — all in a single standalone binary.
+
+### Documentation
+- [System Architecture, ERD & Execution Sequence](docs/architecture.md)
+- [HTTP & SSE API Reference](docs/api.md)
+- [Database Migrations & Recovery Guide](docs/migrations.md)
+- [Local Installation & Self-Hosted Deployment](docs/deployment.md)
+- [Technical Decision Records (ADR-0001)](docs/adr/0001-modular-monolith-and-cli-providers.md)
+- [Refactoring Report & Roadmap](docs/refactoring-report.md)
+
+> **Status.** Working today: RunFoundry console (Dashboard, Chat, Workflows, Runs, Agents, Providers, Integrations, Artifacts, Settings), YAML workflows (bundled + editable with drag-and-drop & AI drafting chat), DAG parallel steps, nested workflows (`uses`), GitHub and Jira steps, workspace folders, per-step model/effort/retries, per-provider concurrency caps, live SSE streaming, versioned PostgreSQL migrations, and optional Bearer token auth (`RUNFOUNDRY_AUTH_TOKEN`). **Planned:** runtime approval gates, conditional `when` step execution, Agentic orchestrator mode, cron/webhook scheduler, and additional providers (Gemini CLI, OpenCode, Local LLMs, Shell).
 
 ## Contents
 
@@ -13,7 +23,7 @@ A local app for running multi-step AI work. You pick a workflow from a catalog, 
 - [System architecture](#system-architecture)
 - [Web UI (Vue)](#web-ui-vue)
 - [HTTP API](#http-api)
-- [Live updates (SSE)](#live-updates-sse-planned)
+- [Live updates (SSE)](#live-updates-sse)
 - [The orchestrator agent](#the-orchestrator-agent-planned)
 - [Configuring a workflow](#configuring-a-workflow)
 - [Data model](#data-model)
@@ -26,10 +36,12 @@ A local app for running multi-step AI work. You pick a workflow from a catalog, 
 Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, install their CLIs and sign in to them. Node.js 22+ is needed only to build or develop the web UI; the finished binary contains the UI and does not need Node.
 
 ```sh
-make db-create        # create the ai_workflow_runner database once
+make db-create        # create the runfoundry database once (or set DATABASE_URL / RUNFOUNDRY_DATABASE_URL)
+make build            # build embedded UI + standalone ./bin/runfoundry binary
 make run              # demo mode, sample responses, http://127.0.0.1:7340
 make check-providers  # see which CLIs are installed and signed in
-make run-live         # use the real CLIs
+make run-live         # use the real CLIs, with full access (see Full access)
+make run-live-readonly  # real CLIs, read-only sandbox
 ```
 
 Working on the web UI:
@@ -42,11 +54,28 @@ make build            # builds the UI, then the single Go binary with the UI ins
 
 | Setting | How to set it | Default |
 |---|---|---|
-| Database | `-db` flag or `DATABASE_URL` | `postgres://localhost:5432/ai_workflow_runner?sslmode=disable` |
+| Database | `-db` flag, `RUNFOUNDRY_DATABASE_URL` or `DATABASE_URL` | `postgres://localhost:5432/runfoundry?sslmode=disable` |
 | Port | `-port` / `make run PORT=7341` | `7340` |
 | Workflow files | `-workflows ./workflows` / `make run-dev` | workflows bundled into the binary |
+| Real providers | `-live` / `make run-live` | demo providers with sample answers |
+| Agent permissions | `-full-access` (needs `-live`); `make run-live` sets it, `make run-live-readonly` doesn't | read-only (see [Full access](#full-access-agents-can-write-and-run-commands)) |
+| Parallel steps per run | `-max-parallel` | `4` |
 
 Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make help` to list all targets. The **Run and Debug** panel in VS Code has the same launch modes.
+
+Operating runs from the terminal (needs `curl` and `jq`; `RF_URL` changes the server):
+
+```sh
+scripts/rf list                      # recent runs
+scripts/rf status <run|prefix|last>  # every step: state, provider, duration, attempts, error; the run folder
+scripts/rf logs <run> <step>         # the step's latest attempt logs (output: its answer)
+scripts/rf watch <run>               # print changes until the run stops
+scripts/rf continue <run> [step]     # resume a stopped step's session
+scripts/rf retry <run> [step]        # Retry step, or every unfinished step
+scripts/probe-provider.sh antigravity  # tiny prompt through one CLI; shows the CLI's own error
+```
+
+Claude Code skills for this repository are in `.claude/skills/`: `runfoundry-runs` (debug, retry and finish runs without losing work), `runfoundry-workflow` (write workflow YAML) and `runfoundry-dev` (change the code: where things live, checks, repo rules).
 
 ## Concepts
 
@@ -54,11 +83,11 @@ Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make 
 |---|---|
 | **Provider** | A way to get text from an AI, such as the `codex`, `claude` or `agy` CLI, or the demo stub. Interface: `Generate(ctx, prompt) → text`. |
 | **Agent** *(planned)* | A named role in a workflow, for example "script writer". It combines a provider, an instruction template and a timeout. |
-| **Workflow** | A reusable template: what the form asks for (inputs), which agents are available, and how they run. Each saved change creates a new **version**. |
+| **Workflow** | A reusable YAML template: its steps, which provider or action each uses, and how they depend on each other. Today the form asks only for a brief; `inputs` and saved **versions** are planned. |
 | **Mode** | `sequential`: steps run in a fixed order, except that steps with `needs` run as soon as the steps they need succeed, so independent agents run in parallel (today; see [Parallel agents](#parallel-agents)). `orchestrated` *(planned)*: an orchestrator agent decides which agent runs next. |
-| **Run** | One execution of one workflow version with the user's form input. It stores a snapshot of the workflow, so later edits to the workflow do not change past runs. States: `queued` *(planned)*, `running`, `waiting_approval` *(planned)*, `succeeded`, `failed`, `canceled`, `interrupted`. |
-| **Attempt** | One try of one step in a run, with its output or error. A retry adds a new attempt. |
-| **Chat** | A free-form conversation with one provider, outside any workflow. Each reply gets the conversation so far as a transcript; the oldest turns are dropped past 1 MiB. Chats reply independently of runs and of each other, one reply at a time per chat. |
+| **Run** | One execution of one workflow with the user's form input. It stores a snapshot of the workflow, so later edits to the workflow do not change past runs. States: `queued` *(planned)*, `running`, `waiting_approval` *(planned)*, `succeeded`, `failed`, `canceled`, `interrupted`. |
+| **Attempt** | One try of one step in a run, with its output or error. Every retry, automatic or manual, adds a new attempt. |
+| **Chat** | A free-form conversation with one provider, outside any workflow. Each reply gets the conversation so far as a transcript; the oldest turns are dropped past 1 MiB. Chats reply independently of runs and of each other, one reply at a time per chat. In live mode a chat gets a short AI-written title after its first reply. |
 | **Plan** *(planned)* | The orchestrator's list of steps for a run (`entity.Pipeline` in the code). The plan can change while the run is in progress. |
 
 ## How a run works
@@ -78,14 +107,14 @@ sequenceDiagram
     API-->>UI: JSON: workflow with its inputs
     UI->>UI: Render the form from the inputs
     U->>UI: Fill in the form, Start run
-    UI->>API: POST /api/runs {workflow, version, inputs}
+    UI->>API: POST /api/runs {workflow, inputs: {brief}, workspace?, …}
     API->>RS: Start(workflow, inputs)
     RS->>DB: Save run (state=running, workflow snapshot)
     API-->>UI: 201 {id}
     UI->>UI: Router → /runs/{id}
     UI->>API: GET /api/runs/{id}/events (EventSource, SSE)
     API->>RS: Subscribe(run id)
-    API-->>UI: event: snapshot (current run state)
+    API-->>UI: event: snapshot (the run as GET /api/runs/{id} returns it)
     loop until finished, failed or canceled
         alt mode = sequential
             RS->>RS: next step from the YAML order (none left → finished)
@@ -94,22 +123,23 @@ sequenceDiagram
             RS->>O: Next(goal, inputs, outputs so far)
             O-->>RS: call_agent X with input Y, or finish
             RS->>DB: Save plan decision
-            RS-->>UI: event: decision (via API stream)
+            RS-->>UI: event: snapshot with the decision (planned)
         end
         RS->>DB: Save attempt (running)
-        RS-->>UI: event: attempt (running)
+        RS-->>UI: event: snapshot
         Note over O: Idle while the agent runs
-        RS->>P: Generate(prompt)
+        RS->>P: Generate(prompt), streamed
+        P-->>RS: text as it is generated
+        RS-->>UI: event: text {attempt, text}
         P-->>RS: output or error
         RS->>DB: Save attempt (succeeded / failed)
-        RS-->>UI: event: attempt (succeeded / failed)
+        RS-->>UI: event: snapshot
     end
-    RS-->>UI: event: state (finished / failed / canceled)
-    API-->>UI: Server closes the stream
-    Note over RS,O: On Retry, the loop restarts and the orchestrator<br/>is asked again with the failure as context.<br/>The run page opens a new stream.
+    RS-->>UI: event: snapshot (succeeded / failed / canceled)
+    Note over RS,O: On Retry the loop restarts with the unfinished steps<br/>(with the orchestrator: asked again with the failure as context).
 ```
 
-Events are saved to Postgres **before** they are pushed, so the stream never shows something the database does not have. The live-update rules are in [Live updates (SSE)](#live-updates-sse-planned).
+Events are saved to Postgres **before** they are pushed, so the stream never shows something the database does not have. The live-update rules are in [Live updates (SSE)](#live-updates-sse).
 
 ## Running several runs at once *(planned)*
 
@@ -154,8 +184,9 @@ flowchart LR
     subgraph Browser["Browser: Vue 3 single-page app"]
         CAT["Workflow catalog"]
         FORM["Generated run form"]
-        EDIT["Workflow editor (planned)"]
+        EDIT["Workflow editor + AI drafting chat"]
         RUNV["Run page: progress, retry, export"]
+        CHAT["Chats"]
     end
 
     subgraph App["Go binary (one process, one port)"]
@@ -163,34 +194,38 @@ flowchart LR
         HTTP["JSON API<br/>/api/*"]
         SSE["SSE endpoint<br/>/api/runs/{id}/events"]
         subgraph Domain
-            RS["RunService<br/>run lifecycle, retry, cancel"]
-            WS["WorkflowService (planned)<br/>CRUD, versions, validation"]
+            RS["RunService<br/>run lifecycle, retries, cancel,<br/>estimates, titles"]
+            WS["WorkflowService<br/>create, edit, delete, validation"]
+            CS["ChatService"]
             ORC["Orchestrator (planned)<br/>plan → act → observe"]
             RUN["Runner<br/>provider lookup"]
-            BUS["Run events (planned)<br/>in-process publish / subscribe"]
+            BUS["Feed<br/>in-process publish / subscribe"]
         end
         REPO["Repositories"]
         AIP["AI provider adapters"]
-        YAML["YAML loader<br/>seeds bundled workflows"]
+        GHJ["GitHub (gh) and Jira (REST) adapters"]
+        YAML["YAML repository<br/>bundled + your edits"]
     end
 
-    PG[("Postgres<br/>workflows, runs, attempts, plans")]
+    PG[("Postgres<br/>runs, attempts, chats")]
+    FILES[("YAML files<br/>workflows/, workflow-edits/")]
     CLI["codex / claude / agy CLIs"]
     CLOUD(("Provider clouds"))
 
     STATIC -. "index.html, JS, CSS" .-> Browser
-    CAT & FORM & EDIT --> HTTP
+    CAT & FORM & EDIT & CHAT --> HTTP
     RUNV -- "actions" --> HTTP
-    SSE -. "live events" .-> RUNV
-    HTTP --> RS & WS
-    RS -- "after each save" --> BUS
+    SSE -. "live events" .-> RUNV & CHAT
+    HTTP --> RS & WS & CS
+    RS & CS -- "after each save" --> BUS
     BUS --> SSE
     RS --> ORC
-    RS --> RUN
+    RS & CS --> RUN
     ORC --> RUN
+    RS --> GHJ
     RUN --> AIP --> CLI --> CLOUD
-    RS & WS --> REPO --> PG
-    YAML --> WS
+    RS & CS --> REPO --> PG
+    WS --> YAML --> FILES
 ```
 
 The browser loads the Vue app and calls the API from the same address and port, so there is no CORS setup. The code follows a ports-and-adapters (hexagonal) layout. The domain (`internal/domain`) depends only on the standard library. It talks to Postgres, the CLIs and HTTP only through interfaces in `internal/domain/ports`.
@@ -201,12 +236,12 @@ The UI is a Vue 3 single-page app in `web/`, built with Vite and TypeScript. It 
 
 | Screen | Route | Purpose |
 |---|---|---|
-| Chat (home) | `/` | Default screen. A **Workflow** dropdown: *None* starts a chat with the chosen provider; a workflow starts a run with the message as its brief. Lists recent chats |
-| Catalog | `/workflows` | List workflows, recent runs |
-| New run | `/workflows/:id/run` | Run form; a single brief today, generated from the workflow's `inputs` in phase 1 |
-| Chat | `/chats/:id` | Conversation; Enter sends, Stop cancels the reply in progress. Polls every second while a reply is pending |
-| Run | `/runs/:id` | Steps and attempts, Cancel / Retry / Export; orchestrator decisions and Approve later. Polls every 1.5 s while running until SSE lands in phase 1 |
-| Editor *(planned)* | `/workflows/:id/edit` | Edit, validate and version a workflow (phase 3) |
+| Chat (home) | `/` | Default screen. A **Workflow** dropdown: *None* starts a chat with the chosen provider; a workflow starts a run with the message as its brief, with the workspace, GitHub and Jira pickers it needs |
+| Sidebar | every screen | Chats and runs, newest first, grouped by day, with their AI-written titles; settings (default chat and workflow provider, kept in the browser) and light/dark theme |
+| Catalog | `/workflows` | Workflows with their runs. **Add workflow**, edit and delete open the editor in place (see [The workflow editor](#the-workflow-editor)) |
+| New run | `/workflows/:id/run` | Run form: brief, workspace folder, GitHub repository and pull requests, Jira project and issues, as the workflow needs. Generated from the workflow's `inputs` later |
+| Chat | `/chats/:id` | Conversation; Enter sends, Stop cancels the reply in progress. The reply streams in over SSE |
+| Run | `/runs/:id` | Steps (parallel groups, nested workflows), attempts and logs, live output over SSE, time estimates; Cancel / Retry / Retry step / Continue / Download Markdown. Approve later |
 
 How it is served and built:
 
@@ -214,10 +249,10 @@ How it is served and built:
 - **Building.** `make build` runs `npm ci && npm run build` in `web/`, then `go build`. `web/dist` is not committed, only `web/dist/.gitkeep`, so a plain `go build` still works; the server then answers UI paths with "UI not built, run `make web-build`".
 - **Development.** `make web-dev` starts Vite on port 5173 with hot reload. Vite forwards `/api` (including the SSE stream) to the Go server on port 7340, with `changeOrigin` on so Go's host check passes.
 - **Libraries.** Kept small on purpose:
-  - Vue Router for screens. No state library: each screen loads its data from the API, and the run screen keeps the SSE state.
+  - Vue Router for screens. No state library: each screen loads its data from the API and follows SSE; small shared stores (`web/src/stores`) keep the sidebar lists and settings.
   - [Pico CSS](https://picocss.com) (about 10 KB) styles plain HTML forms, tables and buttons, plus a little scoped CSS per component. No component library.
-  - CodeMirror 6 with YAML support for the editor, loaded only on the editor screen *(planned)*.
-- **Security.** The Content-Security-Policy is `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`: no inline scripts and no third-party hosts. `data:` images are allowed because Pico CSS draws its spinner and form icons as inline SVG. Go's cross-origin protection and host check stay on all `/api` routes. Requests that change state are `POST` with a JSON body.
+  - The editor is a form, not a code editor, with a read-only **View YAML** preview; no CodeMirror.
+- **Security.** The Content-Security-Policy is `default-src 'self'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`: no inline scripts, and scripts, styles and API calls only from the app itself. Images and media may come from other hosts so rendered AI answers can show them; `data:` is also needed for Pico CSS's inline SVG icons. Go's cross-origin protection and host check stay on all `/api` routes. Requests that change state are `POST` with a JSON body.
 
 ## HTTP API
 
@@ -226,12 +261,19 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/info` | App mode and chat providers: `{live, providers}` |
-| `GET` | `/api/workflows` | Catalog: id, version, steps; name, description and mode later |
-| `GET` | `/api/workflows/{id}` | One workflow; `inputs` for the form in phase 1 |
-| `POST` | `/api/workflows` | Create a workflow (phase 3, *planned*) |
-| `PUT` | `/api/workflows/{id}` | Save a new version (phase 3, *planned*) |
-| `POST` | `/api/workflows/validate` | Check a spec without saving it (phase 3, *planned*) |
-| `GET` | `/api/runs` | Run history, newest first |
+| `GET` | `/api/workflows` | Catalog: id, version, retries, steps, and `runSteps` (with Run workflow steps expanded); name, description and mode later |
+| `GET` | `/api/workflows/{id}` | One workflow, same shape; `inputs` for the form later |
+| `POST` | `/api/workflows` | Create a workflow from `{yaml}` → `201` with the workflow; validated like a run start |
+| `GET` | `/api/workflows/{id}/definition` | The editor's view: `{id, yaml, retries, steps}` with prompts |
+| `PUT` | `/api/workflows/{id}/definition` | Save `{yaml}`; the ID cannot change. Bundled workflows are saved as your own copy |
+| `DELETE` | `/api/workflows/{id}` | Delete a workflow you created → `204`; bundled IDs (even edited) and workflows another one runs are refused |
+| `POST` | `/api/workflows/draft` | AI drafting: `{description, provider, currentYaml?, chatId?}` → a draft `{id, yaml, retries, steps, chatId}`; nothing is saved |
+| `GET` | `/api/workflows/{id}/estimates` | Usual step durations from earlier runs: `{steps: {<step>: {ms, samples}}}` |
+| `GET` | `/api/skills`, `/api/scripts` | The library's skills or scripts: `[{name, description, content}]` |
+| `PUT` | `/api/skills/{name}`, `/api/scripts/{name}` | Create or replace one → the saved item; `400` with the reason when invalid |
+| `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
+| `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
+| `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
 | `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
@@ -240,41 +282,40 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `GET` | `/api/github/pulls?repo=` | Open pull requests of `owner/repo`, for the number suggestions |
 | `GET` | `/api/jira/account` | The Jira user the credentials belong to, and the site; `503` when Jira is not connected |
 | `GET` | `/api/jira/projects` | Projects that user can see, sorted by key |
-| `GET` | `/api/runs/{id}` | Full run: state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
-| `GET` | `/api/runs/{id}/events` | SSE stream of run changes *(planned)* |
+| `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
+| `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)) |
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
-| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again |
-| `POST` | `/api/runs/{id}/continue` | Finish stopped steps from their partial output → `204`. `?step=<id>` continues one step; other unfinished steps start over |
+| `POST` | `/api/runs/{id}/pause` | Pause the active run: stop its steps, keep it resumable → `204` |
+| `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
+| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again. `?step=<id>` retries only that step and the steps that need it |
+| `POST` | `/api/runs/{id}/continue` | Finish stopped steps → `204`: an agent step resumes its CLI session; a step without one continues from its partial output. `?step=<id>` continues one step; other unfinished steps start over |
 | `POST` | `/api/runs/{id}/approve` | Continue a run waiting for approval (phase 5, *planned*) |
 | `GET` | `/api/runs/{id}/export` | Download the result as Markdown |
 | `GET` | `/api/chats` | Chats, most recently active first |
 | `POST` | `/api/chats` | Start a chat: `{provider, content}` → `201 {id}` |
-| `GET` | `/api/chats/{id}` | Chat with its messages and `pending` |
+| `GET` | `/api/chats/{id}` | Chat with its title, messages and `pending` |
+| `GET` | `/api/chats/{id}/events` | SSE stream of chat changes and reply text |
 | `POST` | `/api/chats/{id}/messages` | Send `{content}` → `202`; the reply is generated in the background, `409` while one is pending |
 | `POST` | `/api/chats/{id}/cancel` | Stop the reply in progress → `204` |
 | `GET` | `/api/providers` | Installed providers and sign-in status *(planned)* |
 
-## Live updates (SSE) *(planned)*
+## Live updates (SSE)
 
-The run page receives changes from the server through Server-Sent Events. Today the run page polls `GET /api/runs/{id}` every 1.5 seconds while the run is active; SSE replaces that. The Vue run screen opens one `EventSource` and updates only the parts of the page that changed.
+The run and chat pages receive changes through Server-Sent Events: `GET /api/runs/{id}/events` and `GET /api/chats/{id}/events`. Each page opens one `EventSource`.
 
 | Event | Sent when | Data |
 |---|---|---|
-| `snapshot` | The stream opens or reconnects | Full run: state, attempts, decisions |
-| `decision` | The orchestrator picks the next action | Action, agent, reason |
-| `attempt` | A step starts, succeeds or fails | Step, state, output or error |
-| `state` | The run finishes, fails, is canceled or waits for approval | New state |
+| `snapshot` | The stream opens or reconnects, and after every saved change | The same JSON as `GET /api/runs/{id}` or `GET /api/chats/{id}` |
+| `text` | An agent or chat reply generates text | `{text}`; for runs also `attempt`, the index of the running attempt, because parallel steps stream at once |
 
 Rules:
 
-- **Save first, then publish.** `RunService` publishes to an in-process event bus after each successful save. The SSE handler subscribes to one run. Only one app instance uses a database schema (advisory lock), so the bus does not need to cross processes. With several instances, it would move to Postgres `LISTEN/NOTIFY`.
-- **Reconnects.** Each event carries an `id:`. When the browser reconnects, `EventSource` sends `Last-Event-ID`, and the server answers with a fresh `snapshot`, so missed events never matter.
-- **Long-lived connections.** The SSE handler clears the server's 30-second write deadline with `http.ResponseController`, flushes after every event, and sends a `: ping` comment every 15 seconds. It closes the stream when the run reaches a final state or the server shuts down, so shutdown is not held up.
-- **Slow clients.** Each subscriber has a small buffer. If it fills, that subscriber is dropped and the browser reconnects to get a new `snapshot`. A slow tab never blocks a run.
-- **Actions stay plain HTTP.** Start, Cancel, Retry and Approve are normal `POST` requests. SSE only carries data from the server to the browser.
+- **Save first, then publish.** Services publish to an in-process feed after each successful save, and the SSE handler subscribes to one run or chat. Only one app instance uses a database schema (advisory lock), so the feed does not need to cross processes. With several instances it would move to Postgres `LISTEN/NOTIFY`.
+- **Reconnects.** `EventSource` reconnects on its own and gets a fresh `snapshot`, so missed events never matter. If the stream fails, the page falls back to polling the GET endpoint every second while the run or reply is active.
+- **Long-lived connections.** Each write has its own 30-second deadline instead of the server's, and a `: ping` comment every 15 seconds keeps idle streams open and notices dead clients. Streams end when the client leaves or the server shuts down.
+- **Actions stay plain HTTP.** Start, Cancel, Retry and Continue are normal `POST` requests. SSE only carries data from the server to the browser.
 - **Security.** The stream uses the same host check as the rest of `/api`, and the CSP allows it through `connect-src 'self'`.
-
-Later, agents can stream their text as it is generated, through an `output` event: `claude` and `agy` both have `stream-json` output modes.
+- *(Planned)* With the orchestrator, its decisions arrive in the same snapshots.
 
 ## The orchestrator agent *(planned)*
 
@@ -317,7 +358,21 @@ Sequential mode stays the default. It is cheaper and predictable, and an orchest
 
 ## Configuring a workflow
 
-Workflows are stored in Postgres and edited in the UI *(planned)*. YAML files in `workflows/` are imported as starting templates, which keeps them easy to review in git.
+Workflows are YAML files, which keeps them easy to review in git.
+
+- **Bundled** workflows are the `*.yaml` files in `workflows/`, embedded in the binary (or read from disk with `-workflows <dir>` / `make run-dev`). They are read-only.
+- **Yours**: creating or editing a workflow in the UI writes a YAML file to `$UserConfigDir/ai-workflow-runner/workflow-edits/` (macOS: `~/Library/Application Support/ai-workflow-runner/workflow-edits/`), or to `<dir>/.edits/` with `-workflows <dir>`. A file there overrides a bundled workflow with the same ID, so editing a bundled workflow saves your own copy. Only workflows you created can be deleted; a bundled ID, edited or not, cannot.
+- Every save is validated like a run start: unknown providers, bad `needs`, references to steps that are not needed, invalid timeouts, retries, models or efforts are refused with the reason.
+- Storing workflows in Postgres with versions is planned (roadmap phase 2).
+
+### The workflow editor
+
+**Workflows → Add workflow**, or **Edit** on a workflow, opens the editor:
+
+- **Master-detail.** The step list is on the left; the selected step's form is on the right: provider (or GitHub / Jira action, or Run workflow), prompt, and *Advanced options*: model, effort, response structure, timeout, retries. The workflow's default **Retries** sits next to its ID.
+- **Layout.** Drag a step to reorder it, or onto another step to run them in parallel. *Add parallel agent* and *Add step after group* build the same `needs` from buttons.
+- **AI chat.** Describe the workflow (or a change) and pick a provider; the AI drafts the YAML from the current form (`POST /api/workflows/draft`) and you review it before saving. It knows the saved workflows and uses `uses:` to reuse one.
+- **View YAML** shows exactly what will be saved.
 
 ### Today: sequential steps
 
@@ -364,8 +419,83 @@ steps:
 
 - **Omitting `needs`** means "after the step listed before me", so existing workflows stay sequential. `needs: []` starts the step when the run starts.
 - **Checked before a run starts.** `needs` may only name steps listed earlier, which rules out cycles. `{{ steps.<id>.output }}` may only name a step the step needs, directly or through other steps.
-- **Failures.** When an agent fails, agents that do not depend on it keep running. Steps that need it are shown as blocked and the run fails once nothing else can run. **Retry** reuses every successful output and runs only the unfinished steps. **Continue** can target one agent's partial output. **Cancel run** stops every running agent.
+- **Failures.** When an agent fails, agents that do not depend on it keep running. Steps that need it are shown as blocked and the run fails once nothing else can run. **Retry** reuses every successful output and runs only the unfinished steps. **Continue** can target one agent's partial output. **Cancel run** stops every running agent. **Pause** stops them too, but keeps the run resumable: the run shows as *paused*, every stopped step keeps its files and CLI session, and **Resume** picks each one up from its session, then runs the rest. A canceled run is final: it offers no Retry or Continue. Stopping the server leaves a run *interrupted*, which Continue and Retry pick up like a paused one.
 - **Editor.** *Add parallel agent* adds a sibling with the same prerequisites. *Add step after group* adds a step that needs every agent in the group. The workflow assistant can also lay out parallel agents from a request like "have two agents answer independently, then combine their answers".
+
+### Model, effort and retries
+
+```yaml
+version: 1
+id: feature-loop
+retries: 2                       # every step retries up to 2 times when it fails
+steps:
+  - id: plan
+    provider: claude
+    model: claude-opus-5-5       # optional: the CLI's default when omitted
+    effort: high                 # optional: none, minimal, low, medium, high, xhigh, max
+    prompt: "Plan: {{ input.brief }}"
+  - id: frontend
+    provider: antigravity
+    model: gemini-4-neon-medium
+    effort: low
+    retries: 3                   # this step's own retries
+    timeout: 15m
+    prompt: "Build the UI for: {{ steps.plan.output }}"
+  - id: open_pr
+    provider: github
+    action: create_pull_request
+    retries: 0                   # never retried automatically
+    title: "{{ input.brief }}"
+    head: ai/feature
+```
+
+- **`model` / `effort`** apply to agent steps only. They are passed as `--model` / `--effort` to `claude` and `agy`, and as `--model` / `-c model_reasoning_effort=…` to `codex`. Each CLI decides which values it accepts (`agy models` lists Antigravity's). The step's log shows them: `Step "plan" started (provider=claude, model=claude-opus-5-5, effort=high, …)`. Without them the CLI's own default is used.
+- **`retries`** (0–5) on the workflow applies to every step that has none; on a step it overrides the workflow, and `0` turns retrying off. A failed step runs again after 10 s, then 30 s, then 60 s for each further retry, starting over rather than continuing partial output. Each try is its own attempt on the run page, and the failed one logs `Retrying automatically in 10s (retry 1 of 2)`. The run fails only when the retries run out. Cancel stops a pending retry.
+- In a workflow run by a **Run workflow** step, a step without retries uses the Run workflow step's `retries`, else its own workflow's, else the parent's.
+- GitHub and Jira writes are safe to retry: they reuse the issue, pull request or comment an earlier try created.
+- The **Retry** button on a failed run still works as before: it reruns the unfinished steps, with their automatic retries.
+- **Continue** on a stopped agent step resumes the step's own CLI session, with everything it already read, wrote and ran, in the same folder, instead of starting over: `claude --resume <id>`, `codex exec resume <id>`, `agy --conversation <id>`. Each CLI keeps its sessions for this (Claude in `~/.claude/projects/`, Codex in `~/.codex/sessions/`, Antigravity in `~/.gemini/antigravity-cli/conversations/`), and each step logs its session ID. A step without a session (an older run) continues from its partial output as before.
+- **Steps that report a failure fail.** When an agent's reply starts with a status line such as `STATUS: BLOCKED` or `RETRY_STATUS: FAILED` (any `…STATUS:` in capitals followed by `BLOCKED` or `FAILED`, within its first 20 lines), the step fails with that reason instead of passing an empty result on, so automatic retries, Retry and Continue apply. Ask for such a line in prompts that can get stuck.
+- **Automatic retries of an agent step resume its session** rather than starting over, so a step that timed out after 55 minutes does not redo those 55 minutes.
+- **Agent work is never deleted.** With full access, even a CLI call without any workspace (a chat, a title) works in a kept folder under `~/ai-workflow-runner/scratch/`.
+- **Retry step** on a failed, canceled or interrupted step reruns only that step from scratch, then the steps that need it; other failed branches stay as they are, and steps that succeeded keep their output. On a step that succeeded, the button reads **Rerun from here** and reruns it together with every step after it that needs it, replacing their results. It shows when the step's own prerequisites have succeeded (`POST /api/runs/{id}/retry?step=<id>`). While parallel steps are still running, a failed step can already be retried: it starts over and joins them, instead of waiting for the run to stop.
+- In the editor: **Retries** next to the workflow ID, and **Model**, **Effort** and **Retries** under a step's *Advanced options*.
+
+### Skills and scripts (Library)
+
+The **Library** page (sidebar) holds your own **skills** and **scripts**, and any agent step can use them. In the editor, tick them under a step's *Advanced options*. In YAML:
+
+```yaml
+  - id: build
+    provider: claude
+    skills: [go-conventions, pr-checklist]   # instructions the agent follows
+    scripts: [run-tests, lint]               # commands the agent may run
+    prompt: "Implement: {{ input.brief }}"
+```
+
+- **Skills** are Markdown instructions with a one-line description, in Claude's skill format. **Claude** loads them as real skills: each step gets a plugin passed with `--plugin-dir`, and the prompt tells Claude to invoke `/runfoundry:<skill>`. In read-only mode Claude also gets its `Skill` tool. **Codex** and **Antigravity** get the skill text in their prompt.
+- **Scripts** are written to a folder of their own, made executable (`sh` when there is no `#!` line), and listed in the prompt with their paths and descriptions. Claude and Antigravity also get the folder through `--add-dir`. Agents can only run commands with full access (`make run-live`).
+- Nothing is written into the run folder, so agents never commit the tools. The tools folder is `~/ai-workflow-runner/tools/<run>/<step>/` in live mode, or under the system temp folder otherwise. It is rewritten on each attempt at the same path, so a resumed session still finds it. The step's log shows what it got, for example `Library: skills go-conventions (as Claude skills); scripts run-tests in …`.
+- **Storage** is plain files in `$UserConfigDir/runfoundry/library/` (macOS: `~/Library/Application Support/runfoundry/library/`): `skills/<name>/SKILL.md` and `scripts/<name>.yaml`. A skill folder copied from `~/.claude/skills/` works as is.
+- **Checks.** Names are lowercase letters, digits and dashes. Saving or starting a workflow that names a missing skill or script fails with its name, and only agent steps may list them. Steps read the library when they run, so an edit applies to later steps, including retries.
+
+### Titles in the history
+
+Chats and runs name themselves in the sidebar.
+
+- A chat starts with the beginning of its first message as its title; a run starts with the beginning of its brief. Runs used to show only the workflow ID.
+- In live mode (`-live`), a short AI-written title (3–6 words, in the language of the text) replaces it a few seconds later: for a chat after its first reply, for a run as soon as it starts. Later messages don't rename a chat.
+- Titles come from the fastest configured provider with a cheap model: Claude `haiku` at low effort, else Codex at low effort, else Antigravity `gemini-4-neon-low`. Each takes about 2–3 seconds and runs in the background, so it never delays a reply or a step. If it fails, the first title stays.
+- Demo mode keeps the first-message or brief title.
+
+### Time estimates
+
+The run page estimates how long steps take, from earlier runs of the same workflow:
+
+- A step that hasn't started shows `~2m 10s`: the median duration of its last 10 succeeded attempts. A median ignores the odd slow run. Hover to see how many runs it comes from.
+- A running step shows `1m 05s / ~2m 10s` and a thin progress bar, which turns amber once the step takes 1.5× longer than usual.
+- The run header shows the time left, such as `~3m 20s left`: the longest chain of unfinished steps through their `needs`, so parallel steps count once. It shows `≥` when some steps have no history yet.
+- Steps match by ID, so renaming a step starts its history over. Failed and canceled attempts don't count. `GET /api/workflows/{id}/estimates` returns the numbers.
 
 ### Workspace folder
 
@@ -375,6 +505,22 @@ A run can use a local folder as its **workspace**, chosen with **Choose folder�
 - The path is stored with the run and shown on the run page. Retry and Continue reuse it.
 - If the folder is moved or deleted, Retry and Continue refuse with the saved path instead of running somewhere else. A step that is about to start when the folder disappears fails with the same message.
 - Without a workspace, each step runs in its own temporary folder, which is deleted afterwards. A workspace is never deleted.
+- **In live mode**, a run that has AI steps but no workspace gets a **run folder** instead: `~/ai-workflow-runner/runs/<run-id>`. If the run has a GitHub repository, the folder is a clone of it (`gh repo clone`, empty repositories too), so agents can commit and push. Every step of the run shares the folder, it is kept afterwards, and the run page shows it as the run's workspace. A failed step's work is therefore never lost: **Retry**, **Retry step** and **Continue** pick up the same folder. An older run without a folder gets one the next time it is retried or continued. Delete run folders you no longer need yourself.
+
+#### Full access (agents can write and run commands)
+
+`make run-live` (and **Server (live)** in VS Code) starts the app with `-live -full-access`, so agents can change code: edit files, run `git`, tests and package managers, and push. Use `make run-live-readonly` for the read-only sandbox. With full access every provider runs without its sandbox or permission checks:
+
+| Provider | Default | With `-full-access` |
+| --- | --- | --- |
+| Claude | no tools, or `Read,Glob,Grep` in a workspace | all tools, `--dangerously-skip-permissions` |
+| Codex | `--sandbox read-only` | `--dangerously-bypass-approvals-and-sandbox` |
+| Antigravity | `--sandbox` | `--dangerously-skip-permissions`, no sandbox |
+
+- It applies to **every** run and chat until the app restarts. Agents act as your user account: they can change or delete any file you can, use the network, and use your signed-in `git`/`gh`.
+- Choose the repository as the workspace; without one, steps work in a temporary folder that is deleted afterwards, so their changes are lost.
+- Only run workflows you wrote or have read. Prompt text from pull requests, Jira issues or files can steer an agent that has full access.
+- `-full-access` requires `-live` (or `-provider`).
 
 ### GitHub steps
 
@@ -499,7 +645,7 @@ steps:
 - On the run page, a Run workflow step is a card with **N steps of <workflow>**, which expands to the child's steps; it opens on its own while they run or after one fails.
 - The editor's AI chat knows the saved workflows and uses `uses` when asked to reuse one.
 
-
+### Inputs, modes and agents *(planned)*
 
 ```yaml
 version: 2
@@ -586,7 +732,7 @@ erDiagram
     }
 ```
 
-`runs`, `attempts` and `chats` (`id, provider, title, created, updated, data`; messages in `data`) exist today. `workflows`, `workflow_versions` and `plan_decisions` are planned. Moving `state` and `inputs` out of the `data` JSON into their own columns makes filtering the history list cheap.
+`runs` (`id, created, data`; the run snapshot, including its title, in `data`), `attempts` (`run_id, sequence, data`) and `chats` (`id, provider, title, created, updated, data`; messages in `data`) exist today. Workflows are YAML files for now; `workflows`, `workflow_versions` and `plan_decisions` are planned. Moving `state` and `inputs` out of the `data` JSON into their own columns makes filtering the history list cheap.
 
 ## Code layout
 
@@ -595,19 +741,24 @@ cmd/server/                 entry point, flags → config → application
 config/                     command-line flags
 internal/application/       composition root: wires adapters to services
 internal/domain/
-  entity/                   Definition, Run, Attempt, Workflow, Pipeline (plan)
-  ports/                    Provider, RunRepository, RunService, WorkflowService, StateryService
-  services/                 RunService + Runner (today); WorkflowService, orchestrator (stubs)
+  entity/                   Definition, Step, Run, Attempt, Chat, Estimate, GitHub and Jira inputs; Workflow, Pipeline (orchestrator stubs)
+  ports/                    Provider (+ workspace and model context), repositories, RunService, ChatService, WorkflowService, GitHub, Jira, StateryService (stub)
+  services/                 RunService (runs, retries, estimates, titles), compose (Run workflow steps), GitHub and
+                            Jira steps, ChatService, WorkflowService, Runner, Titler, workspace checks; strategy (orchestrator stub)
 internal/adapters/
-  http/                     server, JSON API handlers, SSE, static file serving
-  aiprovider/               CLI providers, demo provider, availability checks
-  database/provider/        Postgres connection, schema, single-instance lock
-  repository/               Postgres repositories
-  yaml/                     workflow file loader
+  http/                     server; handler/: JSON API, SSE, folders, GitHub, Jira, workflow drafting, static files
+  aiprovider/               CLI providers (sandbox, full access, model flags), demo provider, availability checks
+  github/                   gh CLI client and its dry-run wrapper
+  jira/                     Jira REST client and its dry-run wrapper
+  database/                 models (stored JSON format), provider (connection, schema, single-instance lock)
+  repository/               Postgres repositories for runs and chats
+  yaml/                     workflow files: strict loader, saving your edits
 web/                        Vue 3 + Vite app
-  src/views/                catalog, new run, run screens (editor planned)
-  src/components/           step list, state badge (input fields, decision timeline planned)
-  src/api/                  typed API client (EventSource wrapper planned)
+  src/views/                chats (home), chat, catalog with the editor, new run, run
+  src/components/           step list, workflow editor, workspace / GitHub / Jira pickers, chat composer, settings
+  src/stores/               sidebar chats and runs, settings
+  src/lib/                  parallel step grouping
+  src/api/                  typed API client with an EventSource wrapper
   dist/                     build output, embedded into the binary (only .gitkeep committed)
   embed.go                  go:embed of dist
 workflows/                  bundled workflow YAML files (embedded)
@@ -621,11 +772,13 @@ Today's stubs map to the plan as follows: `StateryService.Plan/Execute` becomes 
 | Phase | Scope | Done when |
 |---|---|---|
 | 0 — Vue + JSON API ✅ | `web/` Vite app embedded in the binary, `/api` endpoints for today's features, Makefile targets, HTML templates removed | Today's flow (start, follow, cancel, retry, export) works in the Vue app from one binary |
-| 1 — Catalog, forms and live runs | `inputs:` in YAML, catalog page, form generated from inputs, `{{ input.<name> }}` in prompts, run events + SSE run page, several runs at once with a queue and provider limits | A workflow with 3 input types starts from its generated form, its run page updates without reloading, and 5 started runs execute 3 at a time with the rest queued |
+| 1 — Catalog, forms and live runs | Catalog page ✅, SSE run and chat pages ✅; `inputs:` in YAML, form generated from inputs, `{{ input.<name> }}` in prompts, several runs at once with a queue and provider limits | A workflow with 3 input types starts from its generated form, its run page updates without reloading, and 5 started runs execute 3 at a time with the rest queued |
 | 2 — Workflows in Postgres | `workflows` + `workflow_versions` tables, YAML import, runs pin a version | Editing a workflow creates version N+1, and old runs still show version N |
-| 3 — Workflow editor | YAML editor (CodeMirror) with server-side validation and line-level errors, create, version and archive workflows | A new workflow is created without touching files |
+| 3 — Workflow editor | Form editor with drag-and-drop layout, AI drafting chat and server-side validation ✅; versions and archive (with phase 2) | A new workflow is created without touching files ✅ |
 | 4 — Orchestrator | `mode: orchestrated`, decision schema, validation and repair, budgets, `plan_decisions` log, resume after restart | Orchestrated boxing lesson finishes, and a forced bad decision is rejected and repaired |
 | 5 — Checkpoints and parallel | `approval: true` pauses; parallel agent calls ✅ (`needs`) | A run waits for approval, then continues; two independent agents run at once ✅ |
+
+Built outside these phases: workflows that run other workflows (`uses:`), GitHub and Jira steps, the workspace folder and full access, per-step model and effort, automatic retries and **Retry step**, AI-written titles, time estimates. The workflow marketplace is designed in [docs/workflow-marketplace-plan.md](docs/workflow-marketplace-plan.md).
 
 ## Decisions
 
@@ -634,5 +787,6 @@ Today's stubs map to the plan as follows: `StateryService.Plan/Execute` becomes 
 | 1 | Who uses it | One local user, no login | It runs on the user's own Mac with the user's own CLI sign-ins |
 | 2 | Orchestrator | Own engine on Postgres, orchestrator agent on the signed-in `claude` CLI, provider configurable per workflow | No API key, no extra servers. Temporal is not used (see [the orchestrator agent](#the-orchestrator-agent-planned)) |
 | 3 | Several runs at once | Yes: `-max-runs 3`, `-provider-limit 2`, extra runs are queued | See [Running several runs at once](#running-several-runs-at-once-planned) |
-| 4 | Workflow editor | YAML editor with validation. No visual builder planned | Fast to build, and YAML stays easy to review in git |
-| 5 | Web UI | Vue 3 + Vite + TypeScript, Vue Router, Pico CSS, CodeMirror only on the editor screen, embedded in the Go binary | Small download and few dependencies |
+| 4 | Workflow editor | A form editor with drag-and-drop layout and an AI drafting chat that writes YAML; workflows stay YAML files | Easier than hand-writing YAML, and the files stay easy to review in git |
+| 5 | Web UI | Vue 3 + Vite + TypeScript, Vue Router, Pico CSS, embedded in the Go binary | Small download and few dependencies |
+| 6 | Agent permissions | Read-only by default; `-full-access` turns off every CLI's sandbox and permission checks for the whole app | Coding workflows need to edit and run commands; asking per command would stall unattended runs, and only Claude can ask at all |

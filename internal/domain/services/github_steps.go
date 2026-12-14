@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 const (

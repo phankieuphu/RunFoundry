@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 const (
@@ -120,6 +120,14 @@ func (c CLI) PullRequests(ctx context.Context, repo string) ([]entity.PullReques
 		pulls[i] = entity.PullRequestSummary{Number: pr.Number, Title: pr.Title, Author: pr.Author.Login, Draft: pr.IsDraft, Updated: pr.UpdatedAt}
 	}
 	return pulls, nil
+}
+
+func (c CLI) Clone(ctx context.Context, repo, dir string) error {
+	if !entity.ValidGitHubRepo(repo) {
+		return fmt.Errorf("%w: invalid repository %q", entity.ErrInvalid, repo)
+	}
+	_, err := c.run(ctx, maxJSONBytes, "repo", "clone", repo, dir, "--", "--quiet")
+	return err
 }
 
 func (c CLI) ReadPullRequest(ctx context.Context, repo string, number int) (string, error) {

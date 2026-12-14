@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // maxRequestBytes bounds a JSON request body: a brief plus some envelope.
@@ -25,6 +25,14 @@ type stepJSON struct {
 	ID       string `json:"id"`
 	Provider string `json:"provider"`
 	Timeout  string `json:"timeout,omitempty"`
+	// Retries is the step's own automatic retries; omitted uses the workflow's.
+	Retries *int `json:"retries,omitempty"`
+	// Model and Effort are an agent step's AI model and reasoning effort.
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+	// Skills and Scripts name the library items an agent step uses.
+	Skills  []string `json:"skills,omitempty"`
+	Scripts []string `json:"scripts,omitempty"`
 	// The GitHub fields describe a GitHub step (provider "github") and are
 	// omitted for agent steps. read_pull_request with number 0 asks for one
 	// at run start.
@@ -57,6 +65,7 @@ type stepJSON struct {
 type workflowJSON struct {
 	ID      string     `json:"id"`
 	Version int        `json:"version"`
+	Retries int        `json:"retries,omitempty"`
 	Steps   []stepJSON `json:"steps"`
 	// RunSteps are the steps a run executes, with each Run workflow step
 	// replaced by the workflow it runs; omitted when that changes nothing.
@@ -65,6 +74,7 @@ type workflowJSON struct {
 
 type runSummaryJSON struct {
 	ID       string    `json:"id"`
+	Title    string    `json:"title,omitempty"`
 	Workflow string    `json:"workflow"`
 	State    string    `json:"state"`
 	Created  time.Time `json:"created"`
@@ -105,6 +115,9 @@ type runJSON struct {
 	Blocked []string `json:"blocked"`
 	// Continuable lists steps whose partial output Continue can pick up.
 	Continuable []string `json:"continuable"`
+	// Stale lists steps that succeeded on work that has since run again;
+	// they run again on Retry or Continue.
+	Stale []string `json:"stale"`
 }
 
 type startRequest struct {
@@ -197,8 +210,30 @@ func (h *handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *handler) pauseRun(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.Pause(r.PathValue("id")); err != nil {
+		actionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *handler) resumeRun(w http.ResponseWriter, r *http.Request) {
+	if err := h.service.Resume(r.PathValue("id")); err != nil {
+		actionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
-	if err := h.service.Retry(r.PathValue("id")); err != nil {
+	// ?step= retries that one step and the steps that need it; without it,
+	// every unfinished step.
+	retry := h.service.Retry
+	if step := r.URL.Query().Get("step"); step != "" {
+		retry = func(id string) error { return h.service.RetryStep(id, step) }
+	}
+	if err := retry(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
 	}
@@ -224,7 +259,7 @@ func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) toWorkflowJSON(definition entity.Definition) workflowJSON {
-	result := workflowJSON{ID: definition.ID, Version: definition.Version, Steps: toStepsJSON(definition)}
+	result := workflowJSON{ID: definition.ID, Version: definition.Version, Retries: definition.Retries, Steps: toStepsJSON(definition)}
 	if definition.UsesWorkflows() {
 		// A workflow that cannot expand still lists; starting it reports why.
 		if expanded, err := h.service.Expand(definition); err == nil {
@@ -239,6 +274,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 	for i, step := range definition.Steps {
 		result[i] = stepJSON{
 			ID: step.ID, Provider: step.Provider, Timeout: step.Timeout, Needs: definition.Prerequisites(i),
+			Retries: step.Retries, Model: step.Model, Effort: step.Effort, Skills: step.Skills, Scripts: step.Scripts,
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
@@ -249,7 +285,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 }
 
 func toRunSummaryJSON(run entity.Run) runSummaryJSON {
-	return runSummaryJSON{ID: run.ID, Workflow: run.Definition.ID, State: string(run.State), Created: run.Created}
+	return runSummaryJSON{ID: run.ID, Title: run.Title, Workflow: run.Definition.ID, State: string(run.State), Created: run.Created}
 }
 
 func toRunJSON(run entity.Run) runJSON {
@@ -291,8 +327,14 @@ func toRunJSON(run entity.Run) runJSON {
 			blocked = append(blocked, run.Definition.Steps[i].ID)
 		}
 	}
+	stale := []string{}
+	for i, isStale := range run.Stale() {
+		if isStale {
+			stale = append(stale, run.Definition.Steps[i].ID)
+		}
+	}
 	continuable := []string{}
-	if run.State == entity.Failed || run.State == entity.Interrupted {
+	if run.State == entity.Failed || run.State == entity.Interrupted || run.State == entity.Paused {
 		partials := run.ContinuablePartials()
 		for i, step := range run.Definition.Steps {
 			if _, ok := partials[i]; ok {
@@ -312,6 +354,7 @@ func toRunJSON(run entity.Run) runJSON {
 		Attempts:       attempts,
 		Blocked:        blocked,
 		Continuable:    continuable,
+		Stale:          stale,
 	}
 }
 
@@ -351,7 +394,8 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 func actionError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, entity.ErrNotFound), errors.Is(err, entity.ErrChatNotFound), errors.Is(err, entity.ErrWorkflowNotFound):
+	case errors.Is(err, entity.ErrNotFound), errors.Is(err, entity.ErrChatNotFound), errors.Is(err, entity.ErrWorkflowNotFound),
+		errors.Is(err, entity.ErrLibraryNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, entity.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())

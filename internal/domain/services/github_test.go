@@ -4,18 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 var _ ports.GitHub = (*fakeGitHub)(nil)
 
 // fakeGitHub records reads and writes, and fails them on demand.
 type fakeGitHub struct {
+	clones  []string
 	mu      sync.Mutex
 	reads   []string
 	fail    int // fail this many reads first
@@ -90,6 +93,17 @@ func (f *fakeGitHub) Repositories(context.Context, string) ([]entity.Repository,
 }
 func (f *fakeGitHub) PullRequests(context.Context, string) ([]entity.PullRequestSummary, error) {
 	return nil, nil
+}
+
+// Clone makes dir with a README, as a clone of an empty-ish repository would.
+func (f *fakeGitHub) Clone(_ context.Context, repo, dir string) error {
+	f.mu.Lock()
+	f.clones = append(f.clones, repo+" "+dir)
+	f.mu.Unlock()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "README.md"), []byte("# "+repo+"\n"), 0o644)
 }
 
 func (f *fakeGitHub) ReadPullRequest(_ context.Context, repo string, number int) (string, error) {

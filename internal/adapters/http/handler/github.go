@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // The GitHub endpoints serve the workspace picker. They use the signed-in gh

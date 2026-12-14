@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
-	"ai-workflow-runner/internal/adapters/database/models"
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/adapters/database/models"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 type RunRepository struct {
@@ -114,6 +115,42 @@ func (r *RunRepository) List() ([]entity.Run, error) {
 	return runs, rows.Err()
 }
 
+// StepDurations implements ports.RunRepository. Attempt i belongs to step i
+// of the run's own definition, so durations follow the step IDs a run had.
+func (r *RunRepository) StepDurations(workflow string, perStep int) (map[string][]time.Duration, error) {
+	rows, err := r.db.Query(`
+        SELECT step_id, ms FROM (
+            SELECT s.step->>'ID' AS step_id,
+                EXTRACT(EPOCH FROM ((a.data->>'FinishedAt')::timestamptz - (a.data->>'StartedAt')::timestamptz)) * 1000 AS ms,
+                row_number() OVER (PARTITION BY s.step->>'ID' ORDER BY (a.data->>'StartedAt')::timestamptz DESC) AS n
+            FROM attempts a
+            JOIN runs r ON r.id = a.run_id
+            CROSS JOIN LATERAL jsonb_array_elements(r.data->'Definition'->'Steps') WITH ORDINALITY AS s(step, ord)
+            WHERE r.data->'Definition'->>'ID' = $1
+                AND a.data->>'State' = $2
+                AND s.ord - 1 = (a.data->>'Step')::int
+                AND a.data->>'StartedAt' > '2000' AND a.data->>'FinishedAt' > '2000'
+        ) d
+        WHERE n <= $3
+        ORDER BY step_id, n`, workflow, string(entity.Succeeded), perStep)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	durations := make(map[string][]time.Duration)
+	for rows.Next() {
+		var step string
+		var ms float64
+		if err := rows.Scan(&step, &ms); err != nil {
+			return nil, err
+		}
+		if ms >= 0 {
+			durations[step] = append(durations[step], time.Duration(ms*float64(time.Millisecond)))
+		}
+	}
+	return durations, rows.Err()
+}
+
 func scanJSON(row interface{ Scan(...any) error }, value any) error {
 	var data []byte
 	if err := row.Scan(&data); err != nil {
@@ -129,7 +166,8 @@ func toRunModel(run entity.Run) models.Run {
 	}
 	return models.Run{
 		ID:           run.ID,
-		Definition:   models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Steps: steps},
+		Title:        run.Title,
+		Definition:   models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
 		Brief:        run.Brief,
 		Workspace:    run.Workspace,
 		GitHubRepo:   run.GitHubRepo,
@@ -148,7 +186,8 @@ func toRunDomain(model models.Run) entity.Run {
 	}
 	return entity.Run{
 		ID:           model.ID,
-		Definition:   entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Steps: steps},
+		Title:        model.Title,
+		Definition:   entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
 		Brief:        model.Brief,
 		Workspace:    model.Workspace,
 		GitHubRepo:   model.GitHubRepo,
@@ -173,6 +212,7 @@ func toAttemptModel(attempt entity.Attempt) models.Attempt {
 		StartedAt:  attempt.StartedAt,
 		FinishedAt: attempt.FinishedAt,
 		Logs:       logs,
+		SessionID:  attempt.SessionID,
 	}
 }
 
@@ -189,5 +229,6 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		StartedAt:  model.StartedAt,
 		FinishedAt: model.FinishedAt,
 		Logs:       logs,
+		SessionID:  model.SessionID,
 	}
 }

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // Server-sent events. A stream opens with a "snapshot" event holding the same

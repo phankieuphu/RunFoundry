@@ -35,13 +35,16 @@ const adding = ref(false)
 const editId = ref('')
 const draftId = ref('')
 const draftSteps = ref<DraftStep[]>([])
+const draftRetries = ref(0)
 const liveAgent = ref(false)
 const providers = ref<string[]>([])
 const editReady = ref(false)
 let nextStepKey = 0
 
 const editYaml = computed(() => {
-  const lines = ['version: 1', `id: ${JSON.stringify(draftId.value.trim())}`, 'steps:']
+  const lines = ['version: 1', `id: ${JSON.stringify(draftId.value.trim())}`]
+  if (draftRetries.value > 0) lines.push(`retries: ${draftRetries.value}`)
+  lines.push('steps:')
   for (const step of draftSteps.value) {
     lines.push(`  - id: ${JSON.stringify(step.id.trim())}`)
     if (step.uses !== undefined) {
@@ -84,7 +87,12 @@ const editYaml = computed(() => {
       if (step.responseStructure?.trim()) {
         lines.push(`    response_structure: ${JSON.stringify(step.responseStructure)}`)
       }
+      if (step.model?.trim()) lines.push(`    model: ${JSON.stringify(step.model.trim())}`)
+      if (step.effort) lines.push(`    effort: ${JSON.stringify(step.effort)}`)
+      if (step.skills?.length) lines.push(`    skills: ${JSON.stringify(step.skills)}`)
+      if (step.scripts?.length) lines.push(`    scripts: ${JSON.stringify(step.scripts)}`)
     }
+    if (typeof step.retries === 'number' && Number.isInteger(step.retries)) lines.push(`    retries: ${step.retries}`)
     if (step.uses === undefined && step.timeout?.trim()) lines.push(`    timeout: ${JSON.stringify(step.timeout.trim())}`)
     // Steps without needs follow the step before them, as in older workflows.
     if (step.needs) {
@@ -293,6 +301,7 @@ async function addWorkflow() {
   editError.value = ''
   draftId.value = ''
   draftSteps.value = []
+  draftRetries.value = 0
   appendStep()
   editReady.value = false
   editLoading.value = true
@@ -322,6 +331,7 @@ async function editWorkflow(id: string) {
   try {
     const [definition, info] = await Promise.all([api.workflowDefinition(id), api.info()])
     draftSteps.value = toDraftSteps(definition.steps)
+    draftRetries.value = definition.retries ?? 0
     providers.value = info.providers
     liveAgent.value = info.live
     editReady.value = true
@@ -335,6 +345,7 @@ async function editWorkflow(id: string) {
 function applyWorkflowDraft(draft: WorkflowDraft) {
   if (adding.value) draftId.value = draft.id
   draftSteps.value = toDraftSteps(draft.steps)
+  draftRetries.value = draft.retries ?? 0
   editError.value = ''
 }
 
@@ -533,6 +544,7 @@ function formatRelative(value: string): string {
           v-else-if="adding || editId"
           :key="adding ? 'create' : 'edit-' + editId"
           v-model:draft-id="draftId"
+          v-model:retries="draftRetries"
           :adding="adding"
           :edit-id="editId"
           :steps="draftSteps"
@@ -846,6 +858,7 @@ function formatRelative(value: string): string {
                   <option value="failed">Status: Failed</option>
                   <option value="canceled">Status: Canceled</option>
                   <option value="interrupted">Status: Interrupted</option>
+                  <option value="paused">Status: Paused</option>
                 </select>
               </div>
             </div>
@@ -900,6 +913,11 @@ function formatRelative(value: string): string {
                     <svg v-else-if="run.state === 'interrupted'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
                       <path d="M12 8v4" />
                       <path d="M12 16h.01" />
+                    </svg>
+                    <!-- Paused -->
+                    <svg v-else-if="run.state === 'paused'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+                      <path d="M9 6v12" />
+                      <path d="M15 6v12" />
                     </svg>
                     <!-- Canceled -->
                     <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
@@ -997,6 +1015,16 @@ function formatRelative(value: string): string {
                         @click="runRowAction(run.id, api.retryRun)"
                       >
                         {{ run.state === 'failed' ? 'Retry failed step' : 'Resume run' }}
+                      </button>
+                      <button
+                        v-if="run.state === 'paused'"
+                        type="button"
+                        class="dropdown-item"
+                        role="menuitem"
+                        data-testid="run-row-menu-resume"
+                        @click="runRowAction(run.id, api.resumeRun)"
+                      >
+                        Resume
                       </button>
                       <button
                         v-if="run.state === 'running'"
@@ -1734,7 +1762,8 @@ function formatRelative(value: string): string {
   color: var(--app-info);
   background: var(--app-info-bg);
 }
-.status-icon.interrupted {
+.status-icon.interrupted,
+.status-icon.paused {
   color: var(--app-warning);
   background: var(--app-warning-bg);
 }
@@ -1794,7 +1823,8 @@ function formatRelative(value: string): string {
 .run-state-text.running {
   color: var(--app-info);
 }
-.run-state-text.interrupted {
+.run-state-text.interrupted,
+.run-state-text.paused {
   color: var(--app-warning);
 }
 .run-state-text.canceled {
@@ -1829,7 +1859,8 @@ function formatRelative(value: string): string {
   background: var(--app-info-bg);
   color: var(--app-info);
 }
-.wf-pill.state-pill.interrupted {
+.wf-pill.state-pill.interrupted,
+.wf-pill.state-pill.paused {
   background: var(--app-warning-bg);
   color: var(--app-warning);
 }

@@ -14,11 +14,25 @@ const (
 	Failed      State = "failed"
 	Canceled    State = "canceled"
 	Interrupted State = "interrupted"
+	// Paused runs were stopped on purpose to be resumed later: their
+	// running steps stopped with their files and CLI sessions kept.
+	Paused State = "paused"
 )
 
 // Run is one execution of a Definition snapshot and its step attempts.
+// Estimate is how long a step usually takes: the median of its newest
+// succeeded attempts in earlier runs of the same workflow.
+type Estimate struct {
+	Duration time.Duration
+	// Samples is how many attempts the median is taken from.
+	Samples int
+}
+
 type Run struct {
-	ID         string
+	ID string
+	// Title names the run in the history: first the start of its brief,
+	// later a short title written by an AI.
+	Title      string
 	Definition Definition
 	Brief      string
 	// Workspace is the absolute path of the local folder every step runs in;
@@ -55,6 +69,9 @@ type Attempt struct {
 	StartedAt  time.Time
 	FinishedAt time.Time
 	Logs       []LogEntry
+	// SessionID is the CLI session the attempt ran in, when the provider
+	// keeps sessions (Claude). Continue resumes it.
+	SessionID string
 }
 
 // AppendLog adds a timestamped log line to attempt i.
@@ -98,7 +115,9 @@ func (r Run) latest() []int {
 }
 
 // ContinuablePartials maps each unfinished step whose latest attempt stopped
-// with some output to that partial output, which Continue picks up from.
+// with some output, or in a CLI session that can be resumed, to that partial
+// output (which may be empty for a resumable session). Continue picks up from
+// there.
 func (r Run) ContinuablePartials() map[int]string {
 	partials := make(map[int]string)
 	for step, i := range r.latest() {
@@ -106,7 +125,7 @@ func (r Run) ContinuablePartials() map[int]string {
 			continue
 		}
 		attempt := r.Attempts[i]
-		if attempt.State != Succeeded && attempt.State != Running && attempt.Output != "" {
+		if attempt.State != Succeeded && attempt.State != Running && (attempt.Output != "" || attempt.SessionID != "") {
 			partials[step] = attempt.Output
 		}
 	}
@@ -142,14 +161,57 @@ func (r Run) Blocked() []bool {
 }
 
 // Outputs maps step IDs to the output of their successful attempt.
+// Outputs returns the result of every step that is done. A step is done when
+// its latest attempt succeeded after every step it needs was done: a result
+// built on work that was later rerun or continued is stale, so Retry and
+// Continue run it again instead of reusing it.
 func (r Run) Outputs() map[string]string {
 	outputs := make(map[string]string)
-	for _, attempt := range r.Attempts {
-		if attempt.State == Succeeded {
-			outputs[r.Definition.Steps[attempt.Step].ID] = attempt.Output
+	latest := r.latest()
+	index := make(map[string]int, len(r.Definition.Steps))
+	finished := make([]time.Time, len(r.Definition.Steps))
+	done := make([]bool, len(r.Definition.Steps))
+	// Prerequisites are listed earlier, so one pass in order is enough.
+	for i, step := range r.Definition.Steps {
+		index[step.ID] = i
+		if latest[i] < 0 {
+			continue
+		}
+		attempt := r.Attempts[latest[i]]
+		if attempt.State != Succeeded {
+			continue
+		}
+		fresh := true
+		for _, need := range r.Definition.Prerequisites(i) {
+			j, ok := index[need]
+			if !ok || !done[j] ||
+				(!attempt.StartedAt.IsZero() && !finished[j].IsZero() && attempt.StartedAt.Before(finished[j])) {
+				fresh = false
+				break
+			}
+		}
+		if fresh {
+			done[i] = true
+			finished[i] = attempt.FinishedAt
+			outputs[step.ID] = attempt.Output
 		}
 	}
 	return outputs
+}
+
+// Stale reports the steps whose latest attempt succeeded but whose result is
+// out of date, because a step they need ran again since.
+func (r Run) Stale() []bool {
+	outputs := r.Outputs()
+	latest := r.latest()
+	stale := make([]bool, len(r.Definition.Steps))
+	for i, step := range r.Definition.Steps {
+		if latest[i] >= 0 && r.Attempts[latest[i]].State == Succeeded {
+			_, ok := outputs[step.ID]
+			stale[i] = !ok
+		}
+	}
+	return stale
 }
 
 // Markdown renders the outputs of a succeeded run as one document.

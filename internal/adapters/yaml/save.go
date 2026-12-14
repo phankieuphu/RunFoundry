@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 // Repository stores workflows as YAML files. Definitions in base (the bundled

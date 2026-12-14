@@ -17,13 +17,13 @@ import (
 	"testing/fstest"
 	"time"
 
-	database_provider "ai-workflow-runner/internal/adapters/database/provider"
-	"ai-workflow-runner/internal/adapters/http/handler"
-	"ai-workflow-runner/internal/adapters/repository"
-	"ai-workflow-runner/internal/adapters/yaml"
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
-	"ai-workflow-runner/internal/domain/services"
+	database_provider "runfoundry/internal/adapters/database/provider"
+	"runfoundry/internal/adapters/http/handler"
+	"runfoundry/internal/adapters/repository"
+	"runfoundry/internal/adapters/yaml"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
+	"runfoundry/internal/domain/services"
 )
 
 // testDatabase returns a Postgres URL and a fresh schema that is dropped when
@@ -36,7 +36,7 @@ func testDatabase(t *testing.T) (string, string) {
 		dsn = os.Getenv("DATABASE_URL")
 	}
 	if dsn == "" {
-		dsn = "postgres://localhost:5432/ai_workflow_runner?sslmode=disable"
+		dsn = "postgres://localhost:5432/runfoundry?sslmode=disable"
 	}
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {

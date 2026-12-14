@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# rf - operate RunFoundry runs from the terminal through the local HTTP API.
+#
+#   scripts/rf list [N]                      recent runs (default 15)
+#   scripts/rf status <run>                  state of every step, errors, folder
+#   scripts/rf logs <run> <step>             logs of the step's latest attempt
+#   scripts/rf output <run> <step>           output of the step's latest attempt
+#   scripts/rf watch <run> [seconds]         print changes until the run stops
+#   scripts/rf retry <run> [step]            Retry step (and what needs it), or every unfinished step
+#   scripts/rf continue <run> [step]         Continue: resume the stopped step's session / partial output
+#   scripts/rf pause <run>                   stop the running steps, keep the run resumable
+#   scripts/rf resume <run>                  resume a paused run (stopped steps resume their sessions)
+#   scripts/rf cancel <run>                  cancel a running run (final: no Retry or Continue)
+#   scripts/rf start <workflow> <brief> [--repo owner/name] [--workspace dir]
+#   scripts/rf providers                     provider CLIs and their status
+#   scripts/rf estimates <workflow>          usual step durations
+#
+# <run> may be a full run ID, a unique prefix, or "last" (the newest run).
+# RF_URL sets the server (default http://127.0.0.1:7340).
+set -euo pipefail
+
+URL="${RF_URL:-http://127.0.0.1:7340}"
+
+die() { echo "rf: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "$1 is required"; }
+need curl
+need jq
+
+api() { # api METHOD PATH [JSON]
+  local method=$1 path=$2 body=${3:-} out code
+  out=$(mktemp)
+  if [[ -n $body ]]; then
+    code=$(curl -sS -o "$out" -w '%{http_code}' -X "$method" -H 'Content-Type: application/json' --data "$body" "$URL$path") ||
+      { rm -f "$out"; die "cannot reach $URL (is the server running? make run-live)"; }
+  else
+    code=$(curl -sS -o "$out" -w '%{http_code}' -X "$method" "$URL$path") ||
+      { rm -f "$out"; die "cannot reach $URL (is the server running? make run-live)"; }
+  fi
+  if [[ $code -ge 400 ]]; then
+    echo "rf: $method $path -> HTTP $code: $(cat "$out")" >&2
+    rm -f "$out"
+    exit 1
+  fi
+  cat "$out"
+  rm -f "$out"
+}
+
+resolve() { # resolve <run id | prefix | last>
+  local want=${1:-} ids
+  [[ -n $want ]] || die "missing run ID"
+  ids=$(api GET /api/runs | jq -r '.[].id')
+  if [[ $want == last ]]; then
+    api GET /api/runs | jq -r 'sort_by(.created) | last | .id // empty'
+    return
+  fi
+  local matches
+  matches=$(grep "^$want" <<<"$ids" || true)
+  [[ -n $matches ]] || die "no run starts with $want"
+  [[ $(wc -l <<<"$matches") -eq 1 ]] || die "$want matches several runs; give more of the ID"
+  echo "$matches"
+}
+
+# latest attempt of each step, as JSON objects
+latest='[.attempts | to_entries | group_by(.value.step)[] | last | .value]'
+
+cmd=${1:-help}
+shift || true
+case $cmd in
+list)
+  api GET /api/runs | jq -r --argjson n "${1:-15}" '
+    sort_by(.created) | reverse | .[:$n][] |
+    "\(.id[:8])  \(.state | .[:11] | . + (" " * (11 - length)))  \(.created[:16] | sub("T"; " "))  \(.workflow)  \(.title // "")"'
+  ;;
+
+status)
+  id=$(resolve "${1:-}")
+  api GET "/api/runs/$id" | jq -r "
+    . as \$r | ($latest) as \$last |
+    \"run        \(.id)\",
+    \"title      \(.title // \"\")\",
+    \"workflow   \(.workflow // .definition.id // \"\")\",
+    \"state      \(.state)\",
+    \"folder     \(.workspace // \"(none)\")\",
+    \"repo       \(.githubRepo // \"(none)\")\",
+    (if (.continuable // []) | length > 0 then \"continue   \(.continuable | join(\", \"))\" else empty end),
+    (if (.stale // []) | length > 0 then \"stale      \(.stale | join(\", \")) (run again on Retry/Continue)\" else empty end),
+    (if (.blocked // []) | length > 0 then \"blocked    \(.blocked | join(\", \"))\" else empty end),
+    \"\",
+    (.steps | to_entries[] | . as \$s |
+      ([\$last[] | select(.step == \$s.key)] | first) as \$a |
+      ([\$r.attempts[] | select(.step == \$s.key)] | length) as \$n |
+      \"\(\$s.value.id | . + (\" \" * ([30 - length, 1] | max)))\" +
+      \"\((\$a.state // \"pending\") | . + (\" \" * ([11 - length, 1] | max)))\" +
+      \"\(\$s.value.provider // \"\" | . + (\" \" * ([12 - length, 1] | max)))\" +
+      (if \$a.durationMs then \"\((\$a.durationMs / 1000 | floor))s\" else \"\" end) +
+      (if \$n > 1 then \"  (\(\$n) attempts)\" else \"\" end) +
+      (if (\$a.error // \"\") != \"\" then \"\n    error: \(\$a.error[:300])\" else \"\" end))"
+  ;;
+
+logs | output)
+  id=$(resolve "${1:-}")
+  step=${2:-}
+  [[ -n $step ]] || die "usage: rf $cmd <run> <step>"
+  api GET "/api/runs/$id" | jq -r --arg step "$step" "
+    (.steps | map(.id) | index(\$step)) as \$i |
+    if \$i == null then error(\"run has no step \" + \$step) else . end |
+    [.attempts[] | select(.step == \$i)] | last //
+      error(\"step has not run yet\") |
+    if \"$cmd\" == \"logs\" then (.logs // [])[] | \"\(.time[11:19]) \(.level | ascii_upcase | .[:5])  \(.message)\"
+    else (.output // \"\") end"
+  ;;
+
+watch)
+  id=$(resolve "${1:-}")
+  every=${2:-30}
+  prev=""
+  while :; do
+    now=$("$0" status "$id" | sed -n '/^$/,$p')
+    state=$(api GET "/api/runs/$id" | jq -r .state)
+    if [[ $now != "$prev" ]]; then
+      echo "== $(date +%H:%M:%S) $state"
+      echo "$now" | sed 1d
+      prev=$now
+    fi
+    [[ $state == running ]] || { echo "run stopped: $state"; break; }
+    sleep "$every"
+  done
+  ;;
+
+retry)
+  id=$(resolve "${1:-}")
+  if [[ -n ${2:-} ]]; then
+    api POST "/api/runs/$id/retry?step=$(jq -rn --arg s "$2" '$s|@uri')" >/dev/null
+    echo "retrying step $2 of run ${id:0:8}"
+  else
+    api POST "/api/runs/$id/retry" >/dev/null
+    echo "retrying unfinished steps of run ${id:0:8}"
+  fi
+  ;;
+
+continue)
+  id=$(resolve "${1:-}")
+  path="/api/runs/$id/continue"
+  [[ -n ${2:-} ]] && path+="?step=$(jq -rn --arg s "$2" '$s|@uri')"
+  api POST "$path" >/dev/null
+  echo "continuing run ${id:0:8}${2:+ from step $2}"
+  ;;
+
+pause | resume)
+  id=$(resolve "${1:-}")
+  api POST "/api/runs/$id/$cmd" >/dev/null
+  echo "${cmd}d run ${id:0:8}"
+  ;;
+
+cancel)
+  id=$(resolve "${1:-}")
+  api POST "/api/runs/$id/cancel" >/dev/null
+  echo "canceled run ${id:0:8}"
+  ;;
+
+start)
+  workflow=${1:-}
+  brief=${2:-}
+  [[ -n $workflow && -n $brief ]] || die "usage: rf start <workflow> <brief> [--repo owner/name] [--workspace dir]"
+  shift 2
+  repo="" workspace=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+    --repo) repo=$2; shift 2 ;;
+    --workspace) workspace=$2; shift 2 ;;
+    *) die "unknown option $1" ;;
+    esac
+  done
+  body=$(jq -n --arg w "$workflow" --arg b "$brief" --arg r "$repo" --arg d "$workspace" \
+    '{workflow: $w, inputs: {brief: $b}} + (if $r != "" then {githubRepo: $r} else {} end) + (if $d != "" then {workspace: $d} else {} end)')
+  api POST /api/runs "$body" | jq -r '"started run \(.id)\n\("'"$URL"'")/runs/\(.id)"'
+  ;;
+
+providers)
+  api GET /api/providers | jq -r '.[] |
+    "\(.id | . + (" " * ([14 - length, 1] | max)))\(if .available then "ok " else "-- " end) \(.version // "") \(.status // "") \(.error // "")"'
+  ;;
+
+estimates)
+  [[ -n ${1:-} ]] || die "usage: rf estimates <workflow>"
+  api GET "/api/workflows/$1/estimates" | jq -r '.steps | to_entries[] | "\(.key)  \(.value.ms / 1000 | floor)s  (\(.value.samples) runs)"'
+  ;;
+
+help | -h | --help)
+  sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+  ;;
+
+*)
+  die "unknown command $cmd (try: rf help)"
+  ;;
+esac

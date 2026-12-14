@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 func needs(ids ...string) *[]string { return &ids }

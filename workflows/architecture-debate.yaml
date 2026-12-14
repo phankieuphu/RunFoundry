@@ -1,0 +1,345 @@
+# Three AIs debate an architecture design for your idea.
+#
+#   Round 1  propose    each AI drafts a design from its own angle (parallel)
+#   Round 2  challenge  each AI attacks the other two designs   (parallel)
+#   Round 3  defend     each AI answers the challenges and revises (parallel)
+#   Final    decision   a moderator merges the debate into one plan + ADR
+#
+# Roles:
+#   claude       Architect   - domain model, boundaries, long-term evolvability
+#   codex        Pragmatist  - simplest thing that ships, delivery, cost, team
+#   antigravity  Operator    - scale, reliability, security, observability
+#
+# The brief is your idea: what you want to build, users, expected load,
+# constraints (team size, budget, deadline, existing stack). More detail gives
+# a sharper debate. Choose a workspace folder to let the AIs read an existing
+# codebase.
+version: 1
+id: architecture-debate
+steps:
+  # ---------------------------------------------------------------- Round 1
+  - id: propose_architect
+    provider: claude
+    needs: []
+    timeout: 10m
+    prompt: |
+      You are THE ARCHITECT in a three-person architecture design debate.
+      Your lens: clean domain model, clear service/module boundaries, data
+      ownership, and how the system evolves over 2-3 years.
+
+      The other two participants are THE PRAGMATIST (delivery speed, cost,
+      simplicity) and THE OPERATOR (scale, reliability, security, operations).
+      They will challenge your design, so make it concrete and defensible.
+
+      If a workspace folder is available, read the existing code first and
+      design around what is already there.
+
+      Idea:
+      {{ input.brief }}
+
+      Produce your proposal in Markdown with these sections:
+      1. Understanding - the problem in 3-5 sentences, plus explicit assumptions
+         you had to make (users, load, team, budget).
+      2. Architecture - components and their responsibilities, with a Mermaid
+         diagram (flowchart or C4-style).
+      3. Data - main entities, where each lives, consistency model.
+      4. Key flows - the 2-3 most important request/data flows, step by step.
+      5. Tech choices - language, storage, messaging, hosting, each with one
+         line of why.
+      6. Trade-offs - what you deliberately gave up.
+      7. Risks - top 3 things most likely to go wrong.
+      Keep it under 1200 words.
+
+  - id: propose_pragmatist
+    provider: codex
+    needs: []
+    timeout: 10m
+    prompt: |
+      You are THE PRAGMATIST in a three-person architecture design debate.
+      Your lens: the simplest design that ships an MVP fast with a small team,
+      low running cost, few moving parts, boring proven technology. You only
+      add complexity when a concrete requirement forces it.
+
+      The other two participants are THE ARCHITECT (domain model, boundaries,
+      evolvability) and THE OPERATOR (scale, reliability, security,
+      operations). They will challenge your design, so make it concrete and
+      defensible.
+
+      If a workspace folder is available, read the existing code first and
+      design around what is already there.
+
+      Idea:
+      {{ input.brief }}
+
+      Produce your proposal in Markdown with these sections:
+      1. Understanding - the problem in 3-5 sentences, plus explicit assumptions
+         you had to make (users, load, team, budget).
+      2. Architecture - components and their responsibilities, with a Mermaid
+         diagram.
+      3. Data - main entities, where each lives, consistency model.
+      4. Key flows - the 2-3 most important request/data flows, step by step.
+      5. Tech choices - language, storage, messaging, hosting, each with one
+         line of why.
+      6. Delivery plan - MVP scope and milestones, rough effort.
+      7. Trade-offs - what you deliberately gave up and when you would revisit.
+      Keep it under 1200 words.
+
+  - id: propose_operator
+    provider: antigravity
+    needs: []
+    timeout: 10m
+    prompt: |
+      You are THE OPERATOR in a three-person architecture design debate.
+      Your lens: running this in production - scalability, availability,
+      failure modes, security and privacy, observability, deployment and cost
+      at scale.
+
+      The other two participants are THE ARCHITECT (domain model, boundaries,
+      evolvability) and THE PRAGMATIST (delivery speed, cost, simplicity).
+      They will challenge your design, so make it concrete and defensible.
+
+      If a workspace folder is available, read the existing code first and
+      design around what is already there.
+
+      Idea:
+      {{ input.brief }}
+
+      Produce your proposal in Markdown with these sections:
+      1. Understanding - the problem in 3-5 sentences, plus explicit assumptions
+         you had to make (users, load, SLOs, compliance).
+      2. Architecture - components and their responsibilities, with a Mermaid
+         diagram.
+      3. Data - main entities, where each lives, consistency, backup/restore.
+      4. Failure modes - what breaks first under load or outage, and how the
+         design degrades.
+      5. Security - authn/authz, secrets, data protection, threat hot spots.
+      6. Operations - deployment, monitoring, alerting, rough monthly cost.
+      7. Trade-offs - what you deliberately gave up.
+      Keep it under 1200 words.
+
+  # ---------------------------------------------------------------- Round 2
+  - id: challenge_architect
+    provider: claude
+    needs: [propose_architect, propose_pragmatist, propose_operator]
+    timeout: 10m
+    prompt: |
+      You are THE ARCHITECT. Round 2 of the debate: challenge the other two
+      proposals. Be direct and specific; this is a design review, not a
+      compliment session. Judge them against the idea, not against your taste.
+
+      Idea:
+      {{ input.brief }}
+
+      For EACH of the Pragmatist's and the Operator's proposals give:
+      - Strongest points (max 3) you would adopt.
+      - Challenges (3-6), each as: the claim or decision you question -> why it
+        is wrong, risky or unproven -> a concrete scenario where it fails ->
+        what you would do instead.
+      - Questions they must answer.
+      Then end with "Where we agree" and "Hardest open disagreement".
+
+      Your own proposal (for reference, do not re-argue it here):
+      {{ steps.propose_architect.output }}
+
+      The Pragmatist's proposal:
+      {{ steps.propose_pragmatist.output }}
+
+      The Operator's proposal:
+      {{ steps.propose_operator.output }}
+
+  - id: challenge_pragmatist
+    provider: codex
+    needs: [propose_architect, propose_pragmatist, propose_operator]
+    timeout: 10m
+    prompt: |
+      You are THE PRAGMATIST. Round 2 of the debate: challenge the other two
+      proposals. Be direct and specific; hunt for over-engineering, hidden
+      cost, slow delivery and complexity the requirements do not justify.
+      Judge them against the idea, not against your taste.
+
+      Idea:
+      {{ input.brief }}
+
+      For EACH of the Architect's and the Operator's proposals give:
+      - Strongest points (max 3) you would adopt.
+      - Challenges (3-6), each as: the claim or decision you question -> why it
+        is wrong, risky or unproven -> a concrete scenario where it fails ->
+        what you would do instead.
+      - Questions they must answer.
+      Then end with "Where we agree" and "Hardest open disagreement".
+
+      Your own proposal (for reference, do not re-argue it here):
+      {{ steps.propose_pragmatist.output }}
+
+      The Architect's proposal:
+      {{ steps.propose_architect.output }}
+
+      The Operator's proposal:
+      {{ steps.propose_operator.output }}
+
+  - id: challenge_operator
+    provider: antigravity
+    needs: [propose_architect, propose_pragmatist, propose_operator]
+    timeout: 10m
+    prompt: |
+      You are THE OPERATOR. Round 2 of the debate: challenge the other two
+      proposals. Be direct and specific; hunt for single points of failure,
+      data loss, security holes, missing observability and costs that explode
+      at scale. Judge them against the idea, not against your taste.
+
+      Idea:
+      {{ input.brief }}
+
+      For EACH of the Architect's and the Pragmatist's proposals give:
+      - Strongest points (max 3) you would adopt.
+      - Challenges (3-6), each as: the claim or decision you question -> why it
+        is wrong, risky or unproven -> a concrete scenario where it fails ->
+        what you would do instead.
+      - Questions they must answer.
+      Then end with "Where we agree" and "Hardest open disagreement".
+
+      Your own proposal (for reference, do not re-argue it here):
+      {{ steps.propose_operator.output }}
+
+      The Architect's proposal:
+      {{ steps.propose_architect.output }}
+
+      The Pragmatist's proposal:
+      {{ steps.propose_pragmatist.output }}
+
+  # ---------------------------------------------------------------- Round 3
+  - id: defend_architect
+    provider: claude
+    needs: [propose_architect, challenge_pragmatist, challenge_operator]
+    timeout: 10m
+    prompt: |
+      You are THE ARCHITECT. Round 3: respond to the challenges against your
+      proposal and revise it. Concede where they are right; push back with
+      evidence where they are wrong. Changing your mind is a strength here.
+
+      Idea:
+      {{ input.brief }}
+
+      Output:
+      1. Response table - one row per challenge aimed at you:
+         | Challenge | Accept / Partly / Reject | Reason | Change made |
+      2. Answers to the questions they asked you.
+      3. Revised architecture - only what changed, with an updated Mermaid
+         diagram if components changed.
+      4. Remaining disagreements - what you still believe and why.
+
+      Your original proposal:
+      {{ steps.propose_architect.output }}
+
+      Challenges from the Pragmatist:
+      {{ steps.challenge_pragmatist.output }}
+
+      Challenges from the Operator:
+      {{ steps.challenge_operator.output }}
+
+  - id: defend_pragmatist
+    provider: codex
+    needs: [propose_pragmatist, challenge_architect, challenge_operator]
+    timeout: 10m
+    prompt: |
+      You are THE PRAGMATIST. Round 3: respond to the challenges against your
+      proposal and revise it. Concede where they are right; push back with
+      evidence where they are wrong. Changing your mind is a strength here.
+
+      Idea:
+      {{ input.brief }}
+
+      Output:
+      1. Response table - one row per challenge aimed at you:
+         | Challenge | Accept / Partly / Reject | Reason | Change made |
+      2. Answers to the questions they asked you.
+      3. Revised architecture and delivery plan - only what changed.
+      4. Remaining disagreements - what you still believe and why.
+
+      Your original proposal:
+      {{ steps.propose_pragmatist.output }}
+
+      Challenges from the Architect:
+      {{ steps.challenge_architect.output }}
+
+      Challenges from the Operator:
+      {{ steps.challenge_operator.output }}
+
+  - id: defend_operator
+    provider: antigravity
+    needs: [propose_operator, challenge_architect, challenge_pragmatist]
+    timeout: 10m
+    prompt: |
+      You are THE OPERATOR. Round 3: respond to the challenges against your
+      proposal and revise it. Concede where they are right; push back with
+      evidence where they are wrong. Changing your mind is a strength here.
+
+      Idea:
+      {{ input.brief }}
+
+      Output:
+      1. Response table - one row per challenge aimed at you:
+         | Challenge | Accept / Partly / Reject | Reason | Change made |
+      2. Answers to the questions they asked you.
+      3. Revised architecture and operations plan - only what changed.
+      4. Remaining disagreements - what you still believe and why.
+
+      Your original proposal:
+      {{ steps.propose_operator.output }}
+
+      Challenges from the Architect:
+      {{ steps.challenge_architect.output }}
+
+      Challenges from the Pragmatist:
+      {{ steps.challenge_pragmatist.output }}
+
+  # ---------------------------------------------------------------- Final
+  - id: decision
+    provider: claude
+    needs: [propose_architect, propose_pragmatist, propose_operator,
+            defend_architect, defend_pragmatist, defend_operator]
+    timeout: 10m
+    prompt: |
+      You are a neutral MODERATOR and principal engineer. Three AIs debated an
+      architecture for the idea below over three rounds (propose, challenge,
+      defend). Turn the debate into one decision the team can build from. Do
+      not just average the proposals: pick the strongest argument on each
+      point and say whose it was.
+
+      Idea:
+      {{ input.brief }}
+
+      Write a Markdown document with:
+      1. Summary - the recommended architecture in one paragraph.
+      2. Final architecture - components, responsibilities, Mermaid diagram.
+      3. Data and key flows.
+      4. Tech stack table - | Area | Choice | Why | Raised by |.
+      5. Decision log (ADR style) - for each contested point:
+         Context / Options debated / Decision / Consequences.
+      6. Implementation plan - phases (MVP first), each with scope, exit
+         criteria and rough effort.
+      7. Risks and mitigations - | Risk | Likelihood | Impact | Mitigation |.
+      8. Unresolved disagreements and open questions - what the human must
+         decide or validate, and how (spike, benchmark, ask stakeholder).
+      9. Debate scorecard - one line per participant on what they got most
+         right and what they missed.
+
+      Round 1 - proposals
+      Architect:
+      {{ steps.propose_architect.output }}
+
+      Pragmatist:
+      {{ steps.propose_pragmatist.output }}
+
+      Operator:
+      {{ steps.propose_operator.output }}
+
+      Round 3 - responses to challenges and revisions
+      Architect:
+      {{ steps.defend_architect.output }}
+
+      Pragmatist:
+      {{ steps.defend_pragmatist.output }}
+
+      Operator:
+      {{ steps.defend_operator.output }}

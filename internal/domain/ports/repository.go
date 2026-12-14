@@ -1,6 +1,10 @@
 package ports
 
-import "ai-workflow-runner/internal/domain/entity"
+import (
+	"time"
+
+	"runfoundry/internal/domain/entity"
+)
 
 // RunRepository persists a run and its attempts atomically.
 type RunRepository interface {
@@ -13,6 +17,10 @@ type RunRepository interface {
 	Get(id string) (entity.Run, error)
 	// List returns run summaries without attempts, newest first.
 	List() ([]entity.Run, error)
+	// StepDurations returns, by step ID, how long the newest succeeded
+	// attempts of each step of runs of workflow took, newest first and at
+	// most perStep of them.
+	StepDurations(workflow string, perStep int) (map[string][]time.Duration, error)
 }
 
 // ChatRepository persists chats with their messages.

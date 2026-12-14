@@ -6,7 +6,7 @@ import (
 	"io"
 	"io/fs"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 

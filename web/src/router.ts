@@ -6,6 +6,7 @@ export const router = createRouter({
   routes: [
     // Chat is the default screen; its Workflow dropdown can also start a run.
     { path: '/', name: 'home', component: ChatsView },
+    { path: '/dashboard', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
     { path: '/chats', redirect: '/' },
     { path: '/chats/:id', name: 'chat', component: () => import('./views/ChatView.vue'), props: true },
     { path: '/workflows', name: 'catalog', component: () => import('./views/CatalogView.vue') },
@@ -15,7 +16,13 @@ export const router = createRouter({
       component: () => import('./views/NewRunView.vue'),
       props: true,
     },
+    { path: '/runs', name: 'runs', component: () => import('./views/RunsView.vue') },
     { path: '/runs/:id', name: 'run', component: () => import('./views/RunView.vue'), props: true },
+    { path: '/library', name: 'library', component: () => import('./views/LibraryView.vue') },
+    { path: '/agents', name: 'agents', component: () => import('./views/AgentsView.vue') },
+    { path: '/providers', name: 'providers', component: () => import('./views/ProvidersView.vue') },
+    { path: '/integrations', name: 'integrations', component: () => import('./views/IntegrationsView.vue') },
+    { path: '/artifacts', name: 'artifacts', component: () => import('./views/ArtifactsView.vue') },
     { path: '/:pathMatch(.*)*', name: 'not-found', component: () => import('./views/NotFoundView.vue') },
   ],
 })

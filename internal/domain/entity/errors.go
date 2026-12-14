@@ -13,7 +13,9 @@ var (
 	ErrWorkflowReadOnly = errors.New("bundled workflows cannot be deleted")
 
 	ErrChatNotFound = errors.New("chat not found")
-	ErrChatBusy     = errors.New("wait for the current reply or cancel it")
+	// ErrLibraryNotFound marks a skill or script the library does not have.
+	ErrLibraryNotFound = errors.New("not in the library")
+	ErrChatBusy        = errors.New("wait for the current reply or cancel it")
 	// ErrInvalid marks bad caller input; wrap it with the detail.
 	ErrInvalid = errors.New("invalid input")
 	// ErrGitHubUnavailable marks a missing or signed-out GitHub CLI; wrap it

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { githubActionLabel, isGitHubStep, isJiraStep, jiraActionLabel, type Attempt, type RunState, type Step } from '@/api/client'
+import { githubActionLabel, isGitHubStep, isJiraStep, jiraActionLabel, type Attempt, type RunState, type Step, type StepEstimate } from '@/api/client'
 import { listNames, parallelGroups } from '@/lib/parallel'
 import ProviderIcon from './ProviderIcon.vue'
 import RichMessage from './RichMessage.vue'
@@ -31,8 +31,19 @@ const props = withDefaults(
     jiraIssues?: Record<string, string>
     /** Shows only the steps of this Run workflow step; empty shows the top level. */
     group?: string
+    /** Usual durations from earlier runs of the workflow, keyed by step ID. */
+    estimates?: Record<string, StepEstimate>
+    /** True when the run can be retried, so failed steps offer Retry step. */
+    retryable?: boolean
+    /** True while the run runs: only failed steps offer Retry step then. */
+    running?: boolean
+    /** Step IDs whose success is out of date: they run again on Retry or Continue. */
+    stale?: string[]
   }>(),
-  { now: () => Date.now(), resultsHidden: true, blocked: () => [], continuable: () => [], acting: false, group: '' },
+  {
+    now: () => Date.now(), resultsHidden: true, blocked: () => [], continuable: () => [], acting: false, group: '',
+    estimates: () => ({}), retryable: false, running: false, stale: () => [],
+  },
 )
 
 /** Where a GitHub step works: owner/repo, with #number for a pull request it reads. */
@@ -53,6 +64,8 @@ function jiraTarget(step: Step) {
 const emit = defineEmits<{
   /** Continue the given step from its partial output. */
   continue: [step: string]
+  /** Run the given step again from scratch, then the steps that need it. */
+  retry: [step: string]
 }>()
 
 // Indexes of the steps shown at this level. Steps a Run workflow step ran are
@@ -101,7 +114,7 @@ const openWorkflows = ref<Record<string, boolean>>({})
 function workflowOpen(index: number): boolean {
   const id = props.steps[index]!.id
   const state = stepState(index)
-  return openWorkflows.value[id] ?? (state === 'running' || state === 'failed' || state === 'interrupted')
+  return openWorkflows.value[id] ?? (state === 'running' || state === 'failed' || state === 'interrupted' || state === 'paused')
 }
 
 function toggleWorkflow(index: number) {
@@ -111,7 +124,7 @@ function toggleWorkflow(index: number) {
 
 function groupState(group: number[]): StepState {
   const states = group.map(stepState)
-  for (const state of ['running', 'failed', 'interrupted', 'canceled'] as const) {
+  for (const state of ['running', 'failed', 'interrupted', 'paused', 'canceled'] as const) {
     if (states.includes(state)) return state
   }
   if (states.every((state) => state === 'succeeded')) return 'succeeded'
@@ -228,8 +241,17 @@ function lineCount(text: string): number {
 }
 
 
+/** True when the step's latest attempt failed and an automatic retry is due. */
+function retryingAutomatically(index: number): boolean {
+  const list = attemptsByStep.value[index] ?? []
+  const last = list[list.length - 1]
+  return !!last?.logs?.some((log) => log.message.startsWith('Retrying automatically'))
+}
+
 function stepState(index: number): StepState {
   const list = attemptsByStep.value[index] ?? []
+  // A success built on work that ran again since will run again: show it as waiting.
+  if (props.stale.includes(props.steps[index]?.id ?? '')) return 'pending'
   if (list.length > 0) return list[list.length - 1]!.state
   // A Run workflow step has no attempt until its steps finish; show theirs.
   if (props.steps[index]?.uses) {
@@ -252,6 +274,40 @@ function stepDurationMs(index: number): number | null {
   const list = attemptsByStep.value[index] ?? []
   if (list.length === 0) return null
   return attemptDurationMs(list[list.length - 1]!)
+}
+
+/** A stopped or finished step whose own prerequisites all succeeded can be run again with the steps after it. */
+function canRetryStep(index: number): boolean {
+  const step = props.steps[index]
+  if (!props.retryable || !step || step.uses) return false
+  const state = stepState(index)
+  // While other steps still run, only a failed step can be retried.
+  if (props.running && (state !== 'failed' || retryingAutomatically(index))) return false
+  if (state !== 'failed' && state !== 'canceled' && state !== 'interrupted' && state !== 'paused' && state !== 'succeeded') return false
+  return step.needs.every((id) => {
+    const need = props.steps.findIndex((candidate) => candidate.id === id)
+    return need >= 0 && stepState(need) === 'succeeded'
+  })
+}
+
+function estimateOf(step: Step): StepEstimate | undefined {
+  return step.uses ? undefined : props.estimates[step.id]
+}
+
+function estimateTitle(estimate: StepEstimate): string {
+  const runs = estimate.samples === 1 ? '1 earlier run' : `the last ${estimate.samples} runs`
+  return `Usually takes about ${formatDuration(estimate.ms)} (median of ${runs})`
+}
+
+/** Share of the estimate a running step has used, capped so the bar never looks finished early. */
+function estimateProgress(index: number, estimate: StepEstimate): number {
+  const elapsed = stepDurationMs(index) ?? 0
+  return estimate.ms > 0 ? Math.min(0.97, elapsed / estimate.ms) : 0
+}
+
+/** A running step counts as slow once it takes half again as long as usual. */
+function overEstimate(index: number, estimate: StepEstimate): boolean {
+  return (stepDurationMs(index) ?? 0) > estimate.ms * 1.5
 }
 
 function formatDuration(ms: number | null): string {
@@ -364,6 +420,17 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
                 <path d="M12 7v5l3 2" />
               </svg>
               {{ formatDuration(stepDurationMs(index)) }}
+              <template v-if="stepState(index) === 'running' && estimateOf(step)">
+                <span class="estimate-of" :title="estimateTitle(estimateOf(step)!)">/ ~{{ formatDuration(estimateOf(step)!.ms) }}</span>
+              </template>
+            </span>
+            <span
+              v-else-if="estimateOf(step) && (stepState(index) === 'pending' || stepState(index) === 'blocked')"
+              class="step-estimate"
+              :title="estimateTitle(estimateOf(step)!)"
+              :data-testid="`step-estimate-${step.id}`"
+            >
+              ~{{ formatDuration(estimateOf(step)!.ms) }}
             </span>
             <StateBadge :state="stepState(index)" />
             <button
@@ -381,8 +448,39 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               </svg>
               <span>Continue</span>
             </button>
+            <button
+              v-if="canRetryStep(index)"
+              type="button"
+              class="step-action-btn"
+              :title="stepState(index) === 'succeeded'
+                ? 'Run this step again from scratch, then every step after it that needs it (their results are replaced)'
+                : 'Run this step again from scratch, then the steps that need it. Other failed steps stay as they are.'"
+              :disabled="acting"
+              :data-testid="`step-retry-${step.id}`"
+              @click="emit('retry', step.id)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7" />
+                <path d="M3 4v5h5" />
+              </svg>
+              <span>{{ stepState(index) === 'succeeded' ? 'Rerun from here' : 'Retry step' }}</span>
+            </button>
           </div>
         </header>
+
+        <div
+          v-if="stepState(index) === 'running' && estimateOf(step)"
+          :class="['estimate-track', { over: overEstimate(index, estimateOf(step)!) }]"
+          role="progressbar"
+          :aria-valuenow="Math.round(estimateProgress(index, estimateOf(step)!) * 100)"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-label="`${step.id}: estimated progress`"
+          :title="overEstimate(index, estimateOf(step)!) ? 'Taking longer than usual' : estimateTitle(estimateOf(step)!)"
+          :data-testid="`step-progress-${step.id}`"
+        >
+          <span class="estimate-fill" :style="{ width: `${estimateProgress(index, estimateOf(step)!) * 100}%` }"></span>
+        </div>
 
         <div class="step-body">
           <section v-if="step.uses" class="workflow-steps">
@@ -413,8 +511,12 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               :jira-project="jiraProject"
               :jira-issues="jiraIssues"
               :group="step.id"
+              :estimates="estimates"
               :data-testid="`workflow-steps-${step.id}`"
+              :retryable="retryable"
+              :stale="stale"
               @continue="(id) => emit('continue', id)"
+              @retry="(id) => emit('retry', id)"
             />
           </section>
           <p
@@ -644,7 +746,8 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   background: var(--app-info-bg);
   color: var(--app-info);
 }
-.node-marker.interrupted {
+.node-marker.interrupted,
+.node-marker.paused {
   border-color: var(--app-warning);
   background: var(--app-warning-bg);
   color: var(--app-warning);
@@ -767,6 +870,34 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   border-color: color-mix(in srgb, var(--app-info) 45%, var(--app-border));
   background: var(--app-info-bg);
   color: var(--app-info);
+}
+.estimate-of {
+  opacity: 0.75;
+}
+.step-estimate {
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  border: 1px dashed var(--app-border);
+  color: var(--app-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+.estimate-track {
+  height: 3px;
+  margin: 0 0 0.25rem;
+  border-radius: 999px;
+  background: var(--app-border);
+  overflow: hidden;
+}
+.estimate-fill {
+  display: block;
+  height: 100%;
+  background: var(--app-info);
+  transition: width 0.25s linear;
+}
+.estimate-track.over .estimate-fill {
+  background: var(--app-warning, #d97706);
 }
 .step-duration svg {
   width: 0.75rem;

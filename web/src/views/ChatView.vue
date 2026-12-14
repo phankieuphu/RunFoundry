@@ -28,6 +28,8 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined
 async function show(value: Chat) {
   const before = chat.value?.messages.length ?? 0
   const wasPending = chat.value?.pending ?? false
+  // The AI-written title arrives shortly after the first reply.
+  if (chat.value && chat.value.title !== value.title) refreshChats()
   chat.value = value
   loadError.value = ''
   if (value.messages.length !== before || wasPending !== value.pending) {

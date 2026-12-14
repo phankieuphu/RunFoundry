@@ -2,14 +2,30 @@ package entity
 
 import "slices"
 
+// ExecutionMode controls how the orchestration engine advances through steps.
+type ExecutionMode string
+
+const (
+	ModeDeterministic ExecutionMode = "deterministic"
+	ModeAgentic       ExecutionMode = "agentic"
+)
+
 // Definition is a versioned list of steps loaded from a workflow file. Steps
 // run in list order unless they declare Needs, which lets independent steps
 // run at the same time.
 type Definition struct {
 	Version int
 	ID      string
+	// Mode selects deterministic (default) or agentic execution.
+	Mode ExecutionMode `yaml:"mode,omitempty"`
+	// Retries is how many times a failed step is run again automatically
+	// before the run fails, for steps that do not set their own retries.
+	Retries int `yaml:"retries,omitempty"`
 	Steps   []Step
 }
+
+// MaxRetries bounds the automatic retries of one step.
+const MaxRetries = 5
 
 // ProviderGitHub is the provider of steps that run a GitHub action with the
 // GitHub CLI instead of asking an AI. Their output feeds later prompts like
@@ -69,6 +85,23 @@ type Step struct {
 	// starts. nil (omitted) means the step before it in the list, which keeps
 	// plain workflows sequential; an empty list means it starts immediately.
 	Needs *[]string `yaml:"needs,omitempty,flow"`
+	// Retries is how many times the step is run again automatically when it
+	// fails. nil uses the workflow's retries; 0 turns retrying off.
+	Retries *int `yaml:"retries,omitempty"`
+
+	// Model and Effort choose the AI model and its reasoning effort for an
+	// agent step. Empty uses the CLI's default.
+	Model  string `yaml:"model,omitempty"`
+	Effort string `yaml:"effort,omitempty"`
+	// Skills names library skills the agent follows in this step, and
+	// Scripts names library scripts it may run (see entity.Skill, Script).
+	Skills  []string `yaml:"skills,omitempty,flow"`
+	Scripts []string `yaml:"scripts,omitempty,flow"`
+	// When is an optional declarative condition (e.g., "always", "on_success",
+	// "contains:<text>") evaluated before running this step.
+	When string `yaml:"when,omitempty"`
+	// Approval pauses execution for human approval before running this step.
+	Approval bool `yaml:"approval,omitempty"`
 
 	// The fields below are for GitHub steps (Provider "github") only.
 
@@ -135,6 +168,15 @@ func (d Definition) UsesWorkflows() bool {
 		}
 	}
 	return false
+}
+
+// RetriesOf returns how many times step i is retried automatically when it
+// fails: its own retries, else the workflow's.
+func (d Definition) RetriesOf(i int) int {
+	if retries := d.Steps[i].Retries; retries != nil {
+		return *retries
+	}
+	return d.Retries
 }
 
 // IsGitHub reports whether the step runs a GitHub action.

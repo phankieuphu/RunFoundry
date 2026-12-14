@@ -44,7 +44,7 @@ func NewPostgresClient(ctx context.Context, dsn, schema string) (*Postgres, erro
 		db.Close()
 		return nil, err
 	}
-	client := &Postgres{DB: db, lock: lock, lockKey: "ai-workflow-runner:" + schema}
+	client := &Postgres{DB: db, lock: lock, lockKey: "runfoundry:" + schema}
 	var locked bool
 	if err := lock.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", client.lockKey).Scan(&locked); err != nil {
 		client.Close()
@@ -56,33 +56,13 @@ func NewPostgresClient(ctx context.Context, dsn, schema string) (*Postgres, erro
 		return nil, fmt.Errorf("lock run database: schema %q is in use by another instance", schema)
 	}
 
-	_, err = db.ExecContext(ctx, `
-        CREATE SCHEMA IF NOT EXISTS `+pgx.Identifier{schema}.Sanitize()+`;
-        CREATE TABLE IF NOT EXISTS runs (
-            id TEXT PRIMARY KEY,
-            created TIMESTAMPTZ NOT NULL,
-            data JSONB NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS runs_created_idx ON runs (created DESC);
-        CREATE TABLE IF NOT EXISTS attempts (
-            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-            sequence INTEGER NOT NULL,
-            data JSONB NOT NULL,
-            PRIMARY KEY (run_id, sequence)
-        );
-        CREATE TABLE IF NOT EXISTS chats (
-            id TEXT PRIMARY KEY,
-            provider TEXT NOT NULL,
-            title TEXT NOT NULL,
-            created TIMESTAMPTZ NOT NULL,
-            updated TIMESTAMPTZ NOT NULL,
-            data JSONB NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS chats_updated_idx ON chats (updated DESC);
-    `)
-	if err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+pgx.Identifier{schema}.Sanitize()); err != nil {
 		client.Close()
-		return nil, fmt.Errorf("create tables: %w", err)
+		return nil, fmt.Errorf("create schema: %w", err)
+	}
+	if err := runMigrations(ctx, db); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
 	}
 	return client, nil
 }

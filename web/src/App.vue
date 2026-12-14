@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, type RunSummary } from './api/client'
+import { api } from './api/client'
 import ProviderIcon from './components/ProviderIcon.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import { recentChats, recentChatsError, recentChatsLoaded, refreshChats } from './stores/chats'
+import { recentRuns as runs, recentRunsError as runsError, recentRunsLoaded as runsLoaded, refreshRuns } from './stores/runs'
 
 const route = useRoute()
 const live = ref<boolean | null>(null)
@@ -88,29 +89,12 @@ watch(
   },
 )
 
-const runs = ref<RunSummary[]>([])
-const runsError = ref(false)
-const runsLoaded = ref(false)
-watch(() => route.name === 'run' ? route.params.id : undefined, async (_, __, onCleanup) => {
-  let current = true
-  onCleanup(() => { current = false })
-  try {
-    const result = await api.runs()
-    if (current) {
-      runs.value = result
-      runsError.value = false
-    }
-  } catch {
-    if (current) runsError.value = true
-  } finally {
-    if (current) runsLoaded.value = true
-  }
-}, { immediate: true })
+watch(() => route.name === 'run' ? route.params.id : undefined, () => refreshRuns(), { immediate: true })
 
 const history = computed(() => [
   ...recentChats.value.map(chat => ({ ...chat, kind: 'chat' as const })),
   ...runs.value.map(run => ({
-    id: run.id, title: run.workflow, updated: run.created, provider: '', kind: 'run' as const,
+    id: run.id, title: run.title || run.workflow, workflow: run.workflow, updated: run.created, provider: '', kind: 'run' as const,
   })),
 ].sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated)))
 
@@ -147,7 +131,7 @@ const groupedChats = computed(() => {
       <div class="sidebar-head">
         <RouterLink to="/" class="brand" data-testid="brand-link">
           <img class="logo" src="/favicon.svg" alt="" aria-hidden="true" width="24" height="24" />
-          <span>Workflow Runner</span>
+          <span>RunFoundry</span>
         </RouterLink>
         <button class="icon-button" title="Close sidebar" aria-label="Close sidebar" data-testid="sidebar-close" @click="sidebarOpen = false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -157,7 +141,16 @@ const groupedChats = computed(() => {
         </button>
       </div>
 
-      <nav class="sidebar-actions">
+      <nav class="sidebar-actions" aria-label="Primary navigation">
+        <RouterLink to="/dashboard" class="side-item" active-class="active" data-testid="nav-dashboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9" rx="1.5" />
+            <rect x="14" y="3" width="7" height="5" rx="1.5" />
+            <rect x="14" y="12" width="7" height="9" rx="1.5" />
+            <rect x="3" y="16" width="7" height="5" rx="1.5" />
+          </svg>
+          Dashboard
+        </RouterLink>
         <RouterLink to="/" class="side-item" exact-active-class="active" data-testid="nav-new-chat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 20h9" />
@@ -173,6 +166,46 @@ const groupedChats = computed(() => {
           </svg>
           Workflows
         </RouterLink>
+        <RouterLink to="/runs" class="side-item" exact-active-class="active" data-testid="nav-runs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="6 4 20 12 6 20 6 4" />
+          </svg>
+          Runs
+        </RouterLink>
+        <RouterLink to="/library" class="side-item" active-class="active" data-testid="nav-library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5V5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2z" />
+            <path d="M8 7h6M8 11h4" />
+          </svg>
+          Library
+        </RouterLink>
+        <RouterLink to="/agents" class="side-item" active-class="active" data-testid="nav-agents">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="7" width="16" height="12" rx="3" />
+            <path d="M12 3v4M9 12h.01M15 12h.01" />
+          </svg>
+          Agents
+        </RouterLink>
+        <RouterLink to="/providers" class="side-item" active-class="active" data-testid="nav-providers">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4" />
+          </svg>
+          Providers
+        </RouterLink>
+        <RouterLink to="/integrations" class="side-item" active-class="active" data-testid="nav-integrations">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+          </svg>
+          Integrations
+        </RouterLink>
+        <RouterLink to="/artifacts" class="side-item" active-class="active" data-testid="nav-artifacts">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          Artifacts
+        </RouterLink>
       </nav>
 
       <nav class="history" aria-label="Chat and workflow run history" data-testid="chat-history">
@@ -185,7 +218,7 @@ const groupedChats = computed(() => {
             :key="chat.kind + chat.id"
             :to="{ name: chat.kind, params: { id: chat.id } }"
             :class="['side-item', 'chat-link', { active: route.name === chat.kind && route.params.id === chat.id }]"
-            :title="`${chat.title} (${chat.provider || 'Workflow run'})`"
+            :title="chat.kind === 'run' ? `${chat.title} (run of ${chat.workflow})` : `${chat.title} (${chat.provider})`"
             :data-testid="`${chat.kind}-link-${chat.id}`"
           >
             <small v-if="chat.kind === 'run'">Run</small>

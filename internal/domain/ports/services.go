@@ -3,7 +3,7 @@ package ports
 import (
 	"context"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // RunService executes workflow definitions one run at a time. Within a run,
@@ -33,10 +33,25 @@ type RunService interface {
 	// the step to continue; empty continues every step that has partial
 	// output. It returns entity.ErrState when there is nothing to continue.
 	Continue(id, step string) error
+	// RetryStep runs one step of a failed or interrupted run again from
+	// scratch, then every step after it that needs it, even steps that
+	// succeeded before. Other unfinished steps stay as they are. The step's
+	// own prerequisites must have succeeded.
+	RetryStep(id, step string) error
 	// Cancel stops every running step of the run.
 	Cancel(id string) error
+	// Pause stops every running step of the run like Cancel, but leaves the
+	// run paused so Resume picks it up again.
+	Pause(id string) error
+	// Resume continues a paused run: stopped steps resume their CLI sessions
+	// (or partial output) and every unfinished step runs.
+	Resume(id string) error
 	// Get includes the text generated so far by a running attempt.
 	Get(id string) (entity.Run, error)
+	// Estimates returns, by step ID, how long each step of workflow usually
+	// takes, from earlier succeeded attempts. Steps that never succeeded are
+	// absent.
+	Estimates(workflow string) (map[string]entity.Estimate, error)
 	List() ([]entity.Run, error)
 	// Watch sends a snapshot of the run, then live text and a new snapshot
 	// after each change, until ctx ends. It returns entity.ErrNotFound
@@ -82,10 +97,4 @@ type WorkflowService interface {
 	Update(id string, def entity.Definition) error
 	// Delete returns entity.ErrWorkflowReadOnly for a bundled workflow.
 	Delete(id string) error
-}
-
-type StateryService interface {
-	Plan() ([]entity.Pipeline, error)
-	Execute(piplines []entity.Pipeline) (entity.FinalResult, error)
-	// Retry(piplines []entity.Pipeline,) (entity.FinalResult, error)
 }

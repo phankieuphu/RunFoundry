@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 // chatReplyTimeout bounds one provider call for a chat reply.
@@ -27,10 +27,28 @@ type ChatService struct {
 	wg         sync.WaitGroup
 	closed     bool
 	storageErr error
+	// titler writes chat titles after the first reply; nil keeps the first
+	// message's start.
+	titler TitleFunc
+	// titles holds AI titles of chats with a reply in progress, so the
+	// replying copy of the chat saves with its new title.
+	titles map[string]string
+	// titleCtx ends title requests when the service closes.
+	titleCtx    context.Context
+	stopTitling context.CancelFunc
+}
+
+// ChatOption configures a ChatService.
+type ChatOption func(*ChatService)
+
+// WithChatTitler names chats with short AI-written titles after their first
+// reply.
+func WithChatTitler(titler TitleFunc) ChatOption {
+	return func(s *ChatService) { s.titler = titler }
 }
 
 // NewChatService marks replies left pending by a previous process as interrupted.
-func NewChatService(runner *Runner, repository ports.ChatRepository) (ports.ChatService, error) {
+func NewChatService(runner *Runner, repository ports.ChatRepository, options ...ChatOption) (ports.ChatService, error) {
 	chats, err := repository.List()
 	if err != nil {
 		return nil, err
@@ -48,7 +66,13 @@ func NewChatService(runner *Runner, repository ports.ChatRepository) (ports.Chat
 			}
 		}
 	}
-	return &ChatService{runner: runner, feed: newFeed(), repository: repository, replies: make(map[string]context.CancelFunc)}, nil
+	service := &ChatService{runner: runner, feed: newFeed(), repository: repository,
+		replies: make(map[string]context.CancelFunc), titles: make(map[string]string)}
+	service.titleCtx, service.stopTitling = context.WithCancel(context.Background())
+	for _, option := range options {
+		option(service)
+	}
+	return service, nil
 }
 
 func (s *ChatService) Providers() []string {
@@ -157,7 +181,7 @@ func (s *ChatService) launch(chat entity.Chat) error {
 		return err
 	}
 	chat.Messages = append(chat.Messages, entity.Message{Role: entity.Assistant, State: entity.Running, Created: chat.Updated})
-	if err := s.repository.Save(chat); err != nil {
+	if err := s.repository.Save(s.withTitle(chat)); err != nil {
 		return err
 	}
 	s.feed.changed(chatKey(chat.ID))
@@ -209,8 +233,14 @@ func (s *ChatService) reply(ctx context.Context, chat entity.Chat, prompt string
 		chat.FinishReply(entity.Failed, partial.String(), detail)
 	default:
 		chat.FinishReply(entity.Succeeded, strings.TrimSpace(output), "")
+		if s.titler != nil && len(chat.Messages) == 2 {
+			s.wg.Add(1)
+			go s.nameChat(chat.ID, chat.Messages[0].Content, chat.Messages[1].Content)
+		}
 	}
 	chat.Updated = time.Now().UTC()
+	chat = s.withTitle(chat)
+	delete(s.titles, chat.ID)
 	if err := s.repository.Save(chat); err != nil {
 		s.storageErr = fmt.Errorf("save chat: %w", err)
 		return
@@ -228,7 +258,56 @@ func (s *ChatService) savePartial(chat *entity.Chat, text string) {
 		return
 	}
 	chat.Messages[len(chat.Messages)-1].Content = text
-	_ = s.repository.Save(*chat)
+	_ = s.repository.Save(s.withTitle(*chat))
+}
+
+// nameChat asks the titler for a title from the first exchange and stores
+// it. A failure keeps the first message's start as the title.
+func (s *ChatService) nameChat(id, question, answer string) {
+	defer s.wg.Done()
+	if len(answer) > 1000 {
+		answer = answer[:1000]
+	}
+	title, err := s.titler(s.titleCtx, "User: "+question+"\n\nAssistant: "+answer)
+	if err != nil {
+		return
+	}
+	_ = s.SetTitle(id, title)
+}
+
+// SetTitle renames a chat. A chat with a reply in progress keeps the title
+// when the reply is saved.
+func (s *ChatService) SetTitle(id, title string) error {
+	title = entity.ChatTitle(title)
+	if title == "" {
+		return fmt.Errorf("%w: title must not be empty", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("chat service is shutting down")
+	}
+	chat, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if s.replies[id] != nil {
+		s.titles[id] = title
+	}
+	chat.Title = title
+	if err := s.repository.Save(chat); err != nil {
+		return err
+	}
+	s.feed.changed(chatKey(id))
+	return nil
+}
+
+// withTitle gives chat the title set while it replies. The caller holds s.mu.
+func (s *ChatService) withTitle(chat entity.Chat) entity.Chat {
+	if title, ok := s.titles[chat.ID]; ok {
+		chat.Title = title
+	}
+	return chat
 }
 
 func (s *ChatService) Cancel(id string) error {
@@ -248,6 +327,7 @@ func (s *ChatService) Close() error {
 	for _, cancel := range s.replies {
 		cancel()
 	}
+	s.stopTitling()
 	s.mu.Unlock()
 	s.wg.Wait()
 	s.mu.Lock()

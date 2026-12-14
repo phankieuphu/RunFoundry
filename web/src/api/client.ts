@@ -1,6 +1,6 @@
 // Typed client for the Go JSON API under /api.
 
-export type RunState = 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted'
+export type RunState = 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted' | 'paused'
 
 export interface Info {
   live: boolean
@@ -12,6 +12,14 @@ export interface Step {
   id: string
   provider: string
   timeout?: string
+  /** Automatic retries when the step fails; undefined uses the workflow's retries. */
+  retries?: number
+  /** Agent step: AI model and reasoning effort; empty uses the CLI's default. */
+  model?: string
+  effort?: string
+  /** Agent step: library skills it follows and library scripts it may run, by name. */
+  skills?: string[]
+  scripts?: string[]
   /**
    * IDs of the steps this one waits for. A step without explicit needs waits
    * for the step before it, and the server spells that out here.
@@ -142,12 +150,16 @@ export interface WorkflowDraft {
   chatId: string
   id: string
   yaml: string
+  /** Automatic retries for steps that set none. */
+  retries?: number
   steps: EditableStep[]
 }
 
 export interface Workflow {
   id: string
   version: number
+  /** Automatic retries for steps that set none. */
+  retries?: number
   steps: Step[]
   /** Steps a run executes, with Run workflow steps expanded; absent when the same as steps. */
   runSteps?: Step[]
@@ -160,6 +172,8 @@ export function runStepsOf(workflow: Workflow): Step[] {
 
 export interface RunSummary {
   id: string
+  /** Short name: the brief's start, later an AI-written title. Absent on older runs. */
+  title?: string
   workflow: string
   state: RunState
   created: string
@@ -182,6 +196,13 @@ export interface Attempt {
   logs?: LogEntry[]
 }
 
+/** How long a step usually takes: the median of its recent succeeded attempts. */
+export interface StepEstimate {
+  ms: number
+  /** How many earlier attempts the estimate comes from. */
+  samples: number
+}
+
 export interface Run extends RunSummary {
   brief: string
   /** Local folder every step ran in, when one was chosen. */
@@ -200,6 +221,8 @@ export interface Run extends RunSummary {
   blocked: string[]
   /** Step IDs whose partial output Continue can pick up. */
   continuable: string[]
+  /** Steps that succeeded on work that has since run again; Retry or Continue runs them again. */
+  stale?: string[]
 }
 
 export interface ChatSummary {
@@ -235,6 +258,47 @@ export interface FolderList {
   truncated?: boolean
 }
 
+export interface ProviderStatus {
+  id: string
+  name: string
+  kind: 'cli' | 'api' | 'local' | 'shell'
+  description: string
+  defaultConcurrency: number
+  implemented: boolean
+  capabilities: {
+    streaming: boolean
+    workspace: boolean
+    sessionAuth: boolean
+    resume: boolean
+  }
+  available: boolean
+  version?: string
+  status?: string
+  error?: string
+}
+
+export interface IntegrationStatus {
+  id: string
+  name: string
+  kind: string
+  description: string
+  implemented: boolean
+  connected: boolean
+  account?: string
+  mode?: string
+  error?: string
+}
+
+export interface ArtifactSummary {
+  id: string
+  runId: string
+  workflow: string
+  name: string
+  contentType: string
+  created: string
+  downloadUrl: string
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -265,20 +329,47 @@ async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: strin
   return (await response.json()) as T
 }
 
+/** A skill or script in the user's library. */
+export interface LibraryItem {
+  name: string
+  /** One line: tells the agent what it is for. */
+  description: string
+  /** Markdown instructions for a skill; source code for a script. */
+  content: string
+}
+
+export type LibraryKind = 'skills' | 'scripts'
+
 export const api = {
   info: () => request<Info>('GET', '/info'),
+  providers: () => request<ProviderStatus[]>('GET', '/providers'),
+  integrations: () => request<IntegrationStatus[]>('GET', '/integrations'),
+  artifacts: () => request<ArtifactSummary[]>('GET', '/artifacts'),
+  /** The user's skills or scripts, sorted by name. */
+  library: (kind: LibraryKind) => request<LibraryItem[]>('GET', `/${kind}`),
+  saveLibraryItem: (kind: LibraryKind, item: LibraryItem) =>
+    request<LibraryItem>('PUT', `/${kind}/${encodeURIComponent(item.name)}`, {
+      name: item.name,
+      description: item.description,
+      content: item.content,
+    }),
+  deleteLibraryItem: (kind: LibraryKind, name: string) =>
+    request<void>('DELETE', `/${kind}/${encodeURIComponent(name)}`),
   workflows: () => request<Workflow[]>('GET', '/workflows'),
   workflow: (id: string) => request<Workflow>('GET', `/workflows/${encodeURIComponent(id)}`),
   createWorkflow: (yaml: string) => request<Workflow>('POST', '/workflows', { yaml }),
   draftWorkflow: (description: string, provider: string, currentYaml?: string, chatId?: string) =>
     request<WorkflowDraft>('POST', '/workflows/draft', { description, provider, currentYaml, chatId }),
   workflowDefinition: (id: string) =>
-    request<{ yaml: string; steps: EditableStep[] }>('GET', `/workflows/${encodeURIComponent(id)}/definition`),
+    request<{ yaml: string; retries?: number; steps: EditableStep[] }>('GET', `/workflows/${encodeURIComponent(id)}/definition`),
   updateWorkflow: (id: string, yaml: string) =>
     request<Workflow>('PUT', `/workflows/${encodeURIComponent(id)}/definition`, { yaml }),
   deleteWorkflow: (id: string) => request<void>('DELETE', `/workflows/${encodeURIComponent(id)}`),
   runs: () => request<RunSummary[]>('GET', '/runs'),
   run: (id: string) => request<Run>('GET', `/runs/${encodeURIComponent(id)}`),
+  /** Estimated duration of each step of a workflow, keyed by step ID, from its earlier runs. */
+  estimates: (workflowId: string) =>
+    request<{ steps: Record<string, StepEstimate> }>('GET', `/workflows/${encodeURIComponent(workflowId)}/estimates`),
   /** workspace is an optional absolute folder path that every step runs in. */
   startRun: (workflow: string, inputs: Record<string, string>, workspace?: string, github?: RunGitHub, jira?: RunJira) =>
     request<{ id: string }>('POST', '/runs', {
@@ -310,7 +401,13 @@ export const api = {
   folders: (path?: string) =>
     request<FolderList>('GET', `/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   cancelRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/cancel`),
-  retryRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/retry`),
+  /** Stop every running step but keep the run resumable (sessions and files are kept). */
+  pauseRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/pause`),
+  /** Pick a paused run up again: stopped steps resume their sessions, the rest run as usual. */
+  resumeRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/resume`),
+  /** Retry every unfinished step, or with step, only that step and the steps that need it. */
+  retryRun: (id: string, step?: string) =>
+    request<void>('POST', `/runs/${encodeURIComponent(id)}/retry${step ? `?step=${encodeURIComponent(step)}` : ''}`),
   /**
    * Finish a stopped step from its partial output instead of starting it over.
    * Without step, every step with partial output continues.

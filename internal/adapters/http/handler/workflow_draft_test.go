@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 type draftTestChat struct{ ports.ChatService }

@@ -51,7 +51,8 @@ defineProps<{ state: RunState | 'pending' | 'blocked' }>()
   background: var(--app-danger-bg);
   border-color: transparent;
 }
-.interrupted {
+.interrupted,
+.paused {
   color: var(--app-warning);
   background: var(--app-warning-bg);
   border-color: transparent;

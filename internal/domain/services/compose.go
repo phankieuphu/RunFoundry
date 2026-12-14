@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 const (
@@ -46,8 +46,8 @@ func expand(def entity.Definition, lookup entity.WorkflowLookup) (entity.Definit
 		}
 		return lookup(id)
 	}
-	out := entity.Definition{Version: def.Version, ID: def.ID}
-	if err := expandInto(&out.Steps, def, "", inputBrief, nil, []string{def.ID}, find); err != nil {
+	out := entity.Definition{Version: def.Version, ID: def.ID, Retries: def.Retries}
+	if err := expandInto(&out.Steps, def, "", inputBrief, nil, []string{def.ID}, find, def.Retries); err != nil {
 		return entity.Definition{}, err
 	}
 	return out, nil
@@ -58,7 +58,10 @@ func expand(def entity.Definition, lookup entity.WorkflowLookup) (entity.Definit
 // in def's templates, rootNeeds is what steps of def that wait for nothing
 // wait for instead, and path lists the workflows being expanded, outermost
 // first.
-func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string, rootNeeds, path []string, lookup entity.WorkflowLookup) error {
+//
+// retries is the automatic retries for steps of def that set none: the Run
+// workflow step's own retries, else def's, else what applied to its parent.
+func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string, rootNeeds, path []string, lookup entity.WorkflowLookup, retries int) error {
 	prefix := ""
 	if group != "" {
 		prefix = group + "/"
@@ -83,6 +86,10 @@ func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string
 		step.Labels = slices.Clone(step.Labels)
 		if step.Uses == "" {
 			step.Needs = &needs
+			if step.Retries == nil && retries != 0 {
+				inherited := retries
+				step.Retries = &inherited
+			}
 			*steps = append(*steps, step)
 			continue
 		}
@@ -103,7 +110,14 @@ func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string
 		}
 		start := len(*steps)
 		childPath := append(slices.Clip(path), step.Uses)
-		if err := expandInto(steps, child, step.ID, childBrief, needs, childPath, lookup); err != nil {
+		childRetries := retries
+		switch {
+		case step.Retries != nil:
+			childRetries = *step.Retries
+		case child.Retries != 0:
+			childRetries = child.Retries
+		}
+		if err := expandInto(steps, child, step.ID, childBrief, needs, childPath, lookup, childRetries); err != nil {
 			return err
 		}
 		if len(*steps) > maxExpandedSteps {

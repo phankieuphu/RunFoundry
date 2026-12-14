@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/ports"
 )
 
 // img-src and media-src allow remote https/http and data/blob URLs so chat
@@ -23,31 +23,53 @@ type Options struct {
 	DraftAgent func(context.Context, string, string) (string, error)
 	// Chats is optional; nil leaves out the /api/chats endpoints.
 	Chats ports.ChatService
+	// Library is optional; nil leaves out the /api/skills and /api/scripts
+	// endpoints.
+	Library ports.Library
 	// GitHub is optional; nil leaves out the /api/github endpoints.
 	GitHub ports.GitHub
 	// Jira is optional; nil leaves out the /api/jira endpoints.
 	Jira ports.Jira
 	Live bool
+	// AuthToken, when non-empty, protects all /api/* endpoints with Bearer auth.
+	AuthToken string
+	// ProviderStatus optionally overrides live provider health checks (used in tests).
+	ProviderStatus func(context.Context) []ports.ProviderStatus
 	// UI holds the built Vue app (index.html and assets/); nil serves only /api.
 	UI fs.FS
 }
 
 type handler struct {
-	draftAgent func(context.Context, string, string) (string, error)
-	service    ports.RunService
-	workflows  ports.WorkflowService
-	chats      ports.ChatService
-	github     ports.GitHub
-	jira       ports.Jira
-	live       bool
+	draftAgent     func(context.Context, string, string) (string, error)
+	service        ports.RunService
+	workflows      ports.WorkflowService
+	chats          ports.ChatService
+	library        ports.Library
+	github         ports.GitHub
+	jira           ports.Jira
+	live           bool
+	providerStatus func(context.Context) []ports.ProviderStatus
 }
 
 // New returns the app handler. Requests must use host as their Host header.
 func New(host string, options Options) http.Handler {
-	h := &handler{draftAgent: options.DraftAgent, service: options.Runs, workflows: options.Workflows, chats: options.Chats, github: options.GitHub, jira: options.Jira, live: options.Live}
+	h := &handler{
+		draftAgent:     options.DraftAgent,
+		service:        options.Runs,
+		workflows:      options.Workflows,
+		chats:          options.Chats,
+		library:        options.Library,
+		github:         options.GitHub,
+		jira:           options.Jira,
+		live:           options.Live,
+		providerStatus: options.ProviderStatus,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/info", h.info)
+	mux.HandleFunc("GET /api/providers", h.listProviders)
+	mux.HandleFunc("GET /api/integrations", h.listIntegrations)
+	mux.HandleFunc("GET /api/artifacts", h.listArtifacts)
 	if h.workflows != nil {
 		mux.HandleFunc("GET /api/workflows", h.listWorkflows)
 		mux.HandleFunc("POST /api/workflows", h.createWorkflow)
@@ -55,6 +77,7 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("GET /api/workflows/{id}", h.getWorkflow)
 		mux.HandleFunc("DELETE /api/workflows/{id}", h.deleteWorkflow)
 		mux.HandleFunc("GET /api/workflows/{id}/definition", h.getWorkflowDefinition)
+		mux.HandleFunc("GET /api/workflows/{id}/estimates", h.getEstimates)
 		mux.HandleFunc("PUT /api/workflows/{id}/definition", h.updateWorkflowDefinition)
 	}
 	mux.HandleFunc("GET /api/folders", listFolders)
@@ -68,10 +91,22 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("GET /api/jira/account", h.jiraAccount)
 		mux.HandleFunc("GET /api/jira/projects", h.jiraProjects)
 	}
+	if options.Library != nil {
+		mux.HandleFunc("GET /api/skills", h.listSkills)
+		mux.HandleFunc("GET /api/skills/{name}", h.getSkill)
+		mux.HandleFunc("PUT /api/skills/{name}", h.saveSkill)
+		mux.HandleFunc("DELETE /api/skills/{name}", h.deleteSkill)
+		mux.HandleFunc("GET /api/scripts", h.listScripts)
+		mux.HandleFunc("GET /api/scripts/{name}", h.getScript)
+		mux.HandleFunc("PUT /api/scripts/{name}", h.saveScript)
+		mux.HandleFunc("DELETE /api/scripts/{name}", h.deleteScript)
+	}
 	mux.HandleFunc("GET /api/runs", h.listRuns)
 	mux.HandleFunc("POST /api/runs", h.startRun)
 	mux.HandleFunc("GET /api/runs/{id}", h.getRun)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", h.cancelRun)
+	mux.HandleFunc("POST /api/runs/{id}/pause", h.pauseRun)
+	mux.HandleFunc("POST /api/runs/{id}/resume", h.resumeRun)
 	mux.HandleFunc("POST /api/runs/{id}/retry", h.retryRun)
 	mux.HandleFunc("POST /api/runs/{id}/continue", h.continueRun)
 	mux.HandleFunc("GET /api/runs/{id}/events", h.runEvents)
@@ -89,7 +124,7 @@ func New(host string, options Options) http.Handler {
 	})
 	mux.Handle("/", newStatic(options.UI))
 
-	protected := http.NewCrossOriginProtection().Handler(mux)
+	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, mux))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			http.Error(w, "unexpected host", http.StatusForbidden)

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 const bundledYAML = `version: 1

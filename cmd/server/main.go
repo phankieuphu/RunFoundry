@@ -9,8 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"ai-workflow-runner/config"
-	"ai-workflow-runner/internal/application"
+	"runfoundry/config"
+	"runfoundry/internal/application"
 )
 
 func main() {

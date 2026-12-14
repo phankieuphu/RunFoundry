@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // feed keeps the text being generated for each live item and wakes watchers
