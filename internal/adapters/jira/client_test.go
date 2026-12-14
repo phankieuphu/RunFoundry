@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // fakeJira serves the parts of the Jira REST API the client uses.

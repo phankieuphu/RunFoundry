@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // ResolveWorkspace turns a folder path from the user into the absolute,

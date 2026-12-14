@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 // readNotes is an agent that reads notes.txt from the folder it was given.

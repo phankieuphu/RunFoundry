@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 type memoryWorkflows struct {

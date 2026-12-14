@@ -1,4 +1,4 @@
-BINARY  := ai-workflow-runner
+BINARY  := runfoundry
 PKG     := ./cmd/server
 BIN_DIR := bin
 
@@ -7,13 +7,13 @@ PROVIDER  ?= claude
 TIMEOUT   ?= 2m
 ARGS      ?=
 
-DB_NAME      ?= ai_workflow_runner
+DB_NAME      ?= runfoundry
 DATABASE_URL ?= postgres://localhost:5432/$(DB_NAME)?sslmode=disable
 export DATABASE_URL
 
 .DEFAULT_GOAL := help
 
-.PHONY: help db-create db-drop db-psql run run-live run-dev check-providers prompt web-install web-dev web-build web-check build test test-race cover fmt vet tidy check clean
+.PHONY: help db-create db-drop db-psql run run-live run-live-readonly run-dev check-providers prompt web-install web-dev web-build web-check build test test-race cover fmt vet tidy check clean
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -34,7 +34,10 @@ db-psql: ## Open psql on the run database
 run: ## Run the web app with the bundled demo provider
 	go run $(PKG) -port $(PORT) $(ARGS)
 
-run-live: ## Run the web app using signed-in provider CLIs
+run-live: ## Run with signed-in provider CLIs that can edit files and run any command (full access)
+	go run $(PKG) -live -full-access -port $(PORT) $(ARGS)
+
+run-live-readonly: ## Run with signed-in provider CLIs limited to reading files (sandboxed)
 	go run $(PKG) -live -port $(PORT) $(ARGS)
 
 run-dev: ## Run the web app loading workflows from ./workflows on disk

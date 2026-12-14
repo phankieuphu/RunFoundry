@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 func TestGitHubStepRoundTrip(t *testing.T) {

@@ -3,7 +3,7 @@ package ports
 import (
 	"context"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // Jira reads from and writes to Jira as the user its credentials belong to.

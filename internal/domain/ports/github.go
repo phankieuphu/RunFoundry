@@ -3,7 +3,7 @@ package ports
 import (
 	"context"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // GitHub reads from and writes to GitHub as the signed-in CLI user. It never
@@ -17,6 +17,9 @@ type GitHub interface {
 	// Repositories lists repositories of owner, most recently updated first.
 	// An empty owner means the signed-in user.
 	Repositories(ctx context.Context, owner string) ([]entity.Repository, error)
+	// Clone clones repo into dir, which must not exist yet. It works for an
+	// empty repository too. Cloning only reads, so dry-run mode clones as well.
+	Clone(ctx context.Context, repo, dir string) error
 	// PullRequests lists the open pull requests of repo.
 	PullRequests(ctx context.Context, repo string) ([]entity.PullRequestSummary, error)
 	// ReadPullRequest returns a pull request as Markdown: its details,

@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 
-	"ai-workflow-runner/internal/adapters/database/models"
-	"ai-workflow-runner/internal/domain/entity"
-	"ai-workflow-runner/internal/domain/ports"
+	"runfoundry/internal/adapters/database/models"
+	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 type ChatRepository struct {

@@ -1,4 +1,4 @@
-module ai-workflow-runner
+module runfoundry
 
 go 1.27.3
 

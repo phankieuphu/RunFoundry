@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"ai-workflow-runner/internal/domain/entity"
+	"runfoundry/internal/domain/entity"
 )
 
 // fakeGH writes a gh stand-in that saves its arguments and stdin, then runs
