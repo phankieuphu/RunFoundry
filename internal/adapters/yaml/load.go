@@ -6,8 +6,8 @@ import (
 	"io"
 	"io/fs"
 
-	"runfoundry/internal/domain/entity"
 	yamlv3 "gopkg.in/yaml.v3"
+	"runfoundry/internal/domain/entity"
 )
 
 func Load(files fs.FS) (map[string]entity.Definition, error) {
