@@ -2,7 +2,13 @@
 
 > **Jenkins for the AI agent era.**
 
-A lightweight, self-hosted AI automation and orchestration platform built with Go, Vue 3, and PostgreSQL. Define declarative YAML workflows, execute sequential and DAG-based parallel steps using your locally signed-in AI CLIs (Codex, Claude Code, Antigravity), integrate with GitHub and Jira, and inspect live streaming logs, runs, and downloadable artifacts — all in a single standalone binary.
+A lightweight, self-hosted AI automation and orchestration platform built with Go, Vue 3, and PostgreSQL. Define declarative YAML workflows, attach local files directly as prompts, execute sequential and DAG-based parallel steps using your locally signed-in AI CLIs (Codex, Claude Code, Antigravity), integrate with GitHub and Jira, and inspect live animated DAGs, streaming logs, runs, and downloadable artifacts — all in a single standalone binary.
+
+## Demo
+
+![RunFoundry live demo — attach an RFC file as prompt, execute a 4-stage parallel DAG across Claude, Codex, and Antigravity, and inspect live streaming output](docs/assets/runfoundry-demo.gif)
+
+> **Full 720p HD video:** [docs/assets/runfoundry-demo.mp4](docs/assets/runfoundry-demo.mp4) · **Live DAG screenshot:** [docs/assets/demo-live-dag.png](docs/assets/demo-live-dag.png)
 
 ### Documentation
 - [System Architecture, ERD & Execution Sequence](docs/architecture.md)
