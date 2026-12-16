@@ -8,6 +8,13 @@ import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { parallelGroups } from '@/lib/parallel'
+import {
+  composePromptWithFiles,
+  formatFileSize,
+  PROMPT_FILE_ACCEPT,
+  readPromptFile,
+  type AttachedPromptFile,
+} from '@/lib/promptFile'
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
@@ -15,6 +22,9 @@ const router = useRouter()
 const workflow = ref<Workflow | null>(null)
 const loadError = ref('')
 const brief = ref('')
+const attachedFiles = ref<AttachedPromptFile[]>([])
+const fileError = ref('')
+const dragging = ref(false)
 const workspace = ref('')
 const githubRepo = ref('')
 const pullRequests = ref<Record<string, number | undefined>>({})
@@ -27,6 +37,7 @@ const needsRepo = computed(
 // Steps that wait for the same steps start together; the preview stacks them.
 const stepGroups = computed(() => (workflow.value ? parallelGroups(workflow.value.steps, (step) => step.needs) : []))
 const submitting = ref(false)
+const canStart = computed(() => !submitting.value && (brief.value.trim() !== '' || attachedFiles.value.length > 0))
 
 function stepKind(step: Workflow['steps'][number]): string {
   if (step.uses) return `runs ${step.uses}`
@@ -35,6 +46,7 @@ function stepKind(step: Workflow['steps'][number]): string {
 }
 const submitError = ref('')
 const briefEl = ref<HTMLTextAreaElement>()
+const fileInput = ref<HTMLInputElement>()
 
 onMounted(async () => {
   try {
@@ -45,14 +57,82 @@ onMounted(async () => {
   briefEl.value?.focus()
 })
 
+async function addFiles(list: FileList | File[]) {
+  fileError.value = ''
+  for (const file of Array.from(list)) {
+    try {
+      const read = await readPromptFile(file)
+      const existing = attachedFiles.value.findIndex((f) => f.name === read.name)
+      if (existing >= 0) {
+        attachedFiles.value.splice(existing, 1, read)
+      } else {
+        attachedFiles.value.push(read)
+      }
+    } catch (e) {
+      fileError.value = e instanceof Error ? e.message : 'Could not read file.'
+    }
+  }
+}
+
+function openFilePicker() {
+  if (submitting.value) return
+  fileInput.value?.click()
+}
+
+async function onFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files && input.files.length > 0) {
+    await addFiles(input.files)
+  }
+  input.value = ''
+}
+
+function removeFile(id: string) {
+  attachedFiles.value = attachedFiles.value.filter((f) => f.id !== id)
+  fileError.value = ''
+}
+
+function insertIntoBrief(file: AttachedPromptFile) {
+  brief.value = brief.value.trim() ? `${brief.value.trimEnd()}\n\n${file.content}` : file.content
+  removeFile(file.id)
+  briefEl.value?.focus()
+}
+
+function onDragOver(event: DragEvent) {
+  if (event.dataTransfer?.types.includes('Files')) {
+    event.preventDefault()
+    dragging.value = true
+  }
+}
+
+function onDragLeave(event: DragEvent) {
+  const current = event.currentTarget as HTMLElement | null
+  const related = event.relatedTarget as Node | null
+  if (!current || !related || !current.contains(related)) {
+    dragging.value = false
+  }
+}
+
+async function onDrop(event: DragEvent) {
+  dragging.value = false
+  if (submitting.value) return
+  const files = event.dataTransfer?.files
+  if (files && files.length > 0) {
+    event.preventDefault()
+    await addFiles(files)
+  }
+}
+
 async function start() {
-  if (submitting.value || !brief.value.trim()) return
+  if (!canStart.value) return
   submitting.value = true
   submitError.value = ''
+  fileError.value = ''
   try {
+    const composedBrief = composePromptWithFiles(brief.value, attachedFiles.value)
     const numbers: Record<string, number> = {}
     for (const [step, n] of Object.entries(pullRequests.value)) if (n) numbers[step] = n
-    const { id } = await api.startRun(props.id, { brief: brief.value }, workspace.value, {
+    const { id } = await api.startRun(props.id, { brief: composedBrief }, workspace.value, {
       repo: needsRepo.value ? githubRepo.value : undefined,
       pullRequests: numbers,
     }, { project: jiraProject.value, issues: jiraIssues.value })
@@ -151,11 +231,76 @@ function onKeydown(event: KeyboardEvent) {
           :disabled="submitting"
           class="field"
         />
-        <div class="field">
+        <div
+          :class="['field', 'brief-field', { dragging }]"
+          @dragover="onDragOver"
+          @dragleave="onDragLeave"
+          @drop="onDrop"
+        >
+          <input
+            ref="fileInput"
+            type="file"
+            class="visually-hidden"
+            :accept="PROMPT_FILE_ACCEPT"
+            multiple
+            data-testid="new-run-file-input"
+            @change="onFileChange"
+          />
           <div class="field-head">
             <label for="new-run-brief">Brief</label>
-            <span class="field-hint">Passed as <code v-pre>{{ input.brief }}</code></span>
+            <div class="field-head-right">
+              <button
+                type="button"
+                class="attach-btn"
+                title="Attach a text, Markdown, or code file as the prompt"
+                :disabled="submitting"
+                data-testid="new-run-attach-file"
+                @click="openFilePicker"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+                <span>Attach file</span>
+              </button>
+              <span class="field-hint">Passed as <code v-pre>{{ input.brief }}</code></span>
+            </div>
           </div>
+
+          <div v-if="attachedFiles.length" class="attached-list" data-testid="new-run-attachments">
+            <div
+              v-for="file in attachedFiles"
+              :key="file.id"
+              class="attached-chip"
+              data-testid="new-run-attached-file"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+              </svg>
+              <span class="attached-name">{{ file.name }}</span>
+              <span class="attached-size">{{ formatFileSize(file.size) }}</span>
+              <button
+                type="button"
+                class="attached-action"
+                title="Load file text into the editor so you can modify it"
+                data-testid="new-run-insert-file"
+                @click="insertIntoBrief(file)"
+              >
+                Edit in brief
+              </button>
+              <button
+                type="button"
+                class="attached-remove"
+                :aria-label="`Remove ${file.name}`"
+                title="Remove file"
+                data-testid="new-run-remove-file"
+                @click="removeFile(file.id)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
           <textarea
             id="new-run-brief"
             ref="briefEl"
@@ -164,16 +309,17 @@ function onKeydown(event: KeyboardEvent) {
             class="brief-textarea"
             data-testid="new-run-brief"
             rows="8"
-            required
-            placeholder="Describe the goal, context, or content for this workflow run…"
-            :aria-invalid="submitError ? true : undefined"
+            :required="attachedFiles.length === 0"
+            :placeholder="attachedFiles.length ? 'Optional extra instructions (your attached file will be sent as the prompt)…' : 'Describe the goal, context, or content for this workflow run — or drop/attach a file…'"
+            :aria-invalid="submitError || fileError ? true : undefined"
             @keydown="onKeydown"
           ></textarea>
+          <p v-if="fileError" role="alert" class="field-error" data-testid="new-run-file-error">{{ fileError }}</p>
           <p v-if="submitError" role="alert" class="field-error" data-testid="new-run-error">{{ submitError }}</p>
         </div>
 
         <footer class="form-footer">
-          <span class="shortcut-hint">Tip: Press ⌘/Ctrl + Enter to start</span>
+          <span class="shortcut-hint">Tip: Press ⌘/Ctrl + Enter to start · Drop a file to attach as prompt</span>
           <div class="form-actions">
             <RouterLink to="/workflows" class="btn-secondary">Cancel</RouterLink>
             <button
@@ -181,7 +327,7 @@ function onKeydown(event: KeyboardEvent) {
               class="btn-primary"
               data-testid="new-run-submit"
               :aria-busy="submitting"
-              :disabled="submitting || !brief.trim()"
+              :disabled="!canStart"
             >
               <svg v-if="!submitting" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M8 5.14v14l11-7-11-7Z" />
@@ -397,17 +543,136 @@ function onKeydown(event: KeyboardEvent) {
 .workspace-field-wrap {
   padding-bottom: 0;
 }
+.brief-field {
+  transition: background-color 0.15s ease;
+}
+.brief-field.dragging {
+  background: color-mix(in srgb, var(--app-accent) 6%, var(--app-card-bg));
+}
+.brief-field.dragging .brief-textarea {
+  border-style: dashed;
+  border-color: var(--app-accent);
+}
 .field-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
+}
+.field-head-right {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
 }
 .field-head label {
   margin: 0;
   font-size: 0.875rem;
   font-weight: 600;
+  color: var(--app-text);
+}
+.attach-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: auto;
+  margin: 0;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.45rem;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.attach-btn:hover:not(:disabled) {
+  background: var(--app-surface);
+  border-color: color-mix(in srgb, var(--app-accent) 50%, var(--app-border));
+}
+.attach-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.attach-btn svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex: none;
+}
+.attached-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.6rem;
+}
+.attached-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.25rem 0.45rem 0.25rem 0.55rem;
+  border: 1px solid color-mix(in srgb, var(--app-accent) 35%, var(--app-border));
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--app-accent) 10%, var(--app-surface));
+  font-size: 0.8rem;
+  color: var(--app-text);
+}
+.attached-chip svg {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex: none;
+  color: var(--app-accent);
+}
+.attached-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 16rem;
+}
+.attached-size {
+  color: var(--app-muted);
+  font-size: 0.72rem;
+  flex: none;
+}
+.attached-action {
+  width: auto;
+  margin: 0 0 0 0.15rem;
+  padding: 0.12rem 0.42rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.35rem;
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.attached-action:hover {
+  background: var(--app-surface);
+}
+.attached-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+}
+.attached-remove:hover {
+  background: var(--app-surface-hover);
   color: var(--app-text);
 }
 .field-hint {

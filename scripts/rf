@@ -11,7 +11,7 @@
 #   scripts/rf pause <run>                   stop the running steps, keep the run resumable
 #   scripts/rf resume <run>                  resume a paused run (stopped steps resume their sessions)
 #   scripts/rf cancel <run>                  cancel a running run (final: no Retry or Continue)
-#   scripts/rf start <workflow> <brief> [--repo owner/name] [--workspace dir]
+#   scripts/rf start <workflow> (<brief> | --brief-file <path>) [--repo owner/name] [--workspace dir]
 #   scripts/rf providers                     provider CLIs and their status
 #   scripts/rf estimates <workflow>          usual step durations
 #
@@ -160,17 +160,33 @@ cancel)
 
 start)
   workflow=${1:-}
-  brief=${2:-}
-  [[ -n $workflow && -n $brief ]] || die "usage: rf start <workflow> <brief> [--repo owner/name] [--workspace dir]"
-  shift 2
+  [[ -n $workflow ]] || die "usage: rf start <workflow> (<brief> | --brief-file <path>) [--repo owner/name] [--workspace dir]"
+  shift
+  brief=""
+  brief_file=""
   repo="" workspace=""
+  if [[ $# -gt 0 && $1 != --* ]]; then
+    brief=$1
+    shift
+  fi
   while [[ $# -gt 0 ]]; do
     case $1 in
+    --brief-file | -f) brief_file=$2; shift 2 ;;
     --repo) repo=$2; shift 2 ;;
     --workspace) workspace=$2; shift 2 ;;
     *) die "unknown option $1" ;;
     esac
   done
+  if [[ -n $brief_file ]]; then
+    [[ -f $brief_file ]] || die "brief file not found: $brief_file"
+    file_content=$(cat "$brief_file")
+    if [[ -n $brief ]]; then
+      brief="$brief"$'\n\n'"--- File: $(basename "$brief_file") ---"$'\n'"$file_content"
+    else
+      brief=$file_content
+    fi
+  fi
+  [[ -n $brief ]] || die "usage: rf start <workflow> (<brief> | --brief-file <path>) [--repo owner/name] [--workspace dir]"
   body=$(jq -n --arg w "$workflow" --arg b "$brief" --arg r "$repo" --arg d "$workspace" \
     '{workflow: $w, inputs: {brief: $b}} + (if $r != "" then {githubRepo: $r} else {} end) + (if $d != "" then {workspace: $d} else {} end)')
   api POST /api/runs "$body" | jq -r '"started run \(.id)\n\("'"$URL"'")/runs/\(.id)"'

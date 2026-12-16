@@ -90,6 +90,7 @@ async function send(content: string) {
   try {
     await api.sendMessage(props.id, content)
     draft.value = ''
+    composer.value?.clearFiles()
   } catch (e) {
     actionError.value = errorMessage(e)
   } finally {

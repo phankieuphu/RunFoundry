@@ -12,7 +12,7 @@ A lightweight, self-hosted AI automation and orchestration platform built with G
 - [Technical Decision Records (ADR-0001)](docs/adr/0001-modular-monolith-and-cli-providers.md)
 - [Refactoring Report & Roadmap](docs/refactoring-report.md)
 
-> **Status.** Working today: RunFoundry console (Dashboard, Chat, Workflows, Runs, Agents, Providers, Integrations, Artifacts, Settings), YAML workflows (bundled + editable with drag-and-drop & AI drafting chat), DAG parallel steps, nested workflows (`uses`), GitHub and Jira steps, workspace folders, per-step model/effort/retries, per-provider concurrency caps, live SSE streaming, versioned PostgreSQL migrations, and optional Bearer token auth (`RUNFOUNDRY_AUTH_TOKEN`). **Planned:** runtime approval gates, conditional `when` step execution, Agentic orchestrator mode, cron/webhook scheduler, and additional providers (Gemini CLI, OpenCode, Local LLMs, Shell).
+> **Status.** Ready for release: RunFoundry console (Dashboard, Chat & Prompt Run, Workflows, Runs, Library, Agents, Providers, Integrations, Artifacts, Settings), **attach local files (`.md`, `.txt`, `.yaml`, code) as prompts or workflow briefs** via picker or drag-and-drop, declarative YAML workflows (bundled + editable with drag-and-drop & AI drafting chat), DAG parallel steps, nested workflows (`uses`), reusable Skills & Scripts library, GitHub and Jira steps, workspace folders, per-step model/effort/retries, per-provider concurrency caps, pause/resume & session continuation, live SSE streaming, versioned PostgreSQL migrations, and optional Bearer token auth (`RUNFOUNDRY_AUTH_TOKEN`). **Planned:** runtime approval gates, conditional `when` step execution, Agentic orchestrator mode, cron/webhook scheduler, and additional providers (Gemini CLI, OpenCode, Local LLMs, Shell).
 
 ## Contents
 
@@ -66,13 +66,14 @@ Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make 
 Operating runs from the terminal (needs `curl` and `jq`; `RF_URL` changes the server):
 
 ```sh
-scripts/rf list                      # recent runs
-scripts/rf status <run|prefix|last>  # every step: state, provider, duration, attempts, error; the run folder
-scripts/rf logs <run> <step>         # the step's latest attempt logs (output: its answer)
-scripts/rf watch <run>               # print changes until the run stops
-scripts/rf continue <run> [step]     # resume a stopped step's session
-scripts/rf retry <run> [step]        # Retry step, or every unfinished step
-scripts/probe-provider.sh antigravity  # tiny prompt through one CLI; shows the CLI's own error
+scripts/rf list                                              # recent runs
+scripts/rf start architecture-debate --brief-file spec.md    # start a run from a local prompt file
+scripts/rf status <run|prefix|last>                          # every step: state, provider, duration, attempts, error; the run folder
+scripts/rf logs <run> <step>                                 # the step's latest attempt logs (output: its answer)
+scripts/rf watch <run>                                       # print changes until the run stops
+scripts/rf continue <run> [step]                             # resume a stopped step's session
+scripts/rf retry <run> [step]                                # Retry step, or every unfinished step
+scripts/probe-provider.sh antigravity                        # tiny prompt through one CLI; shows the CLI's own error
 ```
 
 Claude Code skills for this repository are in `.claude/skills/`: `runfoundry-runs` (debug, retry and finish runs without losing work), `runfoundry-workflow` (write workflow YAML) and `runfoundry-dev` (change the code: where things live, checks, repo rules).
@@ -236,12 +237,16 @@ The UI is a Vue 3 single-page app in `web/`, built with Vite and TypeScript. It 
 
 | Screen | Route | Purpose |
 |---|---|---|
-| Chat (home) | `/` | Default screen. A **Workflow** dropdown: *None* starts a chat with the chosen provider; a workflow starts a run with the message as its brief, with the workspace, GitHub and Jira pickers it needs |
-| Sidebar | every screen | Chats and runs, newest first, grouped by day, with their AI-written titles; settings (default chat and workflow provider, kept in the browser) and light/dark theme |
-| Catalog | `/workflows` | Workflows with their runs. **Add workflow**, edit and delete open the editor in place (see [The workflow editor](#the-workflow-editor)) |
-| New run | `/workflows/:id/run` | Run form: brief, workspace folder, GitHub repository and pull requests, Jira project and issues, as the workflow needs. Generated from the workflow's `inputs` later |
-| Chat | `/chats/:id` | Conversation; Enter sends, Stop cancels the reply in progress. The reply streams in over SSE |
-| Run | `/runs/:id` | Steps (parallel groups, nested workflows), attempts and logs, live output over SSE, time estimates; Cancel / Retry / Retry step / Continue / Download Markdown. Approve later |
+| Chat & Prompt Run (home) | `/` | Default screen. Type a prompt or **attach a file (`.md`, `.txt`, code, YAML)** via button or drag-and-drop. Use the **Workflow** dropdown: *No workflow* starts a chat with the chosen provider; selecting a workflow starts a run with the prompt/file as its brief, alongside any workspace, GitHub, and Jira pickers |
+| Dashboard | `/dashboard` | Platform overview: workflow count, run totals, success rate, live provider health, and recent runs |
+| Sidebar | every screen | Primary navigation plus chats and runs, newest first, grouped by day, with AI-written titles; settings (default chat and workflow provider) and light/dark theme |
+| Workflows | `/workflows` | Workflow catalog with run history. **Add workflow**, edit, drag-and-drop step ordering, and AI drafting chat (see [The workflow editor](#the-workflow-editor)) |
+| New run | `/workflows/:id/run` | Run form: brief textarea **with Attach file / drag-and-drop support** (send attached file directly or insert into the brief editor), workspace folder, GitHub repo/PRs, and Jira project/issues |
+| Runs | `/runs` | Filterable list of all workflow runs with state badges and quick navigation |
+| Run | `/runs/:id` | Live step pipeline (parallel groups, nested workflows), attempts and logs, streaming output over SSE, time estimates; Pause / Resume / Cancel / Retry / Retry step / Continue / Download Markdown |
+| Chat | `/chats/:id` | Conversation with file attachment support; Enter sends, Stop cancels the reply in progress. Replies stream in over SSE |
+| Library | `/library` | Create and edit reusable **Skills** (Markdown instructions) and **Scripts** attached to agent steps |
+| Agents, Providers, Integrations, Artifacts | `/agents`, `/providers`, `/integrations`, `/artifacts` | Inspect agent step definitions, CLI provider health/versions, GitHub/Jira connection status, and downloadable run outputs |
 
 How it is served and built:
 
@@ -750,19 +755,20 @@ internal/adapters/
   aiprovider/               CLI providers (sandbox, full access, model flags), demo provider, availability checks
   github/                   gh CLI client and its dry-run wrapper
   jira/                     Jira REST client and its dry-run wrapper
-  database/                 models (stored JSON format), provider (connection, schema, single-instance lock)
+  library/                  file-backed skills and scripts library
+  database/                 models (stored JSON format), provider (connection, schema, migrations, single-instance lock)
   repository/               Postgres repositories for runs and chats
   yaml/                     workflow files: strict loader, saving your edits
 web/                        Vue 3 + Vite app
-  src/views/                chats (home), chat, catalog with the editor, new run, run
-  src/components/           step list, workflow editor, workspace / GitHub / Jira pickers, chat composer, settings
+  src/views/                dashboard, chats (home), chat, workflows catalog, new run, runs, run, library, agents, providers, integrations, artifacts
+  src/components/           step list, workflow editor, workspace / GitHub / Jira pickers, chat composer (with file attachment), settings
   src/stores/               sidebar chats and runs, settings
-  src/lib/                  parallel step grouping
+  src/lib/                  parallel step grouping, prompt file attachment helper
   src/api/                  typed API client with an EventSource wrapper
   dist/                     build output, embedded into the binary (only .gitkeep committed)
   embed.go                  go:embed of dist
 workflows/                  bundled workflow YAML files (embedded)
-docs/                       design notes and plan
+docs/                       architecture, API, migrations, deployment, ADRs
 ```
 
 Today's stubs map to the plan as follows: `StateryService.Plan/Execute` becomes the **Orchestrator**, `entity.Pipeline` becomes the **Plan**, and `entity.Workflow` (with `NextStep` / `Parrallel`) becomes the versioned workflow spec. Renaming them to `Orchestrator` and `Parallel` during that work would make the code easier to search.
@@ -772,13 +778,13 @@ Today's stubs map to the plan as follows: `StateryService.Plan/Execute` becomes 
 | Phase | Scope | Done when |
 |---|---|---|
 | 0 — Vue + JSON API ✅ | `web/` Vite app embedded in the binary, `/api` endpoints for today's features, Makefile targets, HTML templates removed | Today's flow (start, follow, cancel, retry, export) works in the Vue app from one binary |
-| 1 — Catalog, forms and live runs | Catalog page ✅, SSE run and chat pages ✅; `inputs:` in YAML, form generated from inputs, `{{ input.<name> }}` in prompts, several runs at once with a queue and provider limits | A workflow with 3 input types starts from its generated form, its run page updates without reloading, and 5 started runs execute 3 at a time with the rest queued |
+| 1 — Catalog, forms and live runs | Catalog page ✅, SSE run and chat pages ✅, attach file as prompt ✅; `inputs:` in YAML, form generated from inputs, `{{ input.<name> }}` in prompts, several runs at once with a queue and provider limits | A workflow with 3 input types starts from its generated form, its run page updates without reloading, and 5 started runs execute 3 at a time with the rest queued |
 | 2 — Workflows in Postgres | `workflows` + `workflow_versions` tables, YAML import, runs pin a version | Editing a workflow creates version N+1, and old runs still show version N |
 | 3 — Workflow editor | Form editor with drag-and-drop layout, AI drafting chat and server-side validation ✅; versions and archive (with phase 2) | A new workflow is created without touching files ✅ |
 | 4 — Orchestrator | `mode: orchestrated`, decision schema, validation and repair, budgets, `plan_decisions` log, resume after restart | Orchestrated boxing lesson finishes, and a forced bad decision is rejected and repaired |
 | 5 — Checkpoints and parallel | `approval: true` pauses; parallel agent calls ✅ (`needs`) | A run waits for approval, then continues; two independent agents run at once ✅ |
 
-Built outside these phases: workflows that run other workflows (`uses:`), GitHub and Jira steps, the workspace folder and full access, per-step model and effort, automatic retries and **Retry step**, AI-written titles, time estimates. The workflow marketplace is designed in [docs/workflow-marketplace-plan.md](docs/workflow-marketplace-plan.md).
+Built outside these phases: workflows that run other workflows (`uses:`), reusable Skills & Scripts library, GitHub and Jira steps, attach-file-as-prompt (UI + CLI), workspace folder and full access, per-step model and effort, automatic retries and **Retry step**, pause/resume & session continuation, AI-written titles, and time estimates. (Community workflow marketplace is intentionally disabled for this release.)
 
 ## Decisions
 
