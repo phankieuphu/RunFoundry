@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { refreshRuns } from '@/stores/runs'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { api, errorMessage, type Attempt, type Run, type StepEstimate } from '@/api/client'
+import { api, errorMessage, type Attempt, type Run, type RunState, type StepEstimate } from '@/api/client'
+import PipelineGraph from '@/components/PipelineGraph.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import RichMessage from '@/components/RichMessage.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import StepList from '@/components/StepList.vue'
 
@@ -328,11 +330,100 @@ watch(
   },
 )
 
+const viewMode = ref<'split' | 'timeline'>('split')
+const userPickedStep = ref(false)
+const pickedStepIndex = ref<number | null>(null)
+const inspectorTab = ref<'output' | 'logs'>('output')
+const inspectorCopied = ref(false)
+let inspectorCopyTimer: ReturnType<typeof setTimeout> | undefined
+
+type InspectorStepState = RunState | 'pending' | 'blocked'
+
+function latestAttemptFor(stepIndex: number): Attempt | undefined {
+  if (!run.value) return undefined
+  let latest: Attempt | undefined
+  for (const a of run.value.attempts) {
+    if (a.step === stepIndex) latest = a
+  }
+  return latest
+}
+
+function stepStateFor(stepIndex: number): InspectorStepState {
+  if (!run.value) return 'pending'
+  const step = run.value.steps[stepIndex]
+  if (!step) return 'pending'
+  const latest = latestAttemptFor(stepIndex)
+  if (latest) return latest.state
+  if (run.value.blocked.includes(step.id)) return 'blocked'
+  return 'pending'
+}
+
+function stepDurationMs(stepIndex: number): number | null {
+  const latest = latestAttemptFor(stepIndex)
+  if (!latest) return null
+  if (latest.durationMs !== undefined) return latest.durationMs
+  if (latest.startedAt) {
+    const start = new Date(latest.startedAt).getTime()
+    const end = latest.finishedAt ? new Date(latest.finishedAt).getTime() : now.value
+    if (!Number.isNaN(start) && !Number.isNaN(end)) return Math.max(0, end - start)
+  }
+  return null
+}
+
+// Auto-follow the currently running step (or last attempted step when finished) until the user clicks a step.
+const activeStepIndex = computed<number>(() => {
+  if (!run.value || run.value.steps.length === 0) return 0
+  if (userPickedStep.value && pickedStepIndex.value !== null && pickedStepIndex.value < run.value.steps.length) {
+    return pickedStepIndex.value
+  }
+  for (let i = run.value.steps.length - 1; i >= 0; i--) {
+    if (stepStateFor(i) === 'running') return i
+  }
+  for (let i = run.value.steps.length - 1; i >= 0; i--) {
+    if (latestAttemptFor(i)) return i
+  }
+  return 0
+})
+
+const selectedStep = computed(() => run.value?.steps[activeStepIndex.value] ?? null)
+const selectedAttempt = computed(() => latestAttemptFor(activeStepIndex.value) ?? null)
+const selectedStepState = computed<InspectorStepState>(() => stepStateFor(activeStepIndex.value))
+const selectedStepCanContinue = computed(
+  () => !!selectedStep.value && canRetry.value && (run.value?.continuable.includes(selectedStep.value.id) ?? false),
+)
+const selectedStepCanRetry = computed(() => {
+  if (!selectedStep.value || selectedStep.value.uses) return false
+  if (canRetry.value) return true
+  return canCancel.value && selectedStepState.value === 'failed'
+})
+
+function selectStep(index: number) {
+  pickedStepIndex.value = index
+  userPickedStep.value = true
+  inspectorTab.value = 'output'
+}
+
+async function copySelectedOutput() {
+  const output = selectedAttempt.value?.output
+  if (!output) return
+  try {
+    await navigator.clipboard.writeText(output)
+    inspectorCopied.value = true
+    clearTimeout(inspectorCopyTimer)
+    inspectorCopyTimer = setTimeout(() => (inspectorCopied.value = false), 1500)
+  } catch {
+    // Ignore clipboard errors.
+  }
+}
+
 watch(
   () => props.id,
   () => {
     run.value = null
     logsOpen.value = false
+    userPickedStep.value = false
+    pickedStepIndex.value = null
+    inspectorTab.value = 'output'
     clearTimeout(timer)
     startWatching()
   },
@@ -345,6 +436,7 @@ onBeforeUnmount(() => {
   if (clockTimer) clearInterval(clockTimer)
   clearTimeout(copyTimer)
   clearTimeout(logsCopyTimer)
+  clearTimeout(inspectorCopyTimer)
 })
 </script>
 
@@ -555,6 +647,16 @@ onBeforeUnmount(() => {
       <div v-if="actionError" role="alert" class="alert-box" data-testid="run-action-error">{{ actionError }}</div>
       <div v-if="loadError" role="alert" class="notice-box" data-testid="run-refresh-error">Refresh failed: {{ loadError }}</div>
 
+      <PipelineGraph
+        v-if="run.steps.length > 0"
+        :steps="run.steps"
+        :attempts="run.attempts"
+        :blocked="run.blocked"
+        :selected-step="activeStepIndex"
+        :now="now"
+        @select="(idx) => { selectStep(idx); viewMode = 'split' }"
+      />
+
       <details class="brief-card" data-testid="run-brief">
         <summary class="brief-summary">
           <span class="brief-summary-left">
@@ -580,39 +682,61 @@ onBeforeUnmount(() => {
         <div class="section-bar">
           <h2 class="section-heading">Pipeline execution</h2>
           <div class="section-actions">
-          <button
-            v-if="hasResults"
-            type="button"
-            class="logs-toggle-btn"
-            :aria-pressed="resultsHidden"
-            data-testid="run-results-toggle"
-            @click="resultsHidden = !resultsHidden"
-          >
-            <svg v-if="resultsHidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m7 15 5 5 5-5" />
-              <path d="m7 9 5-5 5 5" />
-            </svg>
-            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m7 20 5-5 5 5" />
-              <path d="m7 4 5 5 5-5" />
-            </svg>
-            <span>{{ resultsHidden ? 'Show all results' : 'Hide all results' }}</span>
-          </button>
-          <button
-            type="button"
-            :class="['logs-toggle-btn', { active: logsOpen }]"
-            :aria-expanded="logsOpen"
-            data-testid="run-logs-toggle"
-            @click="logsOpen = !logsOpen"
-          >
-            <span v-if="run.state === 'running'" class="live-dot" aria-hidden="true"></span>
-            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" y1="19" x2="20" y2="19" />
-            </svg>
-            <span>{{ logsOpen ? 'Hide live logs' : 'View live logs' }}</span>
-            <span v-if="allLogs.length > 0" class="logs-count">{{ allLogs.length }}</span>
-          </button>
+            <div class="view-switch" role="tablist" aria-label="Execution view">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="viewMode === 'split'"
+                :class="['view-tab', { active: viewMode === 'split' }]"
+                data-testid="run-view-split"
+                @click="viewMode = 'split'"
+              >
+                Inspector
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="viewMode === 'timeline'"
+                :class="['view-tab', { active: viewMode === 'timeline' }]"
+                data-testid="run-view-timeline"
+                @click="viewMode = 'timeline'"
+              >
+                Timeline
+              </button>
+            </div>
+            <button
+              v-if="viewMode === 'timeline' && hasResults"
+              type="button"
+              class="logs-toggle-btn"
+              :aria-pressed="resultsHidden"
+              data-testid="run-results-toggle"
+              @click="resultsHidden = !resultsHidden"
+            >
+              <svg v-if="resultsHidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 15 5 5 5-5" />
+                <path d="m7 9 5-5 5 5" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 20 5-5 5 5" />
+                <path d="m7 4 5 5 5-5" />
+              </svg>
+              <span>{{ resultsHidden ? 'Show all results' : 'Hide all results' }}</span>
+            </button>
+            <button
+              type="button"
+              :class="['logs-toggle-btn', { active: logsOpen }]"
+              :aria-expanded="logsOpen"
+              data-testid="run-logs-toggle"
+              @click="logsOpen = !logsOpen"
+            >
+              <span v-if="run.state === 'running'" class="live-dot" aria-hidden="true"></span>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5" />
+                <line x1="12" y1="19" x2="20" y2="19" />
+              </svg>
+              <span>{{ logsOpen ? 'Hide live logs' : 'View live logs' }}</span>
+              <span v-if="allLogs.length > 0" class="logs-count">{{ allLogs.length }}</span>
+            </button>
           </div>
         </div>
 
@@ -658,7 +782,139 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div v-if="viewMode === 'split'" class="split-inspector" data-testid="run-split-inspector">
+          <aside class="step-rail" aria-label="Pipeline steps">
+            <button
+              v-for="(step, idx) in run.steps"
+              :key="step.id"
+              type="button"
+              :class="['rail-item', stepStateFor(idx), { active: activeStepIndex === idx }]"
+              :data-testid="`rail-step-${step.id}`"
+              @click="selectStep(idx)"
+            >
+              <span class="rail-idx">{{ idx + 1 }}</span>
+              <ProviderIcon :provider="step.uses ? 'workflow' : step.provider" size="sm" />
+              <span class="rail-main">
+                <span class="rail-name">{{ step.id }}</span>
+                <span class="rail-sub">{{ step.uses ? `uses ${step.uses}` : step.provider }}<template v-if="step.model"> · {{ step.model }}</template></span>
+              </span>
+              <span class="rail-right">
+                <span v-if="stepDurationMs(idx) !== null" class="rail-dur">{{ formatDuration(stepDurationMs(idx)) }}</span>
+                <span :class="['rail-dot', stepStateFor(idx)]" :title="stepStateFor(idx)"></span>
+              </span>
+            </button>
+          </aside>
+
+          <article v-if="selectedStep" class="inspector-pane" data-testid="inspector-pane">
+            <header class="inspector-head">
+              <div class="inspector-title-wrap">
+                <ProviderIcon :provider="selectedStep.uses ? 'workflow' : selectedStep.provider" size="md" />
+                <div class="inspector-title-col">
+                  <div class="inspector-title-row">
+                    <h3>{{ selectedStep.id }}</h3>
+                    <StateBadge v-if="selectedStepState !== 'pending' && selectedStepState !== 'blocked'" :state="selectedStepState" />
+                    <span v-else class="inspector-state-pill">{{ selectedStepState }}</span>
+                  </div>
+                  <div class="inspector-meta">
+                    <span>{{ selectedStep.uses ? `runs ${selectedStep.uses}` : selectedStep.provider }}</span>
+                    <template v-if="selectedStep.model"><span>· {{ selectedStep.model }}</span></template>
+                    <template v-if="stepDurationMs(activeStepIndex) !== null">
+                      <span class="tabular">· {{ formatDuration(stepDurationMs(activeStepIndex)) }}</span>
+                    </template>
+                  </div>
+                </div>
+              </div>
+
+              <div class="inspector-actions">
+                <button
+                  v-if="selectedAttempt?.output"
+                  type="button"
+                  class="brief-copy-btn"
+                  data-testid="inspector-copy"
+                  @click="copySelectedOutput"
+                >
+                  {{ inspectorCopied ? 'Copied' : 'Copy Markdown' }}
+                </button>
+                <button
+                  v-if="selectedStepCanContinue"
+                  type="button"
+                  class="brief-copy-btn"
+                  :disabled="acting"
+                  @click="act((id) => api.continueRun(id, selectedStep!.id))"
+                >
+                  Continue
+                </button>
+                <button
+                  v-if="selectedStepCanRetry"
+                  type="button"
+                  class="brief-copy-btn"
+                  :disabled="acting"
+                  @click="act((id) => api.retryRun(id, selectedStep!.id))"
+                >
+                  Retry step
+                </button>
+              </div>
+            </header>
+
+            <div class="inspector-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="inspectorTab === 'output'"
+                :class="['inspector-tab', { active: inspectorTab === 'output' }]"
+                data-testid="inspector-tab-output"
+                @click="inspectorTab = 'output'"
+              >
+                Output
+                <span v-if="selectedStepState === 'running'" class="live-dot" aria-hidden="true"></span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="inspectorTab === 'logs'"
+                :class="['inspector-tab', { active: inspectorTab === 'logs' }]"
+                data-testid="inspector-tab-logs"
+                @click="inspectorTab = 'logs'"
+              >
+                Logs
+                <span v-if="selectedAttempt?.logs?.length" class="logs-count">{{ selectedAttempt.logs.length }}</span>
+              </button>
+            </div>
+
+            <div class="inspector-body">
+              <template v-if="inspectorTab === 'output'">
+                <div v-if="selectedAttempt?.error" role="alert" class="inspector-error">
+                  {{ selectedAttempt.error }}
+                </div>
+                <div v-if="selectedAttempt?.output" class="inspector-markdown" data-testid="inspector-output">
+                  <RichMessage :content="selectedAttempt.output" />
+                </div>
+                <p v-else-if="selectedStepState === 'running'" class="inspector-empty" aria-busy="true">
+                  Streaming output from {{ selectedStep.provider }}…
+                </p>
+                <p v-else-if="selectedStepState === 'blocked'" class="inspector-empty">
+                  This step is blocked because an upstream dependency did not succeed.
+                </p>
+                <p v-else class="inspector-empty">
+                  Waiting for upstream steps to finish…
+                </p>
+              </template>
+
+              <template v-else>
+                <div v-if="selectedAttempt?.logs?.length" class="inspector-logs" role="log">
+                  <div v-for="(entry, idx) in selectedAttempt.logs" :key="idx" :class="['log-line', entry.level]">
+                    <span class="log-time">{{ formatLogTime(entry.time) }}</span>
+                    <span class="log-msg">{{ entry.message }}</span>
+                  </div>
+                </div>
+                <p v-else class="inspector-empty">No logs recorded for this step yet.</p>
+              </template>
+            </div>
+          </article>
+        </div>
+
         <StepList
+          v-else
           :steps="run.steps"
           :attempts="run.attempts"
           :now="now"
@@ -731,7 +987,7 @@ onBeforeUnmount(() => {
 }
 
 .run-page {
-  max-width: 54rem;
+  max-width: 74rem;
   padding-top: 1rem;
 }
 
@@ -1206,5 +1462,282 @@ onBeforeUnmount(() => {
 }
 .log-msg {
   overflow-wrap: anywhere;
+}
+
+/* View mode switcher (Inspector vs Timeline) */
+.view-switch {
+  display: inline-flex;
+  padding: 0.16rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  background: var(--app-surface);
+}
+.view-tab {
+  width: auto;
+  margin: 0;
+  padding: 0.24rem 0.65rem;
+  border: 0;
+  border-radius: 0.38rem;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.view-tab:hover:not(.active) {
+  color: var(--app-text);
+}
+.view-tab.active {
+  background: var(--app-card-bg);
+  color: var(--app-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+/* Split-Pane Live Run Inspector */
+.split-inspector {
+  display: grid;
+  grid-template-columns: minmax(15rem, 20rem) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+@media (max-width: 920px) {
+  .split-inspector {
+    grid-template-columns: 1fr;
+  }
+}
+
+.step-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.45rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  box-shadow: var(--app-shadow-sm);
+}
+
+.rail-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  margin: 0;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--app-text);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.rail-item:hover {
+  background: var(--app-surface);
+}
+.rail-item.active {
+  background: var(--app-surface);
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border));
+}
+.rail-idx {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  background: var(--app-sidebar-bg);
+  border: 1px solid var(--app-border);
+  color: var(--app-muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.rail-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+}
+.rail-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--app-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rail-sub {
+  font-size: 0.7rem;
+  color: var(--app-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rail-right {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.rail-dur {
+  font-size: 0.7rem;
+  color: var(--app-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rail-dot {
+  width: 0.48rem;
+  height: 0.48rem;
+  border-radius: 50%;
+  background: var(--app-border);
+}
+.rail-dot.succeeded {
+  background: var(--app-success);
+}
+.rail-dot.running {
+  background: var(--app-info);
+  box-shadow: 0 0 8px var(--app-info);
+}
+.rail-dot.failed {
+  background: var(--app-danger);
+}
+.rail-dot.paused {
+  background: var(--app-warning);
+}
+
+.inspector-pane {
+  position: sticky;
+  top: 0.75rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  overflow: hidden;
+  box-shadow: var(--app-shadow-sm);
+}
+.inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.85rem 1.05rem;
+  border-bottom: 1px solid var(--app-border);
+  background: var(--app-sidebar-bg);
+}
+.inspector-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+}
+.inspector-title-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.inspector-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.inspector-title-row h3 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--app-text);
+}
+.inspector-state-pill {
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-size: 0.7rem;
+  font-weight: 500;
+  text-transform: capitalize;
+}
+.inspector-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.76rem;
+  color: var(--app-muted);
+}
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+.inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.inspector-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.45rem 0.9rem 0;
+  border-bottom: 1px solid var(--app-border);
+  background: var(--app-card-bg);
+}
+.inspector-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.45rem 0.75rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.inspector-tab:hover {
+  color: var(--app-text);
+}
+.inspector-tab.active {
+  color: var(--app-text);
+  border-bottom-color: var(--app-accent);
+}
+
+.inspector-body {
+  padding: 1rem 1.15rem;
+  min-height: 16rem;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+.inspector-error {
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.5rem;
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
+  font-size: 0.82rem;
+}
+.inspector-markdown {
+  font-size: 0.9rem;
+  line-height: 1.65;
+}
+.inspector-logs {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+.inspector-empty {
+  margin: 2.5rem 0;
+  text-align: center;
+  color: var(--app-muted);
+  font-size: 0.85rem;
 }
 </style>

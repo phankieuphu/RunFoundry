@@ -194,6 +194,11 @@ async function send(content: string) {
   align-items: center;
   justify-content: center;
   padding: 1rem 1.25rem 12vh;
+  background: radial-gradient(
+    ellipse 68% 48% at 50% 14%,
+    color-mix(in srgb, var(--app-accent) 11%, transparent),
+    transparent 72%
+  );
 }
 .hero {
   width: 100%;
