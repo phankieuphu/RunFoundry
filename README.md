@@ -41,6 +41,27 @@ A lightweight, self-hosted AI automation and orchestration platform built with G
 
 Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, install their CLIs and sign in to them. Node.js 22+ is needed only to build or develop the web UI; the finished binary contains the UI and does not need Node.
 
+### Quick install required CLIs with an AI assistant
+
+Copy and paste this prompt into **Claude Code, Codex, Antigravity, Cursor, or ChatGPT** (also available with 1-click copy on the `/providers` page):
+
+````text
+Help me quick-install and verify the local CLIs needed by RunFoundry on my machine.
+
+1. Detect my OS, architecture, shell, and available package managers (brew, npm, apt, winget, etc.).
+2. Check which of the tools below are already installed and authenticated — skip anything already working:
+   - Go 1.24+ (`go version`)
+   - PostgreSQL 15+ (`psql --version`, running locally with a `runfoundry` database via `make db-create`)
+   - Node.js 22+ (`node -v`, needed only to build the web UI)
+   - Claude Code CLI (`claude` — `npm install -g @anthropic-ai/claude-code`, then run `claude` to sign in)
+   - OpenAI Codex CLI (`codex` — `npm install -g @openai/codex`, then run `codex login`)
+   - Google Antigravity CLI (`agy` — https://antigravity.google, then run `agy auth login`)
+   - GitHub CLI (`gh` — optional, for GitHub workflow steps; `gh auth status`)
+3. Install only the missing CLIs using safe, standard commands (ask before any `sudo` or destructive change).
+4. Pause and give me the exact login command for any CLI that needs interactive browser sign-in.
+5. Run `make check-providers` and print a clean status table. Do not ask me to paste API keys — RunFoundry reuses local CLI sessions.
+````
+
 ```sh
 make db-create        # create the runfoundry database once (or set DATABASE_URL / RUNFOUNDRY_DATABASE_URL)
 make build            # build embedded UI + standalone ./bin/runfoundry binary

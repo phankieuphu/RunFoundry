@@ -1,17 +1,49 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, errorMessage, type ProviderStatus } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import { buildQuickInstallPrompt, buildSingleProviderPrompt } from '@/lib/installPrompt'
 
 const providers = ref<ProviderStatus[]>([])
 const loading = ref(true)
 const error = ref('')
+
+const promptScope = ref<'missing' | 'all'>('all')
+const includePrereqs = ref(true)
+const promptExpanded = ref(false)
+const copiedKey = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+const missingCount = computed(() => providers.value.filter((p) => p.implemented && !p.available).length)
+
+const quickInstallPrompt = computed(() =>
+  buildQuickInstallPrompt(providers.value, {
+    missingOnly: promptScope.value === 'missing' && missingCount.value > 0,
+    includePrereqs: includePrereqs.value,
+  }),
+)
+
+async function copyPrompt(key: string, text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      copiedKey.value = ''
+    }, 1800)
+  } catch {
+    // Ignore clipboard permission errors in restricted contexts.
+  }
+}
 
 async function refresh() {
   loading.value = true
   try {
     providers.value = await api.providers()
     error.value = ''
+    if (missingCount.value > 0) {
+      promptScope.value = 'missing'
+    }
   } catch (e) {
     error.value = errorMessage(e)
   } finally {
@@ -20,6 +52,7 @@ async function refresh() {
 }
 
 onMounted(refresh)
+onBeforeUnmount(() => clearTimeout(copiedTimer))
 </script>
 
 <template>
@@ -35,6 +68,73 @@ onMounted(refresh)
       </div>
       <button type="button" class="btn-secondary" :disabled="loading" @click="refresh">Check status</button>
     </header>
+
+    <section class="ai-install-card" aria-label="Quick install CLIs with AI" data-testid="ai-install-card">
+      <div class="ai-install-top">
+        <div class="ai-install-copy">
+          <div class="ai-install-title-row">
+            <span class="ai-badge">AI Setup Prompt</span>
+            <h2>Quick-install required CLIs with an AI assistant</h2>
+          </div>
+          <p class="ai-install-sub">
+            Paste this prompt into Claude Code, Codex, Antigravity, Cursor, or ChatGPT to detect your OS, install missing CLIs, and verify local auth automatically.
+          </p>
+        </div>
+        <div class="ai-install-actions">
+          <button
+            type="button"
+            class="btn-primary"
+            data-testid="copy-ai-install-prompt"
+            @click="copyPrompt('all', quickInstallPrompt)"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <template v-if="copiedKey === 'all'">
+                <path d="M5 12.5l4.5 4.5L19 7.5" />
+              </template>
+              <template v-else>
+                <rect x="8" y="8" width="12" height="12" rx="2" />
+                <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+              </template>
+            </svg>
+            <span>{{ copiedKey === 'all' ? 'Copied prompt!' : 'Copy AI install prompt' }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            :aria-expanded="promptExpanded"
+            data-testid="toggle-ai-install-preview"
+            @click="promptExpanded = !promptExpanded"
+          >
+            {{ promptExpanded ? 'Hide prompt' : 'Preview prompt' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="ai-install-opts">
+        <div v-if="missingCount > 0" class="scope-pills" role="group" aria-label="CLI scope">
+          <button
+            type="button"
+            :class="['scope-pill', { active: promptScope === 'missing' }]"
+            @click="promptScope = 'missing'"
+          >
+            Missing CLIs only ({{ missingCount }})
+          </button>
+          <button
+            type="button"
+            :class="['scope-pill', { active: promptScope === 'all' }]"
+            @click="promptScope = 'all'"
+          >
+            All supported CLIs
+          </button>
+        </div>
+        <label class="prereq-check">
+          <input v-model="includePrereqs" type="checkbox" data-testid="ai-install-prereqs" />
+          <span>Include Go, Postgres, Node &amp; GitHub CLI (<code>gh</code>)</span>
+        </label>
+      </div>
+
+      <pre v-if="promptExpanded" class="ai-prompt-preview" data-testid="ai-install-preview">{{ quickInstallPrompt }}</pre>
+    </section>
 
     <div v-if="error" role="alert" class="rf-alert">{{ error }}</div>
     <p v-else-if="loading && providers.length === 0" aria-busy="true" class="muted">Checking provider sessions…</p>
@@ -66,6 +166,16 @@ onMounted(refresh)
         <footer class="card-foot">
           <span v-if="p.error" class="foot-err">{{ p.error }}</span>
           <span v-else class="foot-ok">{{ p.version ? `${p.version} · ` : '' }}{{ p.status || 'Ready' }}</span>
+          <button
+            v-if="p.implemented"
+            type="button"
+            class="copy-cli-btn"
+            :title="`Copy AI install prompt for ${p.name}`"
+            :data-testid="`copy-provider-prompt-${p.id}`"
+            @click="copyPrompt(p.id, buildSingleProviderPrompt(p.id))"
+          >
+            {{ copiedKey === p.id ? 'Copied!' : 'AI install prompt' }}
+          </button>
         </footer>
       </article>
     </div>
@@ -85,7 +195,7 @@ onMounted(refresh)
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
-  margin-bottom: 1.25rem;
+  margin-bottom: 1.15rem;
 }
 .rf-head h1 {
   margin: 0;
@@ -97,18 +207,165 @@ onMounted(refresh)
   color: var(--app-muted);
   font-size: 0.875rem;
 }
-.btn-secondary {
+
+.ai-install-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+  padding: 1rem 1.15rem;
+  border: 1px solid color-mix(in srgb, var(--app-accent) 35%, var(--app-border));
+  border-radius: 0.75rem;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--app-accent) 7%, var(--app-card-bg)),
+    var(--app-card-bg) 60%
+  );
+  box-shadow: var(--app-shadow-sm);
+}
+.ai-install-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+}
+.ai-install-copy {
+  flex: 1;
+  min-width: 16rem;
+}
+.ai-install-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.3rem;
+}
+.ai-badge {
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  background: var(--app-accent-bg);
+  color: var(--app-accent);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.ai-install-title-row h2 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--app-text);
+}
+.ai-install-sub {
+  margin: 0;
+  font-size: 0.81rem;
+  color: var(--app-muted);
+  line-height: 1.45;
+}
+.ai-install-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.ai-install-opts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--app-border);
+}
+.scope-pills {
+  display: inline-flex;
+  padding: 0.15rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.45rem;
+  background: var(--app-surface);
+}
+.scope-pill {
   width: auto;
   margin: 0;
-  padding: 0.45rem 0.85rem;
-  border: 1px solid var(--app-border);
-  border-radius: 0.5rem;
-  background: var(--app-card-bg);
-  color: var(--app-text);
-  font-size: 0.82rem;
+  padding: 0.2rem 0.55rem;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 0.74rem;
+  font-weight: 500;
   cursor: pointer;
   box-shadow: none;
 }
+.scope-pill.active {
+  background: var(--app-card-bg);
+  color: var(--app-text);
+}
+.prereq-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--app-muted);
+  cursor: pointer;
+}
+.prereq-check input {
+  width: auto;
+  margin: 0;
+}
+.prereq-check code {
+  padding: 0.05rem 0.3rem;
+  font-size: 0.74rem;
+}
+.ai-prompt-preview {
+  margin: 0;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  background: var(--app-code-bg);
+  color: var(--app-text);
+  font-size: 0.78rem;
+  line-height: 1.55;
+  max-height: 18rem;
+  overflow-y: auto;
+}
+
+.btn-primary,
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: auto;
+  margin: 0;
+  padding: 0.45rem 0.85rem;
+  border-radius: 0.5rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.btn-primary {
+  border: 1px solid transparent;
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+}
+.btn-primary:hover {
+  opacity: 0.92;
+}
+.btn-primary svg {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex: none;
+}
+.btn-secondary {
+  border: 1px solid var(--app-border);
+  background: var(--app-card-bg);
+  color: var(--app-text);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--app-surface);
+}
+
 .provider-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -192,6 +449,10 @@ onMounted(refresh)
   color: var(--app-muted);
 }
 .card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   margin: auto 0 0;
   padding: 0.6rem 0 0;
   border-top: 1px solid var(--app-border);
@@ -203,6 +464,23 @@ onMounted(refresh)
 }
 .foot-err {
   color: var(--app-danger);
+}
+.copy-cli-btn {
+  flex: none;
+  width: auto;
+  margin: 0;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.4rem;
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.copy-cli-btn:hover {
+  border-color: color-mix(in srgb, var(--app-accent) 55%, var(--app-border));
 }
 .rf-alert {
   padding: 0.75rem 1rem;
