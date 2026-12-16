@@ -144,7 +144,7 @@ defineExpose({ focus: () => field.value?.focus(), clearFiles })
     <input
       ref="fileInput"
       type="file"
-      class="visually-hidden"
+      class="file-input-hidden"
       :accept="PROMPT_FILE_ACCEPT"
       multiple
       data-testid="composer-file-input"
@@ -239,6 +239,10 @@ defineExpose({ focus: () => field.value?.focus(), clearFiles })
 </template>
 
 <style scoped>
+.file-input-hidden {
+  display: none;
+}
+
 .composer {
   display: flex;
   flex-direction: column;

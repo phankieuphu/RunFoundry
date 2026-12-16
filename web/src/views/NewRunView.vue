@@ -240,7 +240,7 @@ function onKeydown(event: KeyboardEvent) {
           <input
             ref="fileInput"
             type="file"
-            class="visually-hidden"
+            class="file-input-hidden"
             :accept="PROMPT_FILE_ACCEPT"
             multiple
             data-testid="new-run-file-input"
@@ -542,6 +542,9 @@ function onKeydown(event: KeyboardEvent) {
 }
 .workspace-field-wrap {
   padding-bottom: 0;
+}
+.file-input-hidden {
+  display: none;
 }
 .brief-field {
   transition: background-color 0.15s ease;
