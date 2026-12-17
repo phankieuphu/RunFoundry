@@ -117,12 +117,16 @@ func writeWorkflowDefinition(w http.ResponseWriter, definition entity.Definition
 		})
 	}
 	writeJSON(w, http.StatusOK, struct {
-		ID      string         `json:"id"`
-		ChatID  string         `json:"chatId,omitempty"`
-		YAML    string         `json:"yaml"`
-		Retries int            `json:"retries,omitempty"`
-		Steps   []editableStep `json:"steps"`
-	}{ChatID: chatID, ID: definition.ID, YAML: string(data), Retries: definition.Retries, Steps: steps})
+		ID      string `json:"id"`
+		ChatID  string `json:"chatId,omitempty"`
+		YAML    string `json:"yaml"`
+		Retries int    `json:"retries,omitempty"`
+		// OnWarning and Supervisor are kept by the editor when it saves.
+		OnWarning  string             `json:"onWarning,omitempty"`
+		Supervisor *entity.Supervisor `json:"supervisor,omitempty"`
+		Steps      []editableStep     `json:"steps"`
+	}{ChatID: chatID, ID: definition.ID, YAML: string(data), Retries: definition.Retries,
+		OnWarning: definition.OnWarning, Supervisor: definition.Supervisor, Steps: steps})
 }
 
 // decodeWorkflowYAML reads {"yaml": "..."} and parses it strictly.

@@ -24,6 +24,9 @@ The full reference is `README.md` → "Configuring a workflow". The bundled exam
 version: 1
 id: feature-loop             # kebab-case, unique
 retries: 2                   # optional default for every step (0-5)
+on_warning: fail             # STEP_STATUS: WARNING fails the step (default) | pass
+supervisor:                  # optional settings; the supervisor is on by default
+  effort: low                #   (Claude decides about failed/warning agent steps)
 steps:
   - id: plan
     provider: claude         # claude | codex | antigravity | github | jira   (or uses: <workflow-id>)
@@ -36,6 +39,7 @@ steps:
     scripts: [run-tests]     # Library scripts it may run (full access only)
     profile: work            # provider profile (account) to run as; Providers page
     github_account: my-bot   # gh login for this step (agent or github steps)
+    on_warning: pass         # this step may finish with a warning
     prompt: |
       Plan: {{ input.brief }}
   - id: retry-build
@@ -62,16 +66,25 @@ steps:
 - `skills` and `scripts` must exist in the Library (`GET /api/skills`, `GET /api/scripts`;
   files in `~/Library/Application Support/runfoundry/library/`) and are allowed on agent steps only.
 - `uses:` takes only `with: {brief: …}`. Nesting is limited to 8 levels.
-- `check` and `profile` are for agent steps only; `github_account` for agent and GitHub steps.
+- `check`, `profile` and `on_warning` are for agent steps only; `github_account` for agent and
+  GitHub steps. `on_warning` is `fail` or `pass`.
+- `supervisor` fields are all optional: `provider` (default claude), `profile`, `model`, `effort`,
+  `max_interventions` (at most 5, default 2).
   A `profile` must exist for the step's provider when the run starts.
 
 ## Prompts that survive failures
 
 - Agents run in the run folder: a clone of the run's GitHub repo when one is chosen. Tell coding
   steps to commit on a feature branch and never touch `main`, `master` or `develop` directly.
-- Ask steps that can get stuck to start their reply with a status line, such as
-  `PUSH_STATUS: BLOCKED - <reason>`. Any `…STATUS: BLOCKED|FAILED` within the first 20 lines fails
-  the step, so retries and Continue apply, instead of passing an empty result on.
+- The engine asks every agent to end its reply with `STEP_STATUS: DONE | WARNING | FAILED - why`.
+  `FAILED` fails the step; `WARNING` (work left undone, such as a merge a ruleset blocked) fails it
+  too unless `on_warning: pass`, and is not retried automatically. Do not ask for a conflicting
+  final line. Without a `STEP_STATUS` line, any other `…STATUS:` line ending in `BLOCKED`, `FAILED`,
+  `ERROR`, `INCOMPLETE` or `NOT_…` (except `NOT_NEEDED`) fails the step.
+- The supervisor is on by default: on a failed or warning agent step, Claude retries it with an
+  instruction, accepts it, or stops and asks the user. It never bypasses branch protections. Users
+  untick *Supervise this run* to turn it off; `supervisor:` in the workflow only sets its provider,
+  profile, model, effort and `max_interventions`.
 - Tell implementation steps to check the existing files and commits first, so a retry finishes the
   work instead of redoing it.
 - For a "verify and retry" step, use `check: <build/test command>` instead of asking the agent to

@@ -21,11 +21,69 @@ type Definition struct {
 	// Retries is how many times a failed step is run again automatically
 	// before the run fails, for steps that do not set their own retries.
 	Retries int `yaml:"retries,omitempty"`
-	Steps   []Step
+	// OnWarning is what an agent step that reports STEP_STATUS: WARNING
+	// does, for steps without their own: "fail" (the default) or "pass".
+	OnWarning string `yaml:"on_warning,omitempty"`
+	// Supervisor, when set, lets an AI decide what to do with agent steps
+	// that fail or warn. A run can also turn it on when it starts.
+	Supervisor *Supervisor `yaml:"supervisor,omitempty"`
+	Steps      []Step
 }
 
 // MaxRetries bounds the automatic retries of one step.
 const MaxRetries = 5
+
+// What an agent step that reports a warning does.
+const (
+	WarningFail = "fail"
+	WarningPass = "pass"
+)
+
+// Supervisor configures the AI that reads a failed or warning agent step
+// and decides what happens next (see SupervisorAction).
+type Supervisor struct {
+	// Provider runs the supervisor; empty is claude.
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	// Profile, Model and Effort are optional, as for agent steps.
+	Profile string `yaml:"profile,omitempty" json:"profile,omitempty"`
+	Model   string `yaml:"model,omitempty" json:"model,omitempty"`
+	Effort  string `yaml:"effort,omitempty" json:"effort,omitempty"`
+	// MaxInterventions bounds the decisions it makes for one step; 0 is
+	// DefaultMaxInterventions.
+	MaxInterventions int `yaml:"max_interventions,omitempty" json:"maxInterventions,omitempty"`
+}
+
+// DefaultMaxInterventions is how many times the supervisor may act on one
+// step unless the workflow says otherwise; MaxInterventions bounds it.
+const (
+	DefaultMaxInterventions = 2
+	MaxInterventions        = 5
+)
+
+// Supervisor actions.
+const (
+	// SuperviseRetry runs the step again with an extra instruction.
+	SuperviseRetry = "retry"
+	// SuperviseContinue resumes the step where it stopped.
+	SuperviseContinue = "continue"
+	// SuperviseAccept takes the step's output as a success.
+	SuperviseAccept = "accept"
+	// SuperviseFail leaves the step failed.
+	SuperviseFail = "fail"
+	// SuperviseAskHuman leaves the step failed with a question for the user.
+	SuperviseAskHuman = "ask_human"
+)
+
+// OnWarningOf returns what step i does with a warning.
+func (d Definition) OnWarningOf(i int) string {
+	if i >= 0 && i < len(d.Steps) && d.Steps[i].OnWarning != "" {
+		return d.Steps[i].OnWarning
+	}
+	if d.OnWarning != "" {
+		return d.OnWarning
+	}
+	return WarningFail
+}
 
 // ProviderGitHub is the provider of steps that run a GitHub action with the
 // GitHub CLI instead of asking an AI. Their output feeds later prompts like
@@ -114,6 +172,8 @@ type Step struct {
 	// GitHubAccount is the gh account (login) the step uses, overriding the
 	// run's. Agent steps get its token, so their gh and git push use it.
 	GitHubAccount string `yaml:"github_account,omitempty"`
+	// OnWarning overrides the workflow's on_warning for this agent step.
+	OnWarning string `yaml:"on_warning,omitempty"`
 
 	// The fields below are for GitHub steps (Provider "github") only.
 

@@ -49,6 +49,12 @@ const jiraProject = ref('')
 const jiraIssues = ref<Record<string, string>>({})
 const signalGroups = ref<Record<string, string>>({})
 const signalAllowWrites = ref(false)
+// The supervisor is on by default; unticking turns it off for this run.
+const supervise = ref(true)
+// The supervisor only decides about agent steps; a workflow may turn it on itself.
+const hasAgentSteps = computed(() =>
+  runSteps.value.some((step) => !isGitHubStep(step) && !isJiraStep(step) && !isSignalStep(step)),
+)
 const runSteps = computed(() => (workflow.value ? runStepsOf(workflow.value) : []))
 // The repository source only matters when a GitHub step has no repo of its own.
 const needsRepo = computed(
@@ -169,7 +175,7 @@ async function start() {
           signalAllowWrites: signalAllowWrites.value,
         }
       : undefined
-    const { id } = await api.startRun(
+    const base = [
       props.id,
       { brief: composedBrief },
       workspace.value,
@@ -180,9 +186,12 @@ async function start() {
       },
       { project: jiraProject.value, issues: jiraIssues.value },
       signalPayload,
-      // Only chosen profiles are sent: none keeps every provider's default sign-in.
-      ...(Object.keys(profiles.value).length ? [profiles.value] : []),
-    )
+    ] as const
+    // Only chosen profiles are sent: none keeps every provider's default sign-in.
+    const chosenProfiles = Object.keys(profiles.value).length ? profiles.value : undefined
+    const { id } = !supervise.value
+      ? await api.startRun(...base, chosenProfiles, { supervise: false })
+      : await api.startRun(...base, ...(chosenProfiles ? [chosenProfiles] : []))
     await router.push({ name: 'run', params: { id } })
   } catch (e) {
     submitError.value = errorMessage(e)
@@ -275,6 +284,20 @@ function onKeydown(event: KeyboardEvent) {
           :disabled="submitting"
           class="field"
         />
+        <div v-if="hasAgentSteps" class="field supervise-field">
+          <label class="supervise-checkbox" for="new-run-supervise">
+            <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting" data-testid="supervise" />
+            <span>Supervise this run</span>
+          </label>
+          <p class="supervise-hint" data-testid="supervise-hint">
+            <template v-if="supervise">
+              When an agent step fails or warns, {{ workflow.supervisor?.provider || 'Claude' }} reads its reply and
+              retries it with an instruction, accepts it, or stops and asks you. It never bypasses branch protections or
+              reviews. Untick to handle failures yourself.
+            </template>
+            <template v-else>Failed and warning steps wait for you.</template>
+          </p>
+        </div>
         <div v-if="runStepsOf(workflow).some((step) => step.action === 'read_pull_request')" class="field">
           <PullRequestFields v-model="pullRequests" :steps="runStepsOf(workflow)" :repo="githubRepo" :disabled="submitting" />
         </div>
@@ -831,5 +854,30 @@ function onKeydown(event: KeyboardEvent) {
 .btn-secondary:hover {
   background: var(--app-surface);
   color: var(--app-text);
+}
+.supervise-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.supervise-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--app-text);
+  cursor: pointer;
+}
+.supervise-checkbox input[type='checkbox'] {
+  margin: 0;
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+.supervise-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--app-muted);
 }
 </style>

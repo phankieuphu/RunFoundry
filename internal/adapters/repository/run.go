@@ -165,9 +165,12 @@ func toRunModel(run entity.Run) models.Run {
 		steps[i] = models.Step(step)
 	}
 	return models.Run{
-		ID:            run.ID,
-		Title:         run.Title,
-		Definition:    models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
+		ID:    run.ID,
+		Title: run.Title,
+		Definition: models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries,
+			OnWarning: run.Definition.OnWarning, Supervisor: (*models.Supervisor)(run.Definition.Supervisor), Steps: steps},
+		Supervise:     run.Supervise,
+		Unsupervised:  run.Unsupervised,
 		Brief:         run.Brief,
 		Workspace:     run.Workspace,
 		GitHubRepo:    run.GitHubRepo,
@@ -190,9 +193,12 @@ func toRunDomain(model models.Run) entity.Run {
 		steps[i] = entity.Step(step)
 	}
 	return entity.Run{
-		ID:            model.ID,
-		Title:         model.Title,
-		Definition:    entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
+		ID:    model.ID,
+		Title: model.Title,
+		Definition: entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries,
+			OnWarning: model.Definition.OnWarning, Supervisor: (*entity.Supervisor)(model.Definition.Supervisor), Steps: steps},
+		Supervise:     model.Supervise,
+		Unsupervised:  model.Unsupervised,
 		Brief:         model.Brief,
 		Workspace:     model.Workspace,
 		GitHubRepo:    model.GitHubRepo,

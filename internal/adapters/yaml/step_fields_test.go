@@ -34,3 +34,34 @@ steps:
 		}
 	}
 }
+
+func TestOnWarningAndSupervisorRoundTrip(t *testing.T) {
+	source := `version: 1
+id: w
+on_warning: pass
+supervisor: {}
+steps:
+  - id: merge
+    provider: claude
+    prompt: merge it
+    on_warning: fail
+`
+	definition, err := Decode([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if definition.OnWarning != "pass" || definition.Supervisor == nil || definition.Steps[0].OnWarning != "fail" {
+		t.Fatalf("decoded %+v", definition)
+	}
+	data, err := Encode(definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Decode(data)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, data)
+	}
+	if again.OnWarning != "pass" || again.Supervisor == nil || again.Steps[0].OnWarning != "fail" {
+		t.Fatalf("round trip lost fields:\n%s", data)
+	}
+}

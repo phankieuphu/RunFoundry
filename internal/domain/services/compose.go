@@ -46,7 +46,8 @@ func expand(def entity.Definition, lookup entity.WorkflowLookup) (entity.Definit
 		}
 		return lookup(id)
 	}
-	out := entity.Definition{Version: def.Version, ID: def.ID, Retries: def.Retries}
+	out := entity.Definition{Version: def.Version, ID: def.ID, Mode: def.Mode, Retries: def.Retries,
+		OnWarning: def.OnWarning, Supervisor: def.Supervisor}
 	if err := expandInto(&out.Steps, def, "", inputBrief, nil, []string{def.ID}, find, def.Retries); err != nil {
 		return entity.Definition{}, err
 	}
@@ -91,6 +92,10 @@ func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string
 			if step.Retries == nil && retries != 0 {
 				inherited := retries
 				step.Retries = &inherited
+			}
+			// A nested workflow's on_warning stays with its agent steps.
+			if step.OnWarning == "" && def.OnWarning != "" && prefix != "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal() {
+				step.OnWarning = def.OnWarning
 			}
 			*steps = append(*steps, step)
 			continue

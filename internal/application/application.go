@@ -122,6 +122,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		services.WithLibrary(skillsAndScripts),
 		// Step checks run on this machine in the run's folder.
 		services.WithCommands(shell.Runner{}),
+		// Agents end with STEP_STATUS, so unfinished work fails the step.
+		services.WithStepStatus(),
+		services.WithDefaultSupervisor(),
 		services.WithProfiles(profileStore),
 	}
 	var chatOptions []services.ChatOption

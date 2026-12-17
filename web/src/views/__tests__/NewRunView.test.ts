@@ -187,3 +187,38 @@ describe('NewRunView accounts', () => {
     )
   })
 })
+
+describe('NewRunView supervisor', () => {
+  it('turns the supervisor off when the box is unticked', async () => {
+    vi.spyOn(api, 'workflow').mockResolvedValueOnce(plainWorkflow)
+    const startRunSpy = vi.spyOn(api, 'startRun').mockResolvedValueOnce({ id: 'run-8' })
+
+    const wrapper = mountNewRun('code-review')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="supervise"]').element as HTMLInputElement).checked).toBe(true)
+    await wrapper.get('[data-testid="supervise"]').setValue(false)
+    await wrapper.get('[data-testid="new-run-brief"]').setValue('Review it')
+    await wrapper.get('[data-testid="new-run-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(startRunSpy).toHaveBeenCalledWith(
+      'code-review',
+      { brief: 'Review it' },
+      '',
+      { repo: undefined, pullRequests: {} },
+      { project: '', issues: {} },
+      undefined,
+      undefined,
+      { supervise: false },
+    )
+  })
+
+  it('names the workflow supervisor provider', async () => {
+    vi.spyOn(api, 'workflow').mockResolvedValueOnce({ ...plainWorkflow, supervisor: { provider: 'codex' } })
+
+    const wrapper = mountNewRun('code-review')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="supervise-hint"]').text()).toContain('codex')
+  })
+})

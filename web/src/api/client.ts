@@ -30,6 +30,11 @@ export interface Step {
   /** Agent or GitHub step: the gh account it uses; empty uses the run's. */
   githubAccount?: string
   /**
+   * Agent step: what a STEP_STATUS: WARNING reply does. "fail" (the default)
+   * fails the step; "pass" lets it succeed. Empty uses the workflow's.
+   */
+  onWarning?: OnWarning
+  /**
    * IDs of the steps this one waits for. A step without explicit needs waits
    * for the step before it, and the server spells that out here.
    */
@@ -336,7 +341,22 @@ export interface WorkflowDraft {
   yaml: string
   /** Automatic retries for steps that set none. */
   retries?: number
+  onWarning?: OnWarning
+  supervisor?: Supervisor
   steps: EditableStep[]
+}
+
+export type OnWarning = 'fail' | 'pass'
+
+/** The AI that decides what to do when an agent step fails or warns. */
+export interface Supervisor {
+  /** Empty is claude. */
+  provider?: string
+  profile?: string
+  model?: string
+  effort?: string
+  /** Decisions it may make for one step; empty is 2. */
+  maxInterventions?: number
 }
 
 export interface Workflow {
@@ -344,6 +364,10 @@ export interface Workflow {
   version: number
   /** Automatic retries for steps that set none. */
   retries?: number
+  /** What a warning does in steps that set no on_warning; empty is "fail". */
+  onWarning?: OnWarning
+  /** Set when the workflow turns its supervisor on for every run. */
+  supervisor?: Supervisor
   steps: Step[]
   /** Steps a run executes, with Run workflow steps expanded; absent when the same as steps. */
   runSteps?: Step[]
@@ -407,6 +431,8 @@ export interface Run extends RunSummary {
   signalGroups?: Record<string, string>
   /** True when the run was started with explicit authorization for live Signal notifications. */
   signalAllowWrites?: boolean
+  /** The supervisor of the run's failed or warning agent steps; absent when it has none. */
+  supervisor?: Supervisor
   steps: Step[]
   attempts: Attempt[]
   /** Step IDs that cannot start because a step they need stopped without succeeding. */
@@ -563,7 +589,10 @@ export const api = {
   draftWorkflow: (description: string, provider: string, currentYaml?: string, chatId?: string) =>
     request<WorkflowDraft>('POST', '/workflows/draft', { description, provider, currentYaml, chatId }),
   workflowDefinition: (id: string) =>
-    request<{ yaml: string; retries?: number; steps: EditableStep[] }>('GET', `/workflows/${encodeURIComponent(id)}/definition`),
+    request<{ yaml: string; retries?: number; onWarning?: OnWarning; supervisor?: Supervisor; steps: EditableStep[] }>(
+      'GET',
+      `/workflows/${encodeURIComponent(id)}/definition`,
+    ),
   updateWorkflow: (id: string, yaml: string) =>
     request<Workflow>('PUT', `/workflows/${encodeURIComponent(id)}/definition`, { yaml }),
   deleteWorkflow: (id: string) => request<void>('DELETE', `/workflows/${encodeURIComponent(id)}`),
@@ -581,6 +610,8 @@ export const api = {
     jira?: RunJira,
     signal?: SignalRunInputs,
     profiles?: Record<string, string>,
+    /** supervise: false turns the AI supervisor off for this run; it is on by default. */
+    options?: { supervise?: boolean },
   ) =>
     request<{ id: string }>('POST', '/runs', {
       workflow,
@@ -595,6 +626,7 @@ export const api = {
       signalGroups:
         signal?.signalGroups && Object.keys(signal.signalGroups).length ? signal.signalGroups : undefined,
       signalAllowWrites: signal?.signalAllowWrites !== undefined ? signal.signalAllowWrites : undefined,
+      supervise: options?.supervise,
     }),
   /** Signal daemon configuration and reachability status. */
   signalStatus: () => request<SignalStatus>('GET', '/integrations/signal/status'),

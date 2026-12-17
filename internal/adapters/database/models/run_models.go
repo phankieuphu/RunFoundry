@@ -27,8 +27,12 @@ type Run struct {
 	// live sends. The confirmation alone never sends: the app must run live.
 	SignalGroups      map[string]string `json:",omitempty"`
 	SignalAllowWrites bool              `json:",omitempty"`
-	State             string
-	Created           time.Time
+	// Supervise is true when the run was started with the supervisor on,
+	// Unsupervised when it was turned off.
+	Supervise    bool `json:",omitempty"`
+	Unsupervised bool `json:",omitempty"`
+	State     string
+	Created   time.Time
 }
 
 type Definition struct {
@@ -36,7 +40,18 @@ type Definition struct {
 	ID      string
 	Mode    string `json:",omitempty"`
 	Retries int    `json:",omitempty"`
-	Steps   []Step
+	// OnWarning and Supervisor are omitted when unset.
+	OnWarning  string      `json:",omitempty"`
+	Supervisor *Supervisor `json:",omitempty"`
+	Steps      []Step
+}
+
+type Supervisor struct {
+	Provider         string `json:",omitempty"`
+	Profile          string `json:",omitempty"`
+	Model            string `json:",omitempty"`
+	Effort           string `json:",omitempty"`
+	MaxInterventions int    `json:",omitempty"`
 }
 
 type Step struct {
@@ -59,6 +74,7 @@ type Step struct {
 	Check         string `json:",omitempty"`
 	Profile       string `json:",omitempty"`
 	GitHubAccount string `json:",omitempty"`
+	OnWarning     string `json:",omitempty"`
 	// The GitHub fields are omitted for agent steps. They must stay in the
 	// order of entity.Step, which the repository converts directly.
 	Action string   `json:",omitempty"`

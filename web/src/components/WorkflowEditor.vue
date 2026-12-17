@@ -1761,6 +1761,7 @@ function onSubmit() {
                 <span v-if="currentStep.model?.trim()" class="adv-badge mono">{{ currentStep.model.trim() }}</span>
                 <span v-if="currentStep.effort" class="adv-badge">{{ currentStep.effort }}</span>
                 <span v-if="currentStep.check?.trim()" class="adv-badge">check</span>
+                <span v-if="currentStep.onWarning" class="adv-badge">warning: {{ currentStep.onWarning }}</span>
                 <span v-if="currentStep.profile?.trim()" class="adv-badge mono">{{ currentStep.profile.trim() }}</span>
                 <span v-if="currentStep.skills?.length" class="adv-badge">{{ currentStep.skills.length }} skill{{ currentStep.skills.length > 1 ? 's' : '' }}</span>
                 <span v-if="currentStep.scripts?.length" class="adv-badge">{{ currentStep.scripts.length }} script{{ currentStep.scripts.length > 1 ? 's' : '' }}</span>
@@ -1815,6 +1816,25 @@ function onSubmit() {
                 <p class="github-step-hint">
                   Runs before the agent: if it exits 0 the step succeeds without calling the AI (RETRY_STATUS: NOT_NEEDED).
                   If it fails, its output goes into the prompt, and it runs again after the agent.
+                </p>
+              </div>
+
+              <div v-if="!isToolStep(currentStep)" class="field">
+                <label for="wf-step-on-warning">On warning</label>
+                <select
+                  id="wf-step-on-warning"
+                  data-testid="workflow-step-on-warning"
+                  v-model="currentStep.onWarning"
+                  class="field-input"
+                  @change="dirty = true"
+                >
+                  <option :value="undefined">workflow default</option>
+                  <option value="fail">fail the step</option>
+                  <option value="pass">let the step pass</option>
+                </select>
+                <p class="github-step-hint">
+                  The agent ends its reply with STEP_STATUS: DONE, WARNING or FAILED. A warning means the step's goal
+                  was not fully reached, for example a merge a ruleset blocked.
                 </p>
               </div>
 
