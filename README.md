@@ -2,7 +2,12 @@
 
 > **Jenkins for the AI agent era.**
 
-A lightweight, self-hosted AI automation and orchestration platform built with Go, Vue 3, and PostgreSQL. Define declarative YAML workflows, attach local files directly as prompts, execute sequential and DAG-based parallel steps using your locally signed-in AI CLIs (Codex, Claude Code, Antigravity), integrate with GitHub and Jira, and inspect live animated DAGs, streaming logs, runs, and downloadable artifacts — all in a single standalone binary.
+[![Release](https://img.shields.io/github/v/release/phankieuphu/RunFoundry?color=3b82f6&label=release)](https://github.com/phankieuphu/RunFoundry/releases/latest)
+[![Homebrew](https://img.shields.io/badge/homebrew-phankieuphu%2Ftap%2Frunfoundry-fbb040?logo=homebrew&logoColor=white)](#install-via-homebrew-macos--linux)
+[![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](#build-from-source)
+[![Vue 3](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](#web-ui-vue)
+
+A lightweight, self-hosted AI automation and orchestration platform built with Go, Vue 3, and PostgreSQL. Define declarative YAML workflows, attach local files directly as prompts, execute sequential and DAG-based parallel steps using your locally signed-in AI CLIs (Claude Code, Codex, Antigravity), integrate with GitHub, Jira, and Signal, and inspect live animated DAGs, streaming logs, runs, and downloadable artifacts — all in a single standalone binary.
 
 ## Demo
 
@@ -18,7 +23,7 @@ A lightweight, self-hosted AI automation and orchestration platform built with G
 - [Technical Decision Records (ADR-0001)](docs/adr/0001-modular-monolith-and-cli-providers.md)
 - [Refactoring Report & Roadmap](docs/refactoring-report.md)
 
-> **Status.** Ready for release: RunFoundry console (Dashboard, Chat & Prompt Run, Workflows, Runs, Library, Agents, Providers, Integrations, Artifacts, Settings), **attach local files (`.md`, `.txt`, `.yaml`, code) as prompts or workflow briefs** via picker or drag-and-drop, declarative YAML workflows (bundled + editable with drag-and-drop & AI drafting chat), DAG parallel steps, nested workflows (`uses`), reusable Skills & Scripts library, GitHub and Jira steps, workspace folders, per-step model/effort/retries, per-provider concurrency caps, pause/resume & session continuation, live SSE streaming, versioned PostgreSQL migrations, and optional Bearer token auth (`RUNFOUNDRY_AUTH_TOKEN`). **Planned:** runtime approval gates, conditional `when` step execution, Agentic orchestrator mode, cron/webhook scheduler, and additional providers (Gemini CLI, OpenCode, Local LLMs, Shell).
+> **Status (`v1.0.0`).** Shipped today: one-command Homebrew install (`brew install phankieuphu/tap/runfoundry`) and prebuilt macOS/Linux binaries, RunFoundry console (Dashboard, Chat & Prompt Run, Workflows, Runs, Library, Agents, Providers, Integrations, Artifacts, Settings), **live animated DAG pipeline & split-pane run inspector**, **attach local files (`.md`, `.txt`, `.yaml`, code) as prompts or workflow briefs** via picker or drag-and-drop, 1-click **AI Quick-Install Prompt** on `/providers`, declarative YAML workflows (bundled + editable with drag-and-drop & AI drafting chat), DAG parallel steps, nested workflows (`uses`), step status contract & run supervisor, multi-account provider profiles, reusable Skills & Scripts library, GitHub, Jira, and Signal steps, workspace folders, per-step model/effort/retries, per-provider concurrency caps, pause/resume & session continuation, live SSE streaming, versioned PostgreSQL migrations, and optional Bearer token auth (`RUNFOUNDRY_AUTH_TOKEN`). **Planned:** runtime approval gates, conditional `when` step execution, Agentic orchestrator mode, cron/webhook scheduler, and additional providers (Gemini CLI, OpenCode, Local LLMs, Shell).
 
 ## Contents
 
@@ -41,36 +46,36 @@ A lightweight, self-hosted AI automation and orchestration platform built with G
 
 ### Install via Homebrew (macOS & Linux)
 
+Requires PostgreSQL 15+ running locally (no Go or Node.js required — the Vue 3 UI and bundled workflows are embedded inside the single binary).
+
 ```sh
 brew install phankieuphu/tap/runfoundry
 createdb runfoundry              # create the local Postgres database once
 runfoundry                       # demo mode at http://127.0.0.1:7340
+runfoundry -check-providers      # verify installed & signed-in AI CLIs
 runfoundry -live -full-access    # live mode with your signed-in AI CLIs
 ```
 
-### Build from source
-
-Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, install their CLIs and sign in to them. Node.js 22+ is needed only to build or develop the web UI; the finished binary contains the UI and does not need Node.
+Prebuilt `.tar.gz` binaries for macOS (`arm64` / `amd64`) and Linux (`arm64` / `amd64`) are also available on the [GitHub Releases](https://github.com/phankieuphu/RunFoundry/releases) page.
 
 ### Quick install required CLIs with an AI assistant
 
 Copy and paste this prompt into **Claude Code, Codex, Antigravity, Cursor, or ChatGPT** (also available with 1-click copy on the `/providers` page):
 
 ````text
-Help me quick-install and verify the local CLIs needed by RunFoundry on my machine.
+Help me quick-install and verify RunFoundry and the local CLIs it needs on my machine.
 
 1. Detect my OS, architecture, shell, and available package managers (brew, npm, apt, winget, etc.).
 2. Check which of the tools below are already installed and authenticated — skip anything already working:
-   - Go 1.24+ (`go version`)
-   - PostgreSQL 15+ (`psql --version`, running locally with a `runfoundry` database via `make db-create`)
-   - Node.js 22+ (`node -v`, needed only to build the web UI)
+   - RunFoundry (`runfoundry -h` — install via `brew install phankieuphu/tap/runfoundry`, or build from source with Go 1.27+ and Node.js 22+)
+   - PostgreSQL 15+ (`psql --version`, running locally with a `runfoundry` database via `createdb runfoundry`)
    - Claude Code CLI (`claude` — `npm install -g @anthropic-ai/claude-code`, then run `claude` to sign in)
    - OpenAI Codex CLI (`codex` — `npm install -g @openai/codex`, then run `codex login`)
    - Google Antigravity CLI (`agy` — https://antigravity.google, then run `agy auth login`)
    - GitHub CLI (`gh` — optional, for GitHub workflow steps; `gh auth status`)
 3. Install only the missing CLIs using safe, standard commands (ask before any `sudo` or destructive change).
 4. Pause and give me the exact login command for any CLI that needs interactive browser sign-in.
-5. Run `make check-providers` and print a clean status table. Do not ask me to paste API keys — RunFoundry reuses local CLI sessions.
+5. Run `runfoundry -check-providers` (or `make check-providers`) and print a clean status table. Do not ask me to paste API keys — RunFoundry reuses local CLI sessions.
 6. Optional — Signal notifications (`signal-cli`, for `provider: signal` steps). First ask me whether I want Signal; if I say no, skip this step entirely. If yes:
    - Install it if missing: `brew install signal-cli` on macOS (it needs Java 21+), otherwise a release from https://github.com/AsamK/signal-cli/releases. Verify with `signal-cli --version`.
    - Ask whether to link it to my existing Signal account as a new device (simplest; messages to my own number land in Note to Self) or to register a separate number (needs SMS and a captcha).
@@ -78,6 +83,10 @@ Help me quick-install and verify the local CLIs needed by RunFoundry on my machi
    - Start the daemon on a free local port: `signal-cli -a <my number> daemon --http=127.0.0.1:8080` (pick another port if 8080 is taken) and check that `curl http://127.0.0.1:8080/api/v1/check` answers 200.
    - Tell me to restart RunFoundry with `SIGNAL_CLI_URL=http://127.0.0.1:<port> SIGNAL_CLI_ACCOUNT=<my number>`. Do not send a test message without asking me.
 ````
+
+### Build from source
+
+Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, install their CLIs and sign in to them. Node.js 22+ is needed only to build or develop the web UI; the finished binary contains the UI and does not need Node.
 
 ```sh
 make db-create        # create the runfoundry database once (or set DATABASE_URL / RUNFOUNDRY_DATABASE_URL)
