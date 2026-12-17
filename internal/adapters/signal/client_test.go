@@ -240,7 +240,10 @@ func TestSendRejectsInvalidMessagesWithoutCallingOut(t *testing.T) {
 		{Recipient: "5559876543", Message: "x"},
 		{GroupID: "YWJjZA==", Message: "   "},
 		{GroupID: "YWJjZA==", Message: strings.Repeat("a", entity.MaxSignalMessageRunes+1)},
-		{GroupID: "YWJjZA==", Message: "x", Attachments: []string{"/etc/passwd"}},
+		// Attachments must be paths the run service resolved: absolute and clean.
+		{GroupID: "YWJjZA==", Message: "x", Attachments: []string{"etc/passwd"}},
+		{GroupID: "YWJjZA==", Message: "x", Attachments: []string{"/srv/files/../../etc/passwd"}},
+		{GroupID: "YWJjZA==", Message: "x", Attachments: make([]string, entity.MaxSignalAttachments+1)},
 	} {
 		if _, err := client.Send(context.Background(), msg); !errors.Is(err, entity.ErrInvalid) {
 			t.Errorf("Send(%+v) = %v, want ErrInvalid", msg.GroupID+msg.Recipient, err)
@@ -297,6 +300,54 @@ func TestSendNoRecipientAccepted(t *testing.T) {
 	_, err := New(daemon.server.URL, "").Send(context.Background(), entity.SignalMessage{Recipient: "+15559876543", Message: "x"})
 	if err == nil || errors.Is(err, entity.ErrSignalDeliveryUnknown) {
 		t.Fatalf("Send = %v", err)
+	}
+}
+
+// A daemon answer that does not show the message went out (an empty result,
+// no timestamp, no recipient results) is an unknown delivery, never a
+// success.
+func TestSendIncludesAttachments(t *testing.T) {
+	daemon := newFakeDaemon(t)
+	client := New(daemon.server.URL, "")
+	if _, err := client.Send(context.Background(), entity.SignalMessage{GroupID: "YWJjZA==", Message: "x",
+		Attachments: []string{"/srv/files/report.pdf"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(daemon.requests) != 1 {
+		t.Fatalf("requests = %d", len(daemon.requests))
+	}
+	params, _ := daemon.requests[0]["params"].(map[string]any)
+	got, _ := json.Marshal(params["attachments"])
+	if string(got) != `["/srv/files/report.pdf"]` {
+		t.Fatalf("attachments = %s", got)
+	}
+	// Without attachments the parameter is left out.
+	if _, err := client.Send(context.Background(), entity.SignalMessage{GroupID: "YWJjZA==", Message: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if params, _ := daemon.requests[1]["params"].(map[string]any); params["attachments"] != nil {
+		t.Fatal("attachments sent without attachments")
+	}
+}
+
+func TestMalformedSendResultIsDeliveryUnknown(t *testing.T) {
+	for name, result := range map[string]any{
+		"empty object":      map[string]any{},
+		"zero timestamp":    map[string]any{"timestamp": 0, "results": []any{map[string]any{"type": "SUCCESS"}}},
+		"seconds timestamp": map[string]any{"timestamp": 1781600000, "results": []any{map[string]any{"type": "SUCCESS"}}},
+		"no results":        map[string]any{"timestamp": 1781600000000},
+		"empty results":     map[string]any{"timestamp": 1781600000000, "results": []any{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			daemon := newFakeDaemon(t)
+			daemon.reply = func(_ string, id any, _ map[string]any) any {
+				return map[string]any{"jsonrpc": "2.0", "id": id, "result": result}
+			}
+			sent, err := New(daemon.server.URL, "").Send(context.Background(), entity.SignalMessage{GroupID: "YWJjZA==", Message: "x"})
+			if !errors.Is(err, entity.ErrSignalDeliveryUnknown) {
+				t.Fatalf("Send = %+v, %v; want ErrSignalDeliveryUnknown", sent, err)
+			}
+		})
 	}
 }
 

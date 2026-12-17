@@ -56,7 +56,7 @@ export interface Step {
   recipient?: string
   /** Signal step: message template. */
   message?: string
-  /** Signal step: authorized attachment resource references. */
+  /** Signal step: files to attach, named relative to the server's SIGNAL_ATTACHMENTS_DIR folder. */
   attachments?: string[]
   /** Run workflow step: the saved workflow it runs. */
   uses?: string
@@ -173,6 +173,32 @@ export function writesToSignal(step: Step): boolean {
 
 /** The group_id placeholder that asks for the group when the run starts (same as leaving it empty). */
 export const SIGNAL_GROUP_INPUT = '{{ input.group_id }}'
+
+/**
+ * Whether running a Signal step again could deliver its message twice: its
+ * latest attempt sent it ("sent") or may have ("unknown"). Null otherwise,
+ * including for previews, which send nothing.
+ */
+export function signalResendRisk(run: Pick<Run, 'steps' | 'attempts'>, stepId: string): 'sent' | 'unknown' | null {
+  const index = run.steps.findIndex((step) => step.id === stepId)
+  if (index < 0 || !isSignalStep(run.steps[index]!)) return null
+  const latest = [...run.attempts].reverse().find((attempt) => attempt.step === index)
+  if (!latest) return null
+  if (latest.deliveryUnknown) return 'unknown'
+  if (latest.state !== 'succeeded') return null
+  try {
+    const out = JSON.parse(latest.output) as { dryRun?: unknown }
+    return out.dryRun === false ? 'sent' : null
+  } catch {
+    return null
+  }
+}
+
+/** The confirmation shown before a Signal message may be sent a second time. */
+export function signalResendWarning(stepId: string, risk: 'sent' | 'unknown'): string {
+  const what = risk === 'sent' ? 'already sent its message' : 'may already have sent its message (delivery was not confirmed)'
+  return `Signal step "${stepId}" ${what}. Retrying it can deliver the message a second time. Check the group first. Send it again?`
+}
 
 /**
  * True when a groupId value is the run-start placeholder rather than a static group ID.
@@ -486,8 +512,15 @@ export const api = {
   /** Pick a paused run up again: stopped steps resume their sessions, the rest run as usual. */
   resumeRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/resume`),
   /** Retry every unfinished step, or with step, only that step and the steps that need it. */
-  retryRun: (id: string, step?: string) =>
-    request<void>('POST', `/runs/${encodeURIComponent(id)}/retry${step ? `?step=${encodeURIComponent(step)}` : ''}`),
+  /**
+   * Retry the run, or one step and what needs it. resendSignal confirms
+   * sending a Signal message again that was, or may have been, delivered.
+   */
+  retryRun: (id: string, step?: string, resendSignal = false) =>
+    request<void>(
+      'POST',
+      `/runs/${encodeURIComponent(id)}/retry${step ? `?step=${encodeURIComponent(step)}${resendSignal ? '&resendSignal=true' : ''}` : ''}`,
+    ),
   /**
    * Finish a stopped step from its partial output instead of starting it over.
    * Without step, every step with partial output continues.

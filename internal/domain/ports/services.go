@@ -36,8 +36,10 @@ type RunService interface {
 	// RetryStep runs one step of a failed or interrupted run again from
 	// scratch, then every step after it that needs it, even steps that
 	// succeeded before. Other unfinished steps stay as they are. The step's
-	// own prerequisites must have succeeded.
-	RetryStep(id, step string) error
+	// own prerequisites must have succeeded. A Signal step that sent, or
+	// may have sent, its message is only sent again with resendSignal;
+	// otherwise it returns entity.ErrSignalResendUnconfirmed.
+	RetryStep(id, step string, resendSignal bool) error
 	// Cancel stops every running step of the run.
 	Cancel(id string) error
 	// Pause stops every running step of the run like Cancel, but leaves the

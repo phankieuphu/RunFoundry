@@ -108,7 +108,7 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	var workflowService *services.WorkflowService
 	runOptions := []services.RunOption{
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
-		services.WithSignal(signalClient), services.WithSignalLiveWrites(cfg.Live),
+		services.WithSignal(signalClient), services.WithSignalLiveWrites(cfg.Live), services.WithSignalAttachments(cfg.SignalAttachmentsDir),
 		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
 		services.WithLibrary(skillsAndScripts),
 	}

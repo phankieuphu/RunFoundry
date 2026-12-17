@@ -83,7 +83,9 @@ func expandInto(steps *[]entity.Step, def entity.Definition, group, brief string
 		step.Body = rewriteTemplate(step.Body, prefix, brief)
 		step.Head = rewriteTemplate(step.Head, prefix, brief)
 		step.Base = rewriteTemplate(step.Base, prefix, brief)
+		step.Message = rewriteTemplate(step.Message, prefix, brief)
 		step.Labels = slices.Clone(step.Labels)
+		step.Attachments = slices.Clone(step.Attachments)
 		if step.Uses == "" {
 			step.Needs = &needs
 			if step.Retries == nil && retries != 0 {

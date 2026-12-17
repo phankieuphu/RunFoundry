@@ -144,10 +144,17 @@ func (c *Client) ListGroups(ctx context.Context) ([]entity.SignalGroup, error) {
 	return groups, nil
 }
 
+// sendResult is signal-cli's answer to "send": the message timestamp (Unix
+// milliseconds) and one result per recipient, such as
+// {"timestamp":1781600000000,"results":[{"type":"SUCCESS",...}]}.
 type sendResult struct {
 	Timestamp int64             `json:"timestamp"`
 	Results   []recipientResult `json:"results"`
 }
+
+// minTimestamp is 2015-01-01 in Unix milliseconds: a send timestamp before
+// it is not a real one (zero, or seconds instead of milliseconds).
+const minTimestamp = 1420070400000
 
 // recipientResult is the outcome for one recipient; "SUCCESS" when sent.
 type recipientResult struct {
@@ -166,12 +173,23 @@ func (c *Client) Send(ctx context.Context, msg entity.SignalMessage) (entity.Sig
 		params["recipient"] = []string{msg.Recipient}
 		target = msg.Recipient
 	}
+	if len(msg.Attachments) > 0 {
+		// Paths on this host; the daemon reads the files itself.
+		params["attachments"] = msg.Attachments
+	}
 	var result sendResult
 	if err := c.call(ctx, "send", c.params(params), &result, true); err != nil {
 		return entity.SignalSent{}, err
 	}
-	if len(result.Results) > 0 && !slices.ContainsFunc(result.Results, func(r recipientResult) bool { return r.Type == "SUCCESS" }) {
+	// The daemon answered, but without a timestamp or per-recipient results
+	// it is not known whether the message went out.
+	switch {
+	case len(result.Results) > 0 && !slices.ContainsFunc(result.Results, func(r recipientResult) bool { return r.Type == "SUCCESS" }):
 		return entity.SignalSent{}, errors.New("signal-cli reported that no recipient accepted the message")
+	case result.Timestamp < minTimestamp:
+		return entity.SignalSent{}, fmt.Errorf("%w (the response has no valid send timestamp)", entity.ErrSignalDeliveryUnknown)
+	case len(result.Results) == 0:
+		return entity.SignalSent{}, fmt.Errorf("%w (the response has no recipient results)", entity.ErrSignalDeliveryUnknown)
 	}
 	return entity.SignalSent{Timestamp: result.Timestamp, Target: target}, nil
 }

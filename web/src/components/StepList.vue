@@ -665,6 +665,15 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               </button>
             </template>
             <pre v-if="attempt.error" class="error-pre" data-testid="step-error">{{ attempt.error }}</pre>
+            <p
+              v-if="attempt.deliveryUnknown"
+              class="delivery-unknown"
+              role="alert"
+              :data-testid="`step-delivery-unknown-${step.id}`"
+            >
+              Delivery not confirmed: this Signal message may already have been sent. Check the group before retrying;
+              a retry asks you to confirm and could deliver it twice.
+            </p>
           </section>
         </div>
         </template>
@@ -1114,6 +1123,14 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 .result-collapsed-cta {
   color: var(--app-accent);
   font-weight: 500;
+}
+.delivery-unknown {
+  margin: 0.5rem 0 0;
+  padding: 0.6rem 0.95rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 .error-pre {
   margin: 0.5rem 0 0;

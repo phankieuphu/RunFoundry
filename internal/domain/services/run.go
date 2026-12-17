@@ -63,6 +63,9 @@ type RunService struct {
 	// also confirm it.
 	signal     ports.Signal
 	signalLive bool
+	// signalAttachments is the only folder Signal steps attach files from;
+	// empty refuses attachments.
+	signalAttachments string
 	// workflows finds the workflows Run workflow steps run; nil rejects them.
 	workflows entity.WorkflowLookup
 	mu        sync.Mutex
@@ -274,7 +277,7 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	if step.IsGitHub() {
 		return s.validateGitHub(step)
 	}
-	if !step.IsSignal() && (step.GroupID != "" || step.Recipient != "" || step.Message != "") {
+	if !step.IsSignal() && (step.GroupID != "" || step.Recipient != "" || step.Message != "" || len(step.Attachments) != 0) {
 		return fmt.Errorf("step %q: group_id, recipient and message are only for provider %q", step.ID, entity.ProviderSignal)
 	}
 	if step.IsJira() {
@@ -403,7 +406,7 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	if err := s.launch(run, nil, nil); err != nil {
+	if err := s.launch(run, nil, nil, nil); err != nil {
 		return "", err
 	}
 	if s.titler != nil {
@@ -538,10 +541,10 @@ func (s *RunService) Retry(id string) error {
 	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
 		return err
 	}
-	return s.launch(run, nil, nil)
+	return s.launch(run, nil, nil, sentSignals(run, -1))
 }
 
-func (s *RunService) RetryStep(id, step string) error {
+func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run, err := s.repository.Get(id)
@@ -551,7 +554,7 @@ func (s *RunService) RetryStep(id, step string) error {
 	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
 	if run.State == entity.Running && s.active == id && index >= 0 {
 		// Parallel steps are still running: the failed step joins them.
-		request := retryRequest{index: index, reply: make(chan error, 1)}
+		request := retryRequest{index: index, resendSignal: resendSignal, reply: make(chan error, 1)}
 		retryNow, done := s.retryNow, s.done
 		s.mu.Unlock()
 		defer s.mu.Lock()
@@ -579,14 +582,18 @@ func (s *RunService) RetryStep(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	// Retrying a Signal step itself is the user's decision to send again;
-	// Signal steps after it that already sent, or may have, are not repeated.
+	// Retrying a Signal step that sent, or may have sent, its message sends
+	// it again only when the user confirms that on purpose. Signal steps
+	// after it that already sent are kept, not repeated; ones that may have
+	// sent stop the retry.
+	if err := s.confirmResend(run, index, resendSignal); err != nil {
+		return err
+	}
 	only := downstream(run.Definition, index)
-	keepSentSignals(run, only, index)
 	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
 		return err
 	}
-	return s.launch(run, nil, only)
+	return s.launch(run, nil, only, sentSignals(run, index))
 }
 
 // downstream returns step index and every step that needs it, directly or
@@ -643,14 +650,15 @@ func (s *RunService) Continue(id, step string) error {
 	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
 		return err
 	}
-	return s.launch(run, partials, nil)
+	return s.launch(run, partials, nil, sentSignals(run, -1))
 }
 
 // launch starts executing run. resume maps step indexes to partial output
 // that the provider is asked to continue instead of starting over.
 // launch executes run's unfinished steps. only, when not nil, limits which
-// steps may start.
-func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool) error {
+// steps may start. sent holds the Signal steps that already sent their
+// message: they keep their result instead of sending again.
+func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, sent map[int]bool) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
 	}
@@ -693,7 +701,7 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
 	s.retryNow = make(chan retryRequest)
-	go s.execute(ctx, run, resume, only, s.retryNow)
+	go s.execute(ctx, run, resume, only, sent, s.retryNow)
 	return nil
 }
 
@@ -739,9 +747,13 @@ func (s *RunService) Resume(id string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
+	// A Signal send stopped by the pause may have been delivered.
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
+		return err
+	}
 	// Steps stopped with a session or partial output pick up from there;
 	// the rest of the unfinished steps start as usual.
-	return s.launch(run, run.ContinuablePartials(), nil)
+	return s.launch(run, run.ContinuablePartials(), nil, sentSignals(run, -1))
 }
 
 func (s *RunService) Close() error {
@@ -843,7 +855,7 @@ const (
 // retryWhileRunning puts failed step i back in line, with the steps that
 // need it, while the run's other steps keep running. Like Retry step, it
 // starts the step over.
-func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prerequisites [][]int, only map[int]bool, resume map[int]string) error {
+func (s *RunService) retryWhileRunning(run entity.Run, i int, resendSignal bool, status []int, prerequisites [][]int, only map[int]bool, resume map[int]string) error {
 	step := run.Definition.Steps[i]
 	switch {
 	case step.Uses != "":
@@ -859,6 +871,9 @@ func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prer
 		}
 	}
 	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	if err := s.confirmResend(run, i, resendSignal); err != nil {
 		return err
 	}
 	delete(resume, i)
@@ -881,10 +896,13 @@ func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prer
 // retryRequest asks a running execution to retry its failed step index.
 type retryRequest struct {
 	index int
-	reply chan error
+	// resendSignal confirms sending a Signal message again that may
+	// already have been delivered.
+	resendSignal bool
+	reply        chan error
 }
 
-func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, retryNow <-chan retryRequest) {
+func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, sent map[int]bool, retryNow <-chan retryRequest) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -957,6 +975,16 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			if !ready(i) {
 				continue
 			}
+			if sent[i] {
+				// The message went out before: keep that result. Steps
+				// after it may start now, in this same pass.
+				if last := lastAttemptOf(run, i); last != nil {
+					outputs[steps[i].ID] = last.Output
+				}
+				status[i] = stepDone
+				runLog.Info("Signal step already sent its message; keeping its result", "step", steps[i].ID)
+				continue
+			}
 			prefix, continuing := resume[i]
 			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, outputs)
 			if call.session != "" {
@@ -989,7 +1017,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			continue
 		case request := <-retryNow:
 			s.mu.Lock()
-			request.reply <- s.retryWhileRunning(run, request.index, status, prerequisites, only, resume)
+			request.reply <- s.retryWhileRunning(run, request.index, request.resendSignal, status, prerequisites, only, resume)
 			s.mu.Unlock()
 			continue
 		}

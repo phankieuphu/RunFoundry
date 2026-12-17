@@ -583,6 +583,15 @@ function handleRemoveStep() {
   dirty.value = true
 }
 
+/** Sets the current Signal step's attachments from one file name per line. */
+function setAttachments(text: string) {
+  const step = currentStep.value
+  if (!step) return
+  const names = text.split('\n').map((name) => name.trim()).filter(Boolean)
+  step.attachments = names.length ? names : undefined
+  dirty.value = true
+}
+
 function insertVariable(token: string, field: 'prompt' | 'body' | 'brief' | 'message' = 'prompt') {
   const step = currentStep.value
   if (!step) return
@@ -1645,6 +1654,22 @@ function onSubmit() {
                 placeholder="Click a chip above to insert the brief or an earlier step's output."
                 @input="dirty = true"
               ></textarea>
+            </div>
+            <div class="field">
+              <label for="wf-step-signal-attachments">Attachments <span class="opt">(optional, one file per line)</span></label>
+              <textarea
+                id="wf-step-signal-attachments"
+                data-testid="workflow-step-signal-attachments"
+                aria-describedby="wf-step-signal-attachments-hint"
+                :value="(currentStep.attachments ?? []).join('\n')"
+                rows="2"
+                class="field-textarea mono"
+                placeholder="reports/summary.pdf"
+                @change="setAttachments(($event.target as HTMLTextAreaElement).value)"
+              ></textarea>
+              <p id="wf-step-signal-attachments-hint" class="github-step-hint">
+                File names relative to the server's attachments folder (SIGNAL_ATTACHMENTS_DIR). Files outside it are refused.
+              </p>
             </div>
           </template>
 

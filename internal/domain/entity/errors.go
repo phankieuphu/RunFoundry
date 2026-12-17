@@ -1,6 +1,9 @@
 package entity
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrBusy     = errors.New("a workflow is already running")
@@ -30,4 +33,8 @@ var (
 	// ErrSignalDeliveryUnknown marks a send whose outcome is unknown: the
 	// daemon may have sent the message, so repeating it may send it twice.
 	ErrSignalDeliveryUnknown = errors.New("Signal did not confirm delivery; the message may have been sent, and retrying could send a duplicate")
+	// ErrSignalResendUnconfirmed refuses to run a Signal step again that
+	// sent, or may have sent, its message until the user confirms the
+	// resend. It wraps ErrState.
+	ErrSignalResendUnconfirmed = fmt.Errorf("%w: confirm sending the Signal message again", ErrState)
 )

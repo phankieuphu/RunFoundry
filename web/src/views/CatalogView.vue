@@ -89,6 +89,8 @@ const editYaml = computed(() => {
       if (step.groupId) lines.push(`    group_id: ${JSON.stringify(step.groupId)}`)
       if (step.recipient?.trim()) lines.push(`    recipient: ${JSON.stringify(step.recipient.trim())}`)
       lines.push(`    message: ${JSON.stringify(step.message ?? '')}`)
+      const attachments = (step.attachments ?? []).map((name) => name.trim()).filter(Boolean)
+      if (attachments.length) lines.push(`    attachments: ${JSON.stringify(attachments)}`)
     } else {
       lines.push(`    provider: ${JSON.stringify(step.provider)}`, `    prompt: ${JSON.stringify(step.prompt)}`)
       if (step.responseStructure?.trim()) {

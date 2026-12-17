@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"runfoundry/internal/domain/entity"
@@ -21,6 +23,12 @@ func WithSignal(signal ports.Signal) RunOption {
 // without both, Signal steps only preview.
 func WithSignalLiveWrites(live bool) RunOption {
 	return func(s *RunService) { s.signalLive = live }
+}
+
+// WithSignalAttachments sets the only folder Signal steps may attach files
+// from. Empty, the default, refuses every attachment.
+func WithSignalAttachments(dir string) RunOption {
+	return func(s *RunService) { s.signalAttachments = dir }
 }
 
 // signalCall is a Signal step with its message filled in, ready to run.
@@ -73,7 +81,60 @@ func (s *RunService) validateSignal(step entity.Step) error {
 	if step.Recipient != "" && !entity.ValidSignalRecipient(step.Recipient) {
 		return fmt.Errorf("step %q: recipient must be a phone number such as +15551234567 or a Signal account UUID", step.ID)
 	}
+	if len(step.Attachments) > entity.MaxSignalAttachments {
+		return fmt.Errorf("step %q: a Signal message can have at most %d attachments", step.ID, entity.MaxSignalAttachments)
+	}
+	for _, name := range step.Attachments {
+		if !entity.ValidSignalAttachmentName(name) {
+			return fmt.Errorf("step %q: attachment %q must be a file name relative to the attachments folder (%s), such as reports/summary.pdf", step.ID, name, envSignalAttachments)
+		}
+	}
 	return nil
+}
+
+// envSignalAttachments names the setting in errors.
+const envSignalAttachments = "SIGNAL_ATTACHMENTS_DIR"
+
+// resolveAttachments turns a step's attachment names into absolute paths of
+// regular files inside the attachments folder, following symbolic links. A
+// name that leaves the folder, or a missing folder, is refused: the daemon
+// only ever gets files the operator put there.
+func (s *RunService) resolveAttachments(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if s.signalAttachments == "" {
+		return nil, fmt.Errorf("%w: Signal attachments are turned off; set %s to the folder they may come from", entity.ErrInvalid, envSignalAttachments)
+	}
+	root, err := filepath.Abs(s.signalAttachments)
+	if err == nil {
+		root, err = filepath.EvalSymlinks(root)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: the Signal attachments folder (%s) cannot be read", entity.ErrInvalid, envSignalAttachments)
+	}
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
+		if !entity.ValidSignalAttachmentName(name) {
+			return nil, fmt.Errorf("%w: attachment %q is not a file name inside the attachments folder", entity.ErrInvalid, name)
+		}
+		path, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(name)))
+		if err != nil {
+			return nil, fmt.Errorf("%w: attachment %q does not exist in the attachments folder", entity.ErrInvalid, name)
+		}
+		if rel, err := filepath.Rel(root, path); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return nil, fmt.Errorf("%w: attachment %q points outside the attachments folder", entity.ErrInvalid, name)
+		}
+		info, err := os.Stat(path)
+		switch {
+		case err != nil || !info.Mode().IsRegular():
+			return nil, fmt.Errorf("%w: attachment %q is not a regular file", entity.ErrInvalid, name)
+		case info.Size() > entity.MaxSignalAttachmentBytes:
+			return nil, fmt.Errorf("%w: attachment %q is larger than %d MB", entity.ErrInvalid, name, entity.MaxSignalAttachmentBytes>>20)
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 // signalInputs checks that every Signal step that asks for a group has one,
@@ -87,6 +148,9 @@ func (s *RunService) signalInputs(def entity.Definition, given map[string]string
 			continue
 		}
 		usesSignal = true
+		if len(step.Attachments) > 0 && s.signalAttachments == "" {
+			return nil, fmt.Errorf("%w: step %q attaches files, but Signal attachments are turned off; set %s", entity.ErrInvalid, step.ID, envSignalAttachments)
+		}
 		if !step.AsksForSignalGroup() {
 			continue
 		}
@@ -129,7 +193,11 @@ func (s *RunService) prepareSignal(run entity.Run, step entity.Step, outputs map
 		return call, fmt.Errorf("the message is empty after filling in its placeholders")
 	}
 	message = cutRunes(message, entity.MaxSignalMessageRunes, "\n\n(Cut to fit 2,000 characters.)")
-	call.msg = entity.SignalMessage{GroupID: groupID, Recipient: recipient, Message: message}
+	attachments, err := s.resolveAttachments(step.Attachments)
+	if err != nil {
+		return call, err
+	}
+	call.msg = entity.SignalMessage{GroupID: groupID, Recipient: recipient, Message: message, Attachments: attachments}
 	if err := entity.ValidateSignalMessage(call.msg); err != nil {
 		return call, err
 	}
@@ -227,23 +295,39 @@ func quoted(values []string) []string {
 	return result
 }
 
-// keepSentSignals drops from only the Signal steps that already sent their
-// message for real, other than explicit, so retrying an earlier step does
-// not send them again. Their outputs stay, so steps after them can run.
-func keepSentSignals(run entity.Run, only map[int]bool, explicit int) {
-	for i, step := range run.Definition.Steps {
-		if !step.IsSignal() || i == explicit || !only[i] {
+// sentSignals returns the Signal steps that already sent their message for
+// real, other than explicit (the step the user chose to send again; -1 for
+// none). A run keeps their results instead of sending them again.
+func sentSignals(run entity.Run, explicit int) map[int]bool {
+	var sent map[int]bool
+	for i := range run.Definition.Steps {
+		if i == explicit || !run.SignalSent(i) {
 			continue
 		}
-		last := lastAttemptOf(run, i)
-		if last == nil || last.State != entity.Succeeded {
-			continue
+		if sent == nil {
+			sent = make(map[int]bool)
 		}
-		var out signalOutput
-		if json.Unmarshal([]byte(last.Output), &out) == nil && !out.DryRun {
-			delete(only, i)
-		}
+		sent[i] = true
 	}
+	return sent
+}
+
+// confirmResend refuses to run Signal step i again when its message was
+// sent, or may have been, and this run would really send it again, unless
+// the user confirmed the resend.
+func (s *RunService) confirmResend(run entity.Run, i int, confirmed bool) error {
+	if confirmed || !run.SignalResendRisk(i) || !entity.SignalWritesAllowed(s.signalLive, run.SignalAllowWrites) {
+		return nil
+	}
+	return fmt.Errorf("%w: Signal step %q %s; retrying it could deliver the message twice. Check the group, then confirm the resend to send it again",
+		entity.ErrSignalResendUnconfirmed, run.Definition.Steps[i].ID, resendReason(run, i))
+}
+
+func resendReason(run entity.Run, i int) string {
+	if run.SignalSent(i) {
+		return "already sent its message"
+	}
+	return "may already have sent its message"
 }
 
 func lastAttemptOf(run entity.Run, step int) *entity.Attempt {

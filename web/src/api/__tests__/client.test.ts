@@ -6,6 +6,8 @@ import {
   isSignalGroupTemplate,
   isSignalStep,
   signalActionLabel,
+  signalResendRisk,
+  signalResendWarning,
   writesToSignal,
   type Step,
 } from '@/api/client'
@@ -180,5 +182,33 @@ describe('Signal API client methods', () => {
     const secondBody = JSON.parse(String(fetchSpy.mock.calls[1]?.[1]?.body)) as Record<string, unknown>
     expect(secondBody.signalGroups).toEqual({ notify: 'YWJj+123/==' })
     expect(secondBody.signalAllowWrites).toBe(true)
+  })
+})
+
+describe('Signal resend safety', () => {
+  const steps: Step[] = [
+    { id: 'report', provider: 'bot', prompt: 'x', needs: [] } as unknown as Step,
+    { id: 'notify', provider: 'signal', action: 'send', message: 'hi', needs: [] } as unknown as Step,
+  ]
+  const attempt = (state: string, output: string, deliveryUnknown = false) =>
+    ({ step: 1, state, output, error: '', deliveryUnknown }) as never
+
+  it('flags sent and unconfirmed Signal sends, not previews or other steps', () => {
+    expect(signalResendRisk({ steps, attempts: [attempt('succeeded', '{"timestamp":1,"target":"group","dryRun":false}')] }, 'notify')).toBe('sent')
+    expect(signalResendRisk({ steps, attempts: [attempt('failed', '', true)] }, 'notify')).toBe('unknown')
+    expect(signalResendRisk({ steps, attempts: [attempt('succeeded', '{"timestamp":0,"target":"group","dryRun":true}')] }, 'notify')).toBeNull()
+    expect(signalResendRisk({ steps, attempts: [attempt('failed', '')] }, 'notify')).toBeNull()
+    expect(signalResendRisk({ steps, attempts: [] }, 'notify')).toBeNull()
+    expect(signalResendRisk({ steps, attempts: [] }, 'report')).toBeNull()
+    expect(signalResendWarning('notify', 'unknown')).toContain('second time')
+  })
+
+  it('sends resendSignal only when confirmed', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await api.retryRun('r1', 'notify')
+    await api.retryRun('r1', 'notify', true)
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/runs/r1/retry?step=notify')
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/runs/r1/retry?step=notify&resendSignal=true')
   })
 })

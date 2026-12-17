@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -267,14 +270,20 @@ func TestSignalUnknownDeliveryIsNeverRetriedAutomatically(t *testing.T) {
 	if err := service.Continue(id, ""); !errors.Is(err, entity.ErrState) {
 		t.Fatalf("Continue = %v, want ErrState", err)
 	}
-	if err := service.RetryStep(id, "report"); !errors.Is(err, entity.ErrState) {
+	if err := service.RetryStep(id, "report", false); !errors.Is(err, entity.ErrState) {
 		t.Fatalf("RetryStep(report) = %v, want ErrState", err)
 	}
 	if len(signal.sent()) != 1 {
 		t.Fatalf("refused retries sent: %d", len(signal.sent()))
 	}
-	// Retrying the Signal step itself is the user's decision.
-	if err := service.RetryStep(id, "notify"); err != nil {
+	// Retrying the Signal step itself needs the user's confirmation.
+	if err := service.RetryStep(id, "notify", false); !errors.Is(err, entity.ErrSignalResendUnconfirmed) || !errors.Is(err, entity.ErrState) {
+		t.Fatalf("RetryStep(notify) unconfirmed = %v", err)
+	}
+	if len(signal.sent()) != 1 {
+		t.Fatalf("unconfirmed retry sent: %d", len(signal.sent()))
+	}
+	if err := service.RetryStep(id, "notify", true); err != nil {
 		t.Fatal(err)
 	}
 	run = waitRun(t, service, id, finished)
@@ -298,7 +307,7 @@ func failingAfter(t *testing.T, signal *fakeSignal, live bool) (*RunService, str
 	if run := waitRun(t, service, id, finished); run.State != entity.Failed {
 		t.Fatalf("state = %s", run.State)
 	}
-	if err := service.RetryStep(id, "report"); err != nil {
+	if err := service.RetryStep(id, "report", false); err != nil {
 		t.Fatal(err)
 	}
 	return service, id
@@ -379,4 +388,329 @@ func mustGet(t *testing.T, service ports.RunService, id string) entity.Run {
 		t.Fatal(err)
 	}
 	return run
+}
+
+// scriptedBot answers "[prompt]". It fails the first fail[prefix] calls
+// whose prompt starts with prefix, and holds the call listed in hold until
+// release is closed.
+type scriptedBot struct {
+	mu      sync.Mutex
+	calls   map[string]int
+	order   []string
+	fail    map[string]int
+	hold    string
+	holdOn  int
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (b *scriptedBot) Generate(_ context.Context, prompt string) (string, error) {
+	b.mu.Lock()
+	prefix, _, _ := strings.Cut(prompt, " ")
+	b.calls[prefix]++
+	n := b.calls[prefix]
+	b.order = append(b.order, fmt.Sprintf("%s#%d", prefix, n))
+	failing := n <= b.fail[prefix]
+	holding := prefix == b.hold && n == b.holdOn
+	b.mu.Unlock()
+	if holding {
+		close(b.held)
+		<-b.release
+		b.mu.Lock()
+		b.order = append(b.order, fmt.Sprintf("%s#%d done", prefix, n))
+		b.mu.Unlock()
+	}
+	if failing {
+		return "", errors.New("provider failed")
+	}
+	return "[" + prompt + "]", nil
+}
+
+func (b *scriptedBot) seen() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.order...)
+}
+
+// Retrying a step before a sent Signal step keeps the send, waits for the
+// retried step before running what comes after the send, and a later
+// whole-run Retry after a failure does not send again.
+func TestUpstreamRetryKeepsSignalSentAndOrdered(t *testing.T) {
+	signal := &fakeSignal{}
+	bot := &scriptedBot{calls: map[string]int{}, fail: map[string]int{"publish": 2},
+		hold: "summarize", holdOn: 2, held: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(bot.release) }) })
+	service := newSignalRunServiceWith(t, signal, true, bot)
+	def := notifyWorkflow()
+	def.Steps = append(def.Steps, entity.Step{ID: "publish", Provider: "bot", Prompt: "publish {{ steps.notify.output }}"})
+	id, err := service.StartWith(def, entity.RunInput{Brief: "b",
+		SignalGroups: map[string]string{"notify": "YWJjZA=="}, SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run := waitRun(t, service, id, finished); run.State != entity.Failed || len(signal.sent()) != 1 {
+		t.Fatalf("state = %s, sends = %d", run.State, len(signal.sent()))
+	}
+	if err := service.RetryStep(id, "report", false); err != nil {
+		t.Fatal(err)
+	}
+	<-bot.held
+	// While report runs again, publish must not start.
+	time.Sleep(100 * time.Millisecond)
+	for _, call := range bot.seen() {
+		if call == "publish#2" {
+			t.Fatalf("publish ran before the retried report finished: %v", bot.seen())
+		}
+	}
+	once.Do(func() { close(bot.release) })
+	run := waitRun(t, service, id, finished)
+	if run.State != entity.Failed {
+		t.Fatalf("state after upstream retry = %s (publish should fail once)", run.State)
+	}
+	order := bot.seen()
+	if i, j := indexOf(order, "summarize#2 done"), indexOf(order, "publish#2"); i < 0 || j < i {
+		t.Fatalf("order = %v", order)
+	}
+	// The sent notification stays done, so Retry does not send it again.
+	if _, done := run.Outputs()["notify"]; !done {
+		t.Fatalf("notify is not done after the upstream retry")
+	}
+	if err := service.Retry(id); err != nil {
+		t.Fatal(err)
+	}
+	run = waitRun(t, service, id, func(run entity.Run) bool { return finished(run) && run.State == entity.Succeeded })
+	if len(signal.sent()) != 1 {
+		t.Fatalf("sends = %d, want exactly 1", len(signal.sent()))
+	}
+	notifyAttempts := 0
+	for _, attempt := range run.Attempts {
+		if attempt.Step == 1 {
+			notifyAttempts++
+		}
+	}
+	if notifyAttempts != 1 {
+		t.Fatalf("notify ran %d times", notifyAttempts)
+	}
+}
+
+func indexOf(values []string, value string) int {
+	for i, v := range values {
+		if v == value {
+			return i
+		}
+	}
+	return -1
+}
+
+// Rerunning a Signal step that already sent needs confirmation when the run
+// would really send again; a preview run does not.
+func TestRerunningSentSignalStepNeedsConfirmation(t *testing.T) {
+	def := notifyWorkflow()
+	def.Steps = append(def.Steps, entity.Step{ID: "after", Provider: "bot", Prompt: "after {{ steps.notify.output }}"})
+	signal := &fakeSignal{}
+	service := newSignalRunServiceWith(t, signal, true, &echoBot{fail: "after "})
+	id, err := service.StartWith(def, entity.RunInput{Brief: "b",
+		SignalGroups: map[string]string{"notify": "YWJjZA=="}, SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run := waitRun(t, service, id, finished); run.State != entity.Failed {
+		t.Fatalf("state = %s", run.State)
+	}
+	if err := service.RetryStep(id, "notify", false); !errors.Is(err, entity.ErrSignalResendUnconfirmed) {
+		t.Fatalf("RetryStep unconfirmed = %v", err)
+	}
+	if err := service.RetryStep(id, "notify", true); err != nil {
+		t.Fatal(err)
+	}
+	if run := waitRun(t, service, id, func(run entity.Run) bool { return finished(run) && len(run.Attempts) == 5 }); run.State != entity.Succeeded || len(signal.sent()) != 2 {
+		t.Fatalf("state = %s, sends = %d", run.State, len(signal.sent()))
+	}
+
+	preview := newSignalRunServiceWith(t, &fakeSignal{}, false, &echoBot{fail: "after "})
+	id, err = preview.StartWith(def, entity.RunInput{Brief: "b",
+		SignalGroups: map[string]string{"notify": "YWJjZA=="}, SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRun(t, preview, id, finished)
+	if err := preview.RetryStep(id, "notify", false); err != nil {
+		t.Fatalf("preview rerun: %v", err)
+	}
+}
+
+// A Signal step whose delivery is unknown cannot be retried while the run's
+// other steps still run unless the user confirms the resend.
+func TestUncertainSignalRetryWhileRunningNeedsConfirmation(t *testing.T) {
+	signal := &fakeSignal{unknown: 1}
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	service, err := NewRunService(NewRunner(map[string]ports.Provider{
+		"slow": providerFunc(func(context.Context, string) (string, error) { <-release; return "slow done", nil }),
+	}), &memoryRuns{runs: make(map[string]entity.Run)}, nil, WithSignal(signal), WithSignalLiveWrites(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.Close() })
+	def := entity.Definition{Version: 1, ID: "w", Steps: []entity.Step{
+		{ID: "slow", Provider: "slow", Prompt: "x", Needs: needs()},
+		{ID: "notify", Provider: "signal", Action: entity.SignalSend, GroupID: "YWJjZA==", Message: "hi", Needs: needs()},
+	}}
+	id, err := service.StartWith(def, entity.RunInput{Brief: "b", SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRun(t, service, id, func(run entity.Run) bool {
+		for _, attempt := range run.Attempts {
+			if attempt.Step == 1 && attempt.State == entity.Failed && attempt.DeliveryUnknown {
+				return true
+			}
+		}
+		return false
+	})
+	if err := service.RetryStep(id, "notify", false); !errors.Is(err, entity.ErrSignalResendUnconfirmed) {
+		t.Fatalf("RetryStep while running, unconfirmed = %v", err)
+	}
+	if len(signal.sent()) != 1 {
+		t.Fatalf("sends = %d", len(signal.sent()))
+	}
+	if err := service.RetryStep(id, "notify", true); err != nil {
+		t.Fatalf("RetryStep while running, confirmed = %v", err)
+	}
+	once.Do(func() { close(release) })
+	if run := waitRun(t, service, id, finished); run.State != entity.Succeeded || len(signal.sent()) != 2 {
+		t.Fatalf("state = %s, sends = %d", run.State, len(signal.sent()))
+	}
+}
+
+// Signal steps inside a Run workflow step use their own instance's outputs
+// and the brief the parent gave that instance.
+func TestNestedSignalStepRewritesMessage(t *testing.T) {
+	signal := &fakeSignal{}
+	workflows := &catalog{defs: map[string]entity.Definition{"child": {Version: 1, ID: "child", Steps: []entity.Step{
+		{ID: "report", Provider: "bot", Prompt: "report {{ input.brief }}"},
+		{ID: "notify", Provider: "signal", Action: entity.SignalSend, GroupID: "YWJjZA==",
+			Message: "brief={{ input.brief }} out={{ steps.report.output }}"},
+	}}}}
+	service, err := NewRunService(NewRunner(map[string]ports.Provider{"bot": &echoBot{}}),
+		&memoryRuns{runs: make(map[string]entity.Run)}, nil,
+		WithWorkflows(workflows.lookup), WithSignal(signal), WithSignalLiveWrites(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.Close() })
+	def := entity.Definition{Version: 1, ID: "parent", Steps: []entity.Step{
+		{ID: "report", Provider: "bot", Prompt: "parent {{ input.brief }}"},
+		{ID: "a", Uses: "child", With: map[string]string{"brief": "alpha"}, Needs: needs("report")},
+		{ID: "b", Uses: "child", Needs: needs("report")},
+	}}
+	id, err := service.StartWith(def, entity.RunInput{Brief: "top", SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run := waitRun(t, service, id, finished); run.State != entity.Succeeded {
+		t.Fatalf("state = %s: %+v", run.State, lastAttempt(run))
+	}
+	var messages []string
+	for _, msg := range signal.sent() {
+		messages = append(messages, msg.Message)
+	}
+	slices.Sort(messages)
+	want := []string{"brief=alpha out=[report alpha]", "brief=top out=[report top]"}
+	if !slices.Equal(messages, want) {
+		t.Fatalf("messages = %q, want %q", messages, want)
+	}
+}
+
+func attachmentService(t *testing.T, signal *fakeSignal, dir string) *RunService {
+	t.Helper()
+	service, err := NewRunService(NewRunner(map[string]ports.Provider{"bot": &echoBot{}}),
+		&memoryRuns{runs: make(map[string]entity.Run)}, nil,
+		WithSignal(signal), WithSignalLiveWrites(true), WithSignalAttachments(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.Close() })
+	return service.(*RunService)
+}
+
+func attachDef(names ...string) entity.Definition {
+	return entity.Definition{Version: 1, ID: "attach", Steps: []entity.Step{
+		{ID: "notify", Provider: "signal", Action: entity.SignalSend, GroupID: "YWJjZA==", Message: "see file", Attachments: names},
+	}}
+}
+
+// Files in the attachments folder are sent by their resolved path.
+func TestSignalAttachmentInsideFolderIsSent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "reports"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reports", "summary.pdf"), []byte("pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signal := &fakeSignal{}
+	service := attachmentService(t, signal, dir)
+	id, err := service.StartWith(attachDef("reports/summary.pdf"), entity.RunInput{Brief: "b", SignalAllowWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run := waitRun(t, service, id, finished); run.State != entity.Succeeded {
+		t.Fatalf("state = %s: %+v", run.State, lastAttempt(run))
+	}
+	root, _ := filepath.EvalSymlinks(dir)
+	sent := signal.sent()
+	if len(sent) != 1 || len(sent[0].Attachments) != 1 || sent[0].Attachments[0] != filepath.Join(root, "reports", "summary.pdf") {
+		t.Fatalf("sent = %+v", sent)
+	}
+}
+
+// Attachments outside the folder, missing files, folders and a missing
+// attachments setting are refused before anything is sent.
+func TestSignalAttachmentsOutsideFolderAreRefused(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(secret, filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	service := attachmentService(t, &fakeSignal{}, dir)
+	for _, name := range []string{"../secret.txt", "/etc/passwd", "a/../b", "./x", `a\b`, "C:x"} {
+		if err := service.Validate(attachDef(name)); err == nil {
+			t.Errorf("Validate accepted attachment %q", name)
+		}
+	}
+	if err := service.Validate(attachDef(make([]string, entity.MaxSignalAttachments+1)...)); err == nil {
+		t.Error("Validate accepted too many attachments")
+	}
+	for _, name := range []string{"link.txt", "missing.txt", "folder"} {
+		signal := &fakeSignal{}
+		service := attachmentService(t, signal, dir)
+		id, err := service.StartWith(attachDef(name), entity.RunInput{Brief: "b", SignalAllowWrites: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := waitRun(t, service, id, finished)
+		if run.State != entity.Failed || len(signal.sent()) != 0 {
+			t.Errorf("%s: state = %s, sends = %d", name, run.State, len(signal.sent()))
+		}
+	}
+	// Without an attachments folder, the run does not start.
+	signal := &fakeSignal{}
+	off := attachmentService(t, signal, "")
+	if _, err := off.StartWith(attachDef("x.txt"), entity.RunInput{Brief: "b", SignalAllowWrites: true}); !errors.Is(err, entity.ErrInvalid) {
+		t.Fatalf("StartWith without attachments folder = %v", err)
+	}
+	if len(signal.sent()) != 0 {
+		t.Fatal("sent without attachments folder")
+	}
 }

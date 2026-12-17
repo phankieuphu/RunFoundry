@@ -22,7 +22,7 @@ func TestSignalPortWiring(t *testing.T) {
 		if request["method"] == "send" {
 			sends.Add(1)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request["id"], "result": map[string]any{"timestamp": 1}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request["id"], "result": map[string]any{"timestamp": 1781600000000, "results": []any{map[string]any{"type": "SUCCESS"}}}})
 	}))
 	defer daemon.Close()
 	msg := entity.SignalMessage{GroupID: "YWJjZA==", Message: "hi"}

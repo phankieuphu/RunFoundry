@@ -156,6 +156,10 @@ type Step struct {
 	// Message is the text sent. Like a prompt, it may use
 	// {{ input.brief }} and {{ steps.<id>.output }}.
 	Message string `yaml:"message,omitempty"`
+	// Attachments are files sent with the message, named relative to the
+	// folder SIGNAL_ATTACHMENTS_DIR sets ("reports/summary.pdf"). Without
+	// that folder, steps with attachments are refused.
+	Attachments []string `yaml:"attachments,omitempty"`
 
 	// Uses names a saved workflow that this step runs as a whole (a "Run
 	// workflow" step). Its output is that workflow's combined result.

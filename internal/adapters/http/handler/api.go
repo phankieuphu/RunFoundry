@@ -56,6 +56,8 @@ type stepJSON struct {
 	GroupID   string `json:"groupId,omitempty"`
 	Recipient string `json:"recipient,omitempty"`
 	Message   string `json:"message,omitempty"`
+	// Attachments are file names relative to SIGNAL_ATTACHMENTS_DIR.
+	Attachments []string `json:"attachments,omitempty"`
 	// Uses names the workflow a Run workflow step runs, and Brief is its
 	// brief template (empty: the parent's brief). In a run, Group is the Run
 	// workflow step a step belongs to.
@@ -244,10 +246,12 @@ func (h *handler) resumeRun(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	// ?step= retries that one step and the steps that need it; without it,
-	// every unfinished step.
+	// every unfinished step. ?resendSignal=true confirms sending a Signal
+	// message again that was, or may have been, delivered already.
 	retry := h.service.Retry
 	if step := r.URL.Query().Get("step"); step != "" {
-		retry = func(id string) error { return h.service.RetryStep(id, step) }
+		resend := r.URL.Query().Get("resendSignal") == "true"
+		retry = func(id string) error { return h.service.RetryStep(id, step, resend) }
 	}
 	if err := retry(r.PathValue("id")); err != nil {
 		actionError(w, err)
@@ -294,7 +298,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
-			GroupID: step.GroupID, Recipient: step.Recipient, Message: step.Message,
+			GroupID: step.GroupID, Recipient: step.Recipient, Message: step.Message, Attachments: step.Attachments,
 			Uses: step.Uses, Brief: step.With["brief"], Group: step.Group,
 		}
 	}

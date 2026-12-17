@@ -3,6 +3,7 @@ package entity
 import (
 	"encoding/base64"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -122,10 +123,44 @@ func ValidateSignalMessage(msg SignalMessage) error {
 	if utf8.RuneCountInString(msg.Message) > MaxSignalMessageRunes {
 		return fmt.Errorf("%w: the Signal message is longer than %d characters", ErrInvalid, MaxSignalMessageRunes)
 	}
-	if len(msg.Attachments) > 0 {
-		return fmt.Errorf("%w: Signal attachments are not supported yet", ErrInvalid)
+	if len(msg.Attachments) > MaxSignalAttachments {
+		return fmt.Errorf("%w: a Signal message can have at most %d attachments", ErrInvalid, MaxSignalAttachments)
+	}
+	for _, path := range msg.Attachments {
+		// Only paths the run service resolved inside the attachments folder
+		// reach here; anything else is refused.
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return fmt.Errorf("%w: a Signal attachment must be a file in the attachments folder", ErrInvalid)
+		}
 	}
 	return nil
+}
+
+// MaxSignalAttachments bounds the files one Signal message carries.
+const MaxSignalAttachments = 10
+
+// MaxSignalAttachmentBytes bounds one attached file (Signal's own limit is
+// about 100 MB).
+const MaxSignalAttachmentBytes = 100 << 20
+
+// ValidSignalAttachmentName reports whether name is a file name relative to
+// the attachments folder: forward slashes, no "." or ".." parts, not
+// absolute, no backslashes or control characters.
+func ValidSignalAttachmentName(name string) bool {
+	if name == "" || len(name) > 512 || strings.HasPrefix(name, "/") || strings.ContainsAny(name, "\\:") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // SignalWritesAllowed is the one rule for whether a Signal message is really

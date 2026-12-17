@@ -33,12 +33,17 @@ type Config struct {
 	// value never stops the app from starting.
 	SignalURL     string
 	SignalAccount string
+	// SignalAttachmentsDir (SIGNAL_ATTACHMENTS_DIR) is the only folder
+	// Signal steps may attach files from; the signal-cli daemon must be able
+	// to read it at the same path. Empty refuses every attachment.
+	SignalAttachmentsDir string
 }
 
 // The environment variables that configure Signal.
 const (
-	EnvSignalURL     = "SIGNAL_CLI_URL"
-	EnvSignalAccount = "SIGNAL_CLI_ACCOUNT"
+	EnvSignalURL            = "SIGNAL_CLI_URL"
+	EnvSignalAccount        = "SIGNAL_CLI_ACCOUNT"
+	EnvSignalAttachmentsDir = "SIGNAL_ATTACHMENTS_DIR"
 )
 
 // ErrUsage means the arguments were invalid; usage has already been printed.
@@ -77,5 +82,6 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	}
 	cfg.SignalURL = strings.TrimSpace(os.Getenv(EnvSignalURL))
 	cfg.SignalAccount = strings.TrimSpace(os.Getenv(EnvSignalAccount))
+	cfg.SignalAttachmentsDir = strings.TrimSpace(os.Getenv(EnvSignalAttachmentsDir))
 	return cfg, nil
 }

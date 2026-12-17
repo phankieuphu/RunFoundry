@@ -29,6 +29,7 @@ steps:
     action: send
     group_id: "YWJj+/8="
     message: Done
+    attachments: [reports/summary.pdf]
   - id: direct
     provider: signal
     action: send
@@ -44,7 +45,7 @@ steps:
 		!strings.HasPrefix(notify.Message, "Workflow completed.\n\n") {
 		t.Fatalf("notify = %+v", notify)
 	}
-	if team.GroupID != "YWJj+/8=" || team.AsksForSignalGroup() {
+	if team.GroupID != "YWJj+/8=" || team.AsksForSignalGroup() || len(team.Attachments) != 1 || team.Attachments[0] != "reports/summary.pdf" {
 		t.Fatalf("team = %+v", team)
 	}
 	if direct.Recipient != "+15559876543" || direct.GroupID != "" {
@@ -72,9 +73,9 @@ steps:
     action: send
     group_id: "YWJjZA=="
     message: hi
-    attachments: [/etc/passwd]
+    attachment_path: /etc/passwd
 `))
 	if err == nil {
-		t.Fatal("attachments were accepted")
+		t.Fatal("an unknown field was accepted")
 	}
 }

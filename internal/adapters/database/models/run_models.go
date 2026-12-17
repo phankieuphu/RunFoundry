@@ -71,6 +71,8 @@ type Step struct {
 	GroupID   string `json:",omitempty"`
 	Recipient string `json:",omitempty"`
 	Message   string `json:",omitempty"`
+	// Attachments are file names relative to the attachments folder.
+	Attachments []string `json:",omitempty"`
 	// Uses, With and Group are set for Run workflow steps and the steps they
 	// ran; With is empty once a run has started.
 	Uses  string            `json:",omitempty"`

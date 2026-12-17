@@ -322,7 +322,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
 | `POST` | `/api/runs/{id}/pause` | Pause the active run: stop its steps, keep it resumable → `204` |
 | `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
-| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again. `?step=<id>` retries only that step and the steps that need it |
+| `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again. `?step=<id>` retries only that step and the steps that need it; add `&resendSignal=true` to confirm resending a Signal step that sent, or may have sent, its message (otherwise `409`) |
 | `POST` | `/api/runs/{id}/continue` | Finish stopped steps → `204`: an agent step resumes its CLI session; a step without one continues from its partial output. `?step=<id>` continues one step; other unfinished steps start over |
 | `POST` | `/api/runs/{id}/approve` | Continue a run waiting for approval (phase 5, *planned*) |
 | `GET` | `/api/runs/{id}/export` | Download the result as Markdown |
@@ -664,12 +664,13 @@ export SIGNAL_CLI_ACCOUNT=+15551234567   # optional with a single-account daemon
 | --- | --- |
 | `SIGNAL_CLI_URL` | The daemon's `http` or `https` address. Empty leaves Signal off |
 | `SIGNAL_CLI_ACCOUNT` | Optional account in international form; sent as `account` with every request |
+| `SIGNAL_ATTACHMENTS_DIR` | Optional folder Signal steps may attach files from. The daemon must read it at the same path (same host). Empty refuses every attachment |
 
 A missing or malformed value never stops the app: it is reported on the Integrations page and when a Signal step is used. Nothing contacts the daemon at startup.
 
 | Action | Fields | Output |
 | --- | --- | --- |
-| `send` | `message`, and `group_id` or `recipient` (not both) | `{"timestamp": 1781600000000, "target": "group", "dryRun": false}` |
+| `send` | `message`, and `group_id` or `recipient` (not both); optional `attachments` | `{"timestamp": 1781600000000, "target": "group", "dryRun": false}` |
 
 ```yaml
 steps:
@@ -690,14 +691,19 @@ steps:
     action: send
     recipient: "+15559876543"           # a phone number or Signal account UUID
     message: "Done: {{ input.brief }}"
+    attachments: [reports/summary.pdf]  # relative to SIGNAL_ATTACHMENTS_DIR
 ```
 
 - `message` may use `{{ input.brief }}` and `{{ steps.<id>.output }}`; it is cut at 2,000 characters. `group_id` is a base64 group ID, kept exactly (`+`, `/` and `=` included).
 - **Previews by default.** A message is really sent only when the app runs with `-live` *and* the run was started with `signalAllowWrites: true`. Otherwise the step checks the message and outputs `"dryRun": true` without contacting the daemon. Demo mode also wraps the client so it cannot send.
-- **No duplicates.** Signal steps are never retried automatically, whatever `retries` says. When a send may have gone through (a timeout or a broken reply after the daemon got it) the attempt is marked `deliveryUnknown`, and **Retry**, **Continue** and retrying an earlier step refuse to run it again: retry that Signal step on its own if it should be sent again. Retrying an earlier step does not resend a Signal step that already sent.
+- **No duplicates.** Signal steps are never retried automatically, whatever `retries` says. When a send may have gone through (a timeout, a broken reply, or a reply without a send timestamp or recipient results) the attempt is marked `deliveryUnknown`, and **Retry**, **Continue**, **Resume** and retrying an earlier step refuse to run it again. A Signal step that already sent keeps its result when an earlier step is retried (the steps after it still wait for the retried step), and a later **Retry** does not send it again.
+- **Resending needs confirmation.** Retrying a Signal step that sent, or may have sent, its message in a run allowed to send live asks you to confirm in the UI; the API refuses it with `409` unless the request has `resendSignal=true` (`POST /api/runs/{id}/retry?step=notify&resendSignal=true`). This applies while the run is still running too.
 - Outputs, logs and errors never contain the message, the recipient or raw daemon replies.
-- Attachments are not supported yet; the field is rejected.
-- Workflows with Signal steps need this version of RunFoundry; older versions reject the unknown fields.
+- **Attachments** are file names relative to `SIGNAL_ATTACHMENTS_DIR` (at most 10, each up to 100 MB). Absolute paths, `..`, and symbolic links that lead outside the folder are refused, and so is any attachment when the folder is not set. Files are sent by their resolved path, so the daemon must be able to read the folder at the same path. There is no upload page: put the files there yourself.
+- Signal steps inside a **Run workflow** step use that instance's brief and step outputs, like prompts do.
+- **Compatibility.** The request and reply formats follow signal-cli's documented JSON-RPC API (`send` returns `timestamp` and per-recipient `results`). They are tested against a fake daemon only; check them against your signal-cli release before relying on live sends.
+- **Downgrades.** Older RunFoundry versions refuse to start when the workflows folder has a workflow with Signal fields (`group_id`, `recipient`, `message`, `attachments`), because they read workflow YAML strictly. Remove or move those workflows before downgrading. Stored runs need no migration either way.
+- The API token check answers `401` for a missing or wrong token; there is no separate `403`.
 
 ### Running a workflow inside another
 
