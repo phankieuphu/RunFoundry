@@ -43,7 +43,7 @@ afterEach(() => {
 })
 
 describe('NewRunView Signal integration', () => {
-  it('renders Signal action preview, requires group selection before start, and submits exact group IDs with write confirmation', async () => {
+  it('renders Signal action preview, requires group selection before start, and submits exact group IDs with live sends allowed', async () => {
     vi.spyOn(api, 'workflow').mockResolvedValueOnce(signalWorkflow)
     vi.spyOn(api, 'signalStatus').mockResolvedValueOnce({
       configured: true,
@@ -75,10 +75,6 @@ describe('NewRunView Signal integration', () => {
     await flushPromises()
     expect((submitBtn.element as HTMLButtonElement).disabled).toBe(false)
 
-    // Explicitly authorize live writes
-    await wrapper.get('[data-testid="signal-allow-writes"]').setValue(true)
-    await flushPromises()
-
     await wrapper.get('[data-testid="new-run-form"]').trigger('submit')
     await flushPromises()
 
@@ -96,7 +92,7 @@ describe('NewRunView Signal integration', () => {
     expect(pushMock).toHaveBeenCalledWith({ name: 'run', params: { id: 'run-42' } })
   })
 
-  it('defaults signalAllowWrites to false when submitted without checking confirmation', async () => {
+  it('allows live sends without a confirmation when the server runs live', async () => {
     vi.spyOn(api, 'workflow').mockResolvedValueOnce({
       id: 'direct-notify',
       version: 1,
@@ -129,7 +125,7 @@ describe('NewRunView Signal integration', () => {
       { project: '', issues: {} },
       {
         signalGroups: undefined,
-        signalAllowWrites: false,
+        signalAllowWrites: true,
       },
     )
   })

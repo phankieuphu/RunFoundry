@@ -12,6 +12,7 @@ import {
   jiraActionLabel,
   SIGNAL,
   SIGNAL_GROUP_INPUT,
+  type SignalGroup,
   signalActionLabel,
   type EditableStep,
   type GitHubAction,
@@ -645,6 +646,39 @@ onMounted(async () => {
   const [profileList, accountList] = await Promise.allSettled([api.profiles(), api.githubAccounts()])
   if (profileList.status === 'fulfilled') profiles.value = profileList.value
   if (accountList.status === 'fulfilled') githubAccounts.value = accountList.value
+})
+
+// Signal groups of the daemon's account, offered as a list on Signal steps.
+// Fetched the first time a Signal step is shown; on failure the field falls
+// back to typing a group ID.
+const signalGroupList = ref<SignalGroup[] | null>(null)
+const signalGroupsLoading = ref(false)
+const signalGroupsError = ref('')
+async function loadSignalGroups() {
+  if (signalGroupsLoading.value) return
+  signalGroupsLoading.value = true
+  signalGroupsError.value = ''
+  try {
+    signalGroupList.value = await api.signalGroups()
+  } catch (e) {
+    signalGroupList.value = null
+    signalGroupsError.value = errorMessage(e)
+  } finally {
+    signalGroupsLoading.value = false
+  }
+}
+watch(
+  () => Boolean(currentStep.value && isSignalStep(currentStep.value)),
+  (signal) => {
+    if (signal && signalGroupList.value === null && !signalGroupsError.value) void loadSignalGroups()
+  },
+  { immediate: true },
+)
+// A group ID the list does not have (a template or another account's group) stays selectable.
+const signalGroupExtra = computed(() => {
+  const id = currentStep.value?.groupId?.trim() ?? ''
+  if (!id || signalGroupList.value?.some((group) => group.id === id)) return ''
+  return id
 })
 
 function profileNames(provider: string): string[] {
@@ -1611,8 +1645,24 @@ function onSubmit() {
           <template v-else-if="isSignalStep(currentStep)">
             <div class="two-col">
               <div class="field">
-                <label for="wf-step-signal-group">Group ID <span class="opt">(optional)</span></label>
+                <label for="wf-step-signal-group">Group <span class="opt">(optional)</span></label>
+                <select
+                  v-if="signalGroupList"
+                  id="wf-step-signal-group"
+                  data-testid="workflow-step-signal-group"
+                  :value="currentStep.groupId ?? ''"
+                  class="field-input"
+                  :disabled="Boolean(currentStep.recipient?.trim())"
+                  @change="currentStep.groupId = ($event.target as HTMLSelectElement).value || undefined; dirty = true"
+                >
+                  <option value="">Choose when the run starts</option>
+                  <option v-for="group in signalGroupList" :key="group.id" :value="group.id">{{ group.name }}</option>
+                  <option v-if="signalGroupExtra" :value="signalGroupExtra">
+                    {{ signalGroupExtra === SIGNAL_GROUP_INPUT ? 'Choose when the run starts' : 'Not in your groups' }} ({{ signalGroupExtra }})
+                  </option>
+                </select>
                 <input
+                  v-else
                   id="wf-step-signal-group"
                   data-testid="workflow-step-signal-group"
                   :value="currentStep.groupId ?? ''"
@@ -1622,6 +1672,11 @@ function onSubmit() {
                   :placeholder="`Chosen at start (${SIGNAL_GROUP_INPUT})`"
                   @input="currentStep.groupId = ($event.target as HTMLInputElement).value || undefined; dirty = true"
                 />
+                <small v-if="signalGroupsLoading" class="opt" data-testid="workflow-step-signal-groups-loading">Loading Signal groups…</small>
+                <small v-else-if="signalGroupsError" class="opt" data-testid="workflow-step-signal-groups-error">
+                  Could not list Signal groups ({{ signalGroupsError }}). Type a group ID, or
+                  <button type="button" class="link-button" @click="loadSignalGroups">try again</button>.
+                </small>
               </div>
               <div class="field">
                 <label for="wf-step-signal-recipient">Recipient <span class="opt">(optional, instead of a group)</span></label>
@@ -2003,6 +2058,18 @@ function onSubmit() {
 </template>
 
 <style scoped>
+.link-button {
+  display: inline;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pico-primary);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
 .draft-panel {
   border: 1px solid var(--app-border);
   border-radius: 0.625rem;

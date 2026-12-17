@@ -86,18 +86,13 @@ describe('SignalFields', () => {
     expect(groupsModel.value).toEqual({ notify: 'YWJj+123/==' })
     expect(wrapper.find('[data-testid="signal-group-error-notify"]').exists()).toBe(false)
 
-    // Confirm live writes, then switch destination -> confirmation resets to false
-    const allowCheckbox = wrapper.get('[data-testid="signal-allow-writes"]')
-    expect(allowCheckbox.attributes('aria-describedby')).toBe('signal-write-mode-hint')
-    expect(wrapper.get('#signal-write-mode-hint').attributes('aria-live')).toBe('polite')
-    await allowCheckbox.setValue(true)
-    await flushPromises()
+    // Live sends are allowed without a confirmation, and stay allowed after a destination change
+    expect(wrapper.find('[data-testid="signal-allow-writes"]').exists()).toBe(false)
     expect(allowWritesModel.value).toBe(true)
-
     await wrapper.get('[data-testid="signal-group-notify_ops"]').setValue('ZGVmZw==')
     await flushPromises()
     expect(groupsModel.value).toEqual({ notify: 'YWJj+123/==', notify_ops: 'ZGVmZw==' })
-    expect(allowWritesModel.value).toBe(false)
+    expect(allowWritesModel.value).toBe(true)
   })
 
   it('does not render group selectors for static group ID or direct recipient steps', async () => {
@@ -125,9 +120,8 @@ describe('SignalFields', () => {
 
     expect(groupsSpy).not.toHaveBeenCalled()
     expect(wrapper.find('select').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="signal-static-static_notify"]').text()).toContain('configured Signal group')
-    expect(wrapper.get('[data-testid="signal-direct-dm_notify"]').text()).toContain('direct Signal recipient')
-    expect(wrapper.find('[data-testid="signal-write-notice"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="signal-write-notice"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="signal-preview-only"]').exists()).toBe(false)
   })
 
   it('shows actionable error and recovers when group discovery fails', async () => {
@@ -160,6 +154,37 @@ describe('SignalFields', () => {
     expect(groupsSpy).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="signal-groups-error"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="signal-group-notify"] option')).toHaveLength(3)
-    expect((wrapper.get('[data-testid="signal-allow-writes"]').element as HTMLInputElement).disabled).toBe(true)
+    expect(wrapper.get('[data-testid="signal-preview-only"]').text()).toContain('not running live')
+  })
+
+  it('allows live sends automatically when the server runs live', async () => {
+    vi.spyOn(api, 'signalStatus').mockResolvedValue({ configured: true, reachable: true, account: '', liveWritesEnabled: true })
+    const allowWrites = ref(false)
+    mount(SignalFields, {
+      props: {
+        steps: [{ id: 'dm_notify', provider: 'signal', action: 'send', recipient: '+15559876543', needs: [] }],
+        groups: {},
+        allowWrites: false,
+        'onUpdate:allowWrites': (v: boolean) => (allowWrites.value = v),
+      },
+    })
+    await flushPromises()
+    expect(allowWrites.value).toBe(true)
+  })
+
+  it('does not allow live sends when the server disables them', async () => {
+    vi.spyOn(api, 'signalStatus').mockResolvedValue({ configured: true, reachable: true, account: '', liveWritesEnabled: false })
+    const allowWrites = ref(false)
+    const wrapper = mount(SignalFields, {
+      props: {
+        steps: [{ id: 'dm_notify', provider: 'signal', action: 'send', recipient: '+15559876543', needs: [] }],
+        groups: {},
+        allowWrites: false,
+        'onUpdate:allowWrites': (v: boolean) => (allowWrites.value = v),
+      },
+    })
+    await flushPromises()
+    expect(allowWrites.value).toBe(false)
+    expect(wrapper.find('[data-testid="signal-preview-only"]').exists()).toBe(true)
   })
 })

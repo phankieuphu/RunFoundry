@@ -5,7 +5,6 @@ import {
   asksForSignalGroup,
   errorMessage,
   isSignalStep,
-  SIGNAL_ACTIONS,
   writesToSignal,
   type SignalGroup,
   type SignalStatus,
@@ -13,19 +12,14 @@ import {
 } from '@/api/client'
 
 // The run-form fields of a workflow with Signal steps: connection status,
-// step-specific group selectors for steps that resolve their group at run start,
-// and an explicit write confirmation before any live Signal message is sent.
+// step-specific group selectors for steps that resolve their group at run start.
+// Live sends are allowed automatically whenever the server runs live.
 const props = defineProps<{ steps: Step[]; disabled?: boolean }>()
 const selectedGroups = defineModel<Record<string, string>>('groups', { required: true })
 const allowLiveSend = defineModel<boolean>('allowWrites', { default: false })
 
 const signalSteps = computed(() => props.steps.filter(isSignalStep))
 const groupSteps = computed(() => signalSteps.value.filter(asksForSignalGroup))
-const staticGroupSteps = computed(() =>
-  signalSteps.value.filter((step) => !asksForSignalGroup(step) && !step.recipient?.trim() && Boolean(step.groupId?.trim())),
-)
-const directSteps = computed(() => signalSteps.value.filter((step) => Boolean(step.recipient?.trim())))
-
 const signalStatus = ref<SignalStatus | null>(null)
 const signalGroups = ref<SignalGroup[]>([])
 const loadingStatus = ref(false)
@@ -41,22 +35,8 @@ const canAllowLiveWrites = computed(() =>
   Boolean(signalConnected.value && signalStatus.value?.liveWritesEnabled),
 )
 
-const writes = computed(() =>
-  signalSteps.value.filter(writesToSignal).map((step) => {
-    const actionLabel = (SIGNAL_ACTIONS.find((a) => a.id === step.action)?.label ?? String(step.action ?? 'send message')).toLowerCase()
-    let target = 'its configured destination'
-    if (step.recipient?.trim()) {
-      target = 'a direct Signal recipient'
-    } else if (asksForSignalGroup(step)) {
-      const chosenId = selectedGroups.value[step.id]
-      const matched = chosenId ? signalGroups.value.find((g) => g.id === chosenId) : undefined
-      target = matched ? `group "${matched.name}"` : chosenId ? 'the selected Signal group' : 'a Signal group (choose one above)'
-    } else if (step.groupId?.trim()) {
-      target = 'a configured Signal group'
-    }
-    return { id: step.id, action: actionLabel, target }
-  }),
-)
+// Steps that would send a Signal message.
+const writes = computed(() => signalSteps.value.filter(writesToSignal))
 
 async function fetchGroups() {
   if (!signalConnected.value || groupSteps.value.length === 0) return
@@ -76,10 +56,7 @@ async function fetchGroups() {
         changed = true
       }
     }
-    if (changed) {
-      selectedGroups.value = next
-      allowLiveSend.value = false
-    }
+    if (changed) selectedGroups.value = next
   } catch (e) {
     groupsError.value = errorMessage(e)
   } finally {
@@ -113,6 +90,15 @@ async function loadSignal() {
   }
 }
 
+// Allow live sends automatically whenever the server allows them.
+watch(
+  () => canAllowLiveWrites.value && writes.value.length > 0 && !allowLiveSend.value,
+  (apply) => {
+    if (apply) allowLiveSend.value = true
+  },
+  { immediate: true },
+)
+
 // Load status once when Signal steps are present.
 watch(
   () => signalSteps.value.length > 0,
@@ -142,8 +128,6 @@ function selectGroup(stepId: string, groupId: string) {
     delete next[stepId]
   }
   selectedGroups.value = next
-  // Reset stale live-write confirmation whenever a destination changes.
-  allowLiveSend.value = false
 }
 
 function markTouched(stepId: string) {
@@ -260,59 +244,13 @@ function isMissingRequired(stepId: string): boolean {
       </div>
     </template>
 
-    <!-- Non-interactive summaries for static group or direct-recipient steps -->
-    <p v-for="step in staticGroupSteps" :key="step.id" class="hint" :data-testid="`signal-static-${step.id}`">
-      Step <code>{{ step.id }}</code> sends to a configured Signal group.
+    <p
+      v-if="writes.length && signalStatus && !signalStatus.liveWritesEnabled"
+      class="hint"
+      data-testid="signal-preview-only"
+    >
+      The server is not running live, so Signal steps only preview and send nothing.
     </p>
-    <p v-for="step in directSteps" :key="step.id" class="hint" :data-testid="`signal-direct-${step.id}`">
-      Step <code>{{ step.id }}</code> sends to a configured direct Signal recipient.
-    </p>
-
-    <!-- Explicit write authorization confirmation -->
-    <div v-if="writes.length" class="write-notice" role="note" data-testid="signal-write-notice">
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M12 9v4M12 17h.01" />
-        <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
-      </svg>
-      <div class="write-notice-body">
-        <strong>Signal notifications run in preview mode unless confirmed below.</strong>
-        <ul>
-          <li v-for="write in writes" :key="write.id">
-            Step <code>{{ write.id }}</code> will {{ write.action }} to {{ write.target }}
-          </li>
-        </ul>
-        <label class="confirm-checkbox" for="signal-allow-writes">
-          <input
-            id="signal-allow-writes"
-            v-model="allowLiveSend"
-            type="checkbox"
-            :disabled="disabled || !canAllowLiveWrites"
-            aria-describedby="signal-write-mode-hint"
-            data-testid="signal-allow-writes"
-          />
-          <span>Allow live Signal notifications for this run</span>
-        </label>
-        <p id="signal-write-mode-hint" aria-live="polite" class="confirm-hint" data-testid="signal-write-mode-hint">
-          <template v-if="signalStatus && !signalStatus.liveWritesEnabled">
-            Live writes are disabled by the server. Signal steps will run as previews and send no messages.
-          </template>
-          <template v-else-if="allowLiveSend">
-            Live delivery enabled. Signal steps will submit notifications through signal-cli.
-          </template>
-          <template v-else>
-            Preview only. Leave unchecked to simulate Signal steps without sending messages.
-          </template>
-        </p>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -386,60 +324,6 @@ function isMissingRequired(stepId: string): boolean {
   margin: 0;
   font-size: 0.78rem;
   font-weight: 400;
-  color: var(--app-muted);
-}
-.write-notice {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--app-warning-bg);
-  color: var(--app-warning);
-  font-size: 13px;
-}
-.write-notice svg {
-  width: 18px;
-  height: 18px;
-  flex: none;
-  margin-top: 1px;
-}
-.write-notice-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  min-width: 0;
-}
-.write-notice ul {
-  margin: 2px 0 0;
-  padding-left: 18px;
-}
-.write-notice li {
-  margin: 0;
-  list-style: disc;
-}
-.write-notice code {
-  font-size: 12px;
-}
-.confirm-checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  margin: 0.25rem 0 0;
-  font-size: 0.82rem;
-  font-weight: 500;
-  color: var(--app-text);
-  cursor: pointer;
-}
-.confirm-checkbox input[type='checkbox'] {
-  margin: 0;
-  width: 1rem;
-  height: 1rem;
-  flex: none;
-}
-.confirm-hint {
-  margin: 0;
-  font-size: 0.76rem;
   color: var(--app-muted);
 }
 </style>
