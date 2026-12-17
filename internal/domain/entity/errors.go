@@ -24,4 +24,10 @@ var (
 	// ErrJiraUnavailable marks Jira credentials that are missing or
 	// rejected; wrap it with what the user can do about it.
 	ErrJiraUnavailable = errors.New("Jira is unavailable")
+	// ErrSignalUnavailable marks a missing or invalid Signal configuration
+	// or an unreachable signal-cli daemon; nothing was sent.
+	ErrSignalUnavailable = errors.New("signal unavailable")
+	// ErrSignalDeliveryUnknown marks a send whose outcome is unknown: the
+	// daemon may have sent the message, so repeating it may send it twice.
+	ErrSignalDeliveryUnknown = errors.New("Signal did not confirm delivery; the message may have been sent, and retrying could send a duplicate")
 )

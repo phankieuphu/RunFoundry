@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -24,7 +26,20 @@ type Config struct {
 	FullAccess bool
 	// MaxParallel limits how many steps of a run call providers at once.
 	MaxParallel int
+	// SignalURL is the address of an externally managed signal-cli daemon
+	// (SIGNAL_CLI_URL); empty leaves Signal unconfigured. SignalAccount
+	// (SIGNAL_CLI_ACCOUNT) is the account it sends as; empty uses the
+	// daemon's only account. Both are checked when Signal is used, so a bad
+	// value never stops the app from starting.
+	SignalURL     string
+	SignalAccount string
 }
+
+// The environment variables that configure Signal.
+const (
+	EnvSignalURL     = "SIGNAL_CLI_URL"
+	EnvSignalAccount = "SIGNAL_CLI_ACCOUNT"
+)
 
 // ErrUsage means the arguments were invalid; usage has already been printed.
 var ErrUsage = errors.New("invalid arguments")
@@ -60,5 +75,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		flags.Usage()
 		return cfg, ErrUsage
 	}
+	cfg.SignalURL = strings.TrimSpace(os.Getenv(EnvSignalURL))
+	cfg.SignalAccount = strings.TrimSpace(os.Getenv(EnvSignalAccount))
 	return cfg, nil
 }

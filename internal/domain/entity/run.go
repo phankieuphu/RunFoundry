@@ -50,9 +50,15 @@ type Run struct {
 	// JiraIssues maps Jira step IDs to the issue key given when the run
 	// started, for steps without an issue of their own.
 	JiraIssues map[string]string
-	State      State
-	Created    time.Time
-	Attempts   []Attempt
+	// SignalGroups maps Signal step IDs to the base64 group ID chosen when
+	// the run started, for steps without a group or recipient of their own.
+	SignalGroups map[string]string
+	// SignalAllowWrites is true when the user confirmed that Signal steps
+	// may really send. It only counts while the app runs live.
+	SignalAllowWrites bool
+	State             State
+	Created           time.Time
+	Attempts          []Attempt
 }
 
 type LogEntry struct {
@@ -72,6 +78,10 @@ type Attempt struct {
 	// SessionID is the CLI session the attempt ran in, when the provider
 	// keeps sessions (Claude). Continue resumes it.
 	SessionID string
+	// DeliveryUnknown is true for a Signal send that failed in a way that
+	// may have delivered the message, so it is not repeated without the
+	// user retrying that step on purpose.
+	DeliveryUnknown bool
 }
 
 // AppendLog adds a timestamped log line to attempt i.
