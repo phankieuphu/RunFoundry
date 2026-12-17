@@ -68,6 +68,7 @@ func New(host string, options Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/info", h.info)
 	mux.HandleFunc("GET /api/providers", h.listProviders)
+	mux.HandleFunc("GET /api/agent-setup/detect", h.detectAgentSetup)
 	mux.HandleFunc("GET /api/integrations", h.listIntegrations)
 	mux.HandleFunc("GET /api/artifacts", h.listArtifacts)
 	if h.workflows != nil {
@@ -109,6 +110,7 @@ func New(host string, options Options) http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/resume", h.resumeRun)
 	mux.HandleFunc("POST /api/runs/{id}/retry", h.retryRun)
 	mux.HandleFunc("POST /api/runs/{id}/continue", h.continueRun)
+	mux.HandleFunc("POST /api/runs/{id}/revise", h.reviseStep)
 	mux.HandleFunc("GET /api/runs/{id}/events", h.runEvents)
 	mux.HandleFunc("GET /api/runs/{id}/export", h.exportRun)
 	if h.chats != nil {

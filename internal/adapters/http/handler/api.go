@@ -95,6 +95,9 @@ type attemptJSON struct {
 	FinishedAt *time.Time     `json:"finishedAt,omitempty"`
 	DurationMs *int64         `json:"durationMs,omitempty"`
 	Logs       []logEntryJSON `json:"logs,omitempty"`
+	// Instruction is the change the user asked for when this attempt
+	// revised the step's output.
+	Instruction string `json:"instruction,omitempty"`
 }
 
 type runJSON struct {
@@ -240,6 +243,25 @@ func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type reviseRequest struct {
+	Step    string `json:"step"`
+	Message string `json:"message"`
+}
+
+// reviseStep asks a succeeded agent step to change its output as the message
+// says; the steps that need it run again after it.
+func (h *handler) reviseStep(w http.ResponseWriter, r *http.Request) {
+	var request reviseRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if err := h.service.Revise(r.PathValue("id"), request.Step, request.Message); err != nil {
+		actionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 	run, err := h.service.Get(r.PathValue("id"))
 	if err != nil {
@@ -292,10 +314,11 @@ func toRunJSON(run entity.Run) runJSON {
 	attempts := make([]attemptJSON, len(run.Attempts))
 	for i, attempt := range run.Attempts {
 		item := attemptJSON{
-			Step:   attempt.Step,
-			State:  string(attempt.State),
-			Output: attempt.Output,
-			Error:  attempt.Error,
+			Step:        attempt.Step,
+			State:       string(attempt.State),
+			Output:      attempt.Output,
+			Error:       attempt.Error,
+			Instruction: attempt.Instruction,
 		}
 		if !attempt.StartedAt.IsZero() {
 			t := attempt.StartedAt

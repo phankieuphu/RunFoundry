@@ -270,10 +270,11 @@ The UI is a Vue 3 single-page app in `web/`, built with Vite and TypeScript. It 
 | Workflows | `/workflows` | Workflow catalog with run history. **Add workflow**, edit, drag-and-drop step ordering, and AI drafting chat (see [The workflow editor](#the-workflow-editor)) |
 | New run | `/workflows/:id/run` | Run form: brief textarea **with Attach file / drag-and-drop support** (send attached file directly or insert into the brief editor), workspace folder, GitHub repo/PRs, and Jira project/issues |
 | Runs | `/runs` | Filterable list of all workflow runs with state badges and quick navigation |
-| Run | `/runs/:id` | Live step pipeline (parallel groups, nested workflows), attempts and logs, streaming output over SSE, time estimates; Pause / Resume / Cancel / Retry / Retry step / Continue / Download Markdown |
+| Run | `/runs/:id` | Live step pipeline (parallel groups, nested workflows), attempts and logs, streaming output over SSE, time estimates; Pause / Resume / Cancel / Retry / Retry step / Continue / Revise a step by chat / Download Markdown |
 | Chat | `/chats/:id` | Conversation with file attachment support; Enter sends, Stop cancels the reply in progress. Replies stream in over SSE |
 | Library | `/library` | Create and edit reusable **Skills** (Markdown instructions) and **Scripts** attached to agent steps |
 | Agents, Providers, Integrations, Artifacts | `/agents`, `/providers`, `/integrations`, `/artifacts` | Inspect agent step definitions, CLI provider health/versions, GitHub/Jira connection status, and downloadable run outputs |
+| Agent Setup | `/setup` | Install guides for Claude Code, Codex and Antigravity on macOS and Windows, with detection of the host OS and which CLIs are installed |
 
 How it is served and built:
 
@@ -321,6 +322,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
 | `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again. `?step=<id>` retries only that step and the steps that need it |
 | `POST` | `/api/runs/{id}/continue` | Finish stopped steps → `204`: an agent step resumes its CLI session; a step without one continues from its partial output. `?step=<id>` continues one step; other unfinished steps start over |
+| `POST` | `/api/runs/{id}/revise` | Body `{"step": "<id>", "message": "<change>"}` → `204`: a succeeded agent step changes its output as the message asks (in its CLI session when it kept one, otherwise with its prompt, previous output and the message), then every step that needs it runs again. Allowed when the run succeeded, failed, was interrupted or is paused; `409` while it runs |
 | `POST` | `/api/runs/{id}/approve` | Continue a run waiting for approval (phase 5, *planned*) |
 | `GET` | `/api/runs/{id}/export` | Download the result as Markdown |
 | `GET` | `/api/chats` | Chats, most recently active first |
@@ -487,6 +489,7 @@ steps:
 - GitHub and Jira writes are safe to retry: they reuse the issue, pull request or comment an earlier try created.
 - The **Retry** button on a failed run still works as before: it reruns the unfinished steps, with their automatic retries.
 - **Continue** on a stopped agent step resumes the step's own CLI session, with everything it already read, wrote and ran, in the same folder, instead of starting over: `claude --resume <id>`, `codex exec resume <id>`, `agy --conversation <id>`. Each CLI keeps its sessions for this (Claude in `~/.claude/projects/`, Codex in `~/.codex/sessions/`, Antigravity in `~/.gemini/antigravity-cli/conversations/`), and each step logs its session ID. A step without a session (an older run) continues from its partial output as before.
+- **Revise a step by chat.** Under a succeeded agent step, type what to change ("make it shorter", "add error handling") and press **Revise**. The step resumes its CLI session with your message (or, without a session, gets its prompt, its previous output and your message), and its reply replaces the step's output. Every step that needs it runs again on the new output. Each revision is a new attempt that shows your message above it, so the step's attempts read as a conversation. The run must not be running: wait for it to finish or pause it first. GitHub, Jira and Run workflow steps cannot be revised.
 - **Steps that report a failure fail.** When an agent's reply starts with a status line such as `STATUS: BLOCKED` or `RETRY_STATUS: FAILED` (any `…STATUS:` in capitals followed by `BLOCKED` or `FAILED`, within its first 20 lines), the step fails with that reason instead of passing an empty result on, so automatic retries, Retry and Continue apply. Ask for such a line in prompts that can get stuck.
 - **Automatic retries of an agent step resume its session** rather than starting over, so a step that timed out after 55 minutes does not redo those 55 minutes.
 - **Agent work is never deleted.** With full access, even a CLI call without any workspace (a chat, a title) works in a kept folder under `~/ai-workflow-runner/scratch/`.

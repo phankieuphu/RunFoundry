@@ -39,10 +39,12 @@ const props = withDefaults(
     running?: boolean
     /** Step IDs whose success is out of date: they run again on Retry or Continue. */
     stale?: string[]
+    /** True when the run is not running, so succeeded agent steps offer a chat to revise their output. */
+    revisable?: boolean
   }>(),
   {
     now: () => Date.now(), resultsHidden: true, blocked: () => [], continuable: () => [], acting: false, group: '',
-    estimates: () => ({}), retryable: false, running: false, stale: () => [],
+    estimates: () => ({}), retryable: false, running: false, stale: () => [], revisable: false,
   },
 )
 
@@ -66,6 +68,8 @@ const emit = defineEmits<{
   continue: [step: string]
   /** Run the given step again from scratch, then the steps that need it. */
   retry: [step: string]
+  /** Ask the given step to change its output as message says, then rerun the steps that need it. */
+  revise: [step: string, message: string]
 }>()
 
 // Indexes of the steps shown at this level. Steps a Run workflow step ran are
@@ -288,6 +292,30 @@ function canRetryStep(index: number): boolean {
     const need = props.steps.findIndex((candidate) => candidate.id === id)
     return need >= 0 && stepState(need) === 'succeeded'
   })
+}
+
+/** A succeeded agent step can be asked by chat to change its output. */
+function canReviseStep(index: number): boolean {
+  const step = props.steps[index]
+  if (!props.revisable || !step || step.uses || isGitHubStep(step) || isJiraStep(step)) return false
+  return stepState(index) === 'succeeded'
+}
+
+// Unsent revision messages, keyed by step ID.
+const drafts = ref<Record<string, string>>({})
+
+function sendRevision(step: Step) {
+  const message = (drafts.value[step.id] ?? '').trim()
+  if (!message || props.acting) return
+  emit('revise', step.id, message)
+  drafts.value = { ...drafts.value, [step.id]: '' }
+}
+
+/** Enter sends; Shift+Enter adds a line. */
+function onDraftKey(step: Step, event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+  event.preventDefault()
+  sendRevision(step)
 }
 
 function estimateOf(step: Step): StepEstimate | undefined {
@@ -515,8 +543,10 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               :data-testid="`workflow-steps-${step.id}`"
               :retryable="retryable"
               :stale="stale"
+              :revisable="revisable"
               @continue="(id) => emit('continue', id)"
               @retry="(id) => emit('retry', id)"
+              @revise="(id, message) => emit('revise', id, message)"
             />
           </section>
           <p
@@ -533,6 +563,10 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
             class="attempt-block"
             :data-testid="`step-attempt-${n + 1}`"
           >
+            <div v-if="attempt.instruction" class="revision-request" :data-testid="`step-instruction-${step.id}-${n + 1}`">
+              <span class="revision-label">You asked</span>
+              <p>{{ attempt.instruction }}</p>
+            </div>
             <div class="attempt-bar">
               <div class="attempt-meta">
                 <StateBadge :state="attempt.state" />
@@ -652,6 +686,34 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
             </template>
             <pre v-if="attempt.error" class="error-pre" data-testid="step-error">{{ attempt.error }}</pre>
           </section>
+
+          <form
+            v-if="canReviseStep(index)"
+            class="revise-box"
+            :data-testid="`step-revise-${step.id}`"
+            @submit.prevent="sendRevision(step)"
+          >
+            <textarea
+              v-model="drafts[step.id]"
+              rows="2"
+              :aria-label="`Ask ${shortId(step)} to change its output`"
+              placeholder="Ask for changes to this output… (Enter to send, Shift+Enter for a new line)"
+              :disabled="acting"
+              @keydown="onDraftKey(step, $event)"
+            ></textarea>
+            <button
+              type="submit"
+              class="step-action-btn revise-send"
+              title="The step revises its output, then every step that needs it runs again"
+              :disabled="acting || !(drafts[step.id] ?? '').trim()"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m22 2-7 20-4-9-9-4Z" />
+                <path d="M22 2 11 13" />
+              </svg>
+              <span>Revise</span>
+            </button>
+          </form>
         </div>
         </template>
       </article>
@@ -1100,6 +1162,58 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 .result-collapsed-cta {
   color: var(--app-accent);
   font-weight: 500;
+}
+.revision-request {
+  margin: 0 0 0.6rem auto;
+  max-width: 85%;
+  width: fit-content;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.6rem 0.6rem 0.15rem 0.6rem;
+  background: var(--app-accent-bg);
+  color: var(--app-text);
+  font-size: 0.84rem;
+}
+.revision-request p {
+  margin: 0.15rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.revision-label {
+  color: var(--app-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.revise-box {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px dashed var(--app-border);
+}
+.revise-box textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.6rem;
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font: inherit;
+  font-size: 0.85rem;
+  resize: vertical;
+}
+.revise-box textarea:focus {
+  outline: 2px solid color-mix(in srgb, var(--app-accent) 45%, transparent);
+  border-color: var(--app-accent);
+}
+.revise-send:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .error-pre {
   margin: 0.5rem 0 0;

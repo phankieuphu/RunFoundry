@@ -84,4 +84,6 @@ type Attempt struct {
 	FinishedAt time.Time  `json:",omitempty"`
 	Logs       []LogEntry `json:",omitempty"`
 	SessionID  string     `json:",omitempty"`
+	// Instruction is the user's revision request for this attempt.
+	Instruction string `json:",omitempty"`
 }

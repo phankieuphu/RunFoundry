@@ -379,7 +379,7 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	if err := s.launch(run, nil, nil); err != nil {
+	if err := s.launch(run, nil, nil, nil); err != nil {
 		return "", err
 	}
 	if s.titler != nil {
@@ -511,7 +511,7 @@ func (s *RunService) Retry(id string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, nil)
+	return s.launch(run, nil, nil, nil)
 }
 
 func (s *RunService) RetryStep(id, step string) error {
@@ -552,7 +552,42 @@ func (s *RunService) RetryStep(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, downstream(run.Definition, index))
+	return s.launch(run, nil, downstream(run.Definition, index), nil)
+}
+
+// Revise runs succeeded agent step again with the user's message, so the
+// step changes its output instead of starting over, then reruns every step
+// that needs it.
+func (s *RunService) Revise(id, step, message string) error {
+	message = strings.TrimSpace(message)
+	if message == "" || len(message) > entity.MaxPromptBytes {
+		return fmt.Errorf("%w: write what to change, at most 1 MiB", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if run.State != entity.Succeeded && !resumable(run.State) {
+		return fmt.Errorf("%w: wait for the run to finish, or pause it, before revising a step", entity.ErrState)
+	}
+	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
+	if index < 0 {
+		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
+	}
+	target := run.Definition.Steps[index]
+	if target.Uses != "" || target.IsGitHub() || target.IsJira() {
+		return fmt.Errorf("%w: only agent steps can be revised", entity.ErrInvalid)
+	}
+	output, done := run.Outputs()[step]
+	if !done {
+		return fmt.Errorf("%w: step %q has no up-to-date result to revise; retry it instead", entity.ErrState, step)
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	return s.launch(run, nil, downstream(run.Definition, index), map[int]revision{index: {instruction: message, output: output}})
 }
 
 // downstream returns step index and every step that needs it, directly or
@@ -606,14 +641,15 @@ func (s *RunService) Continue(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, partials, nil)
+	return s.launch(run, partials, nil, nil)
 }
 
 // launch starts executing run. resume maps step indexes to partial output
 // that the provider is asked to continue instead of starting over.
 // launch executes run's unfinished steps. only, when not nil, limits which
-// steps may start.
-func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool) error {
+// steps may start. revise maps step indexes to the change the user asked
+// for in their succeeded output.
+func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
 	}
@@ -656,7 +692,7 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
 	s.retryNow = make(chan retryRequest)
-	go s.execute(ctx, run, resume, only, s.retryNow)
+	go s.execute(ctx, run, resume, only, revise, s.retryNow)
 	return nil
 }
 
@@ -704,7 +740,7 @@ func (s *RunService) Resume(id string) error {
 	}
 	// Steps stopped with a session or partial output pick up from there;
 	// the rest of the unfinished steps start as usual.
-	return s.launch(run, run.ContinuablePartials(), nil)
+	return s.launch(run, run.ContinuablePartials(), nil, nil)
 }
 
 func (s *RunService) Close() error {
@@ -847,7 +883,8 @@ type retryRequest struct {
 	reply chan error
 }
 
-func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, retryNow <-chan retryRequest) {
+func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
+	retryNow <-chan retryRequest) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -921,7 +958,9 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 				continue
 			}
 			prefix, continuing := resume[i]
-			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, outputs)
+			// An automatic retry of a revision resumes its session when it
+			// kept one, or asks for the revision again.
+			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, revise[i], outputs)
 			if call.session != "" {
 				// A resumed session writes a fresh final answer.
 				prefix = ""
@@ -1056,10 +1095,20 @@ type stepCall struct {
 	session string
 }
 
+// revision is a change the user asked for in a step's succeeded output.
+type revision struct {
+	instruction string
+	// output is the result being revised.
+	output string
+}
+
 // continuing is true when Continue picks the step up: it resumes the step's
 // CLI session when the last attempt kept one, otherwise it continues from
-// prefix, the partial output.
-func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continuing bool, outputs map[string]string) (int, string, stepCall, error) {
+// prefix, the partial output. change, when set, asks the step to revise its
+// output: in its session when it kept one, otherwise with the prompt, the
+// output and the instruction.
+func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continuing bool, change revision,
+	outputs map[string]string) (int, string, stepCall, error) {
 	step := run.Definition.Steps[i]
 	now := time.Now().UTC()
 	timeout, _ := stepTimeout(step)
@@ -1081,9 +1130,20 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 			break
 		}
 	}
+	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+	instruction := ""
+	if agent {
+		instruction = change.instruction
+	}
 	session := ""
-	if continuing && previous != nil && previous.SessionID != "" && step.Uses == "" && !step.IsGitHub() && !step.IsJira() {
+	if (continuing || instruction != "") && previous != nil && previous.SessionID != "" && agent {
 		session = previous.SessionID
+		prefix = ""
+	}
+	// Resuming a revision that stopped finishes it; it is not asked again.
+	revising := instruction != "" && !(continuing && session != "")
+	if continuing && instruction != "" && session == "" {
+		// Without a session the revision starts over from the first output.
 		prefix = ""
 	}
 	previousError := ""
@@ -1091,11 +1151,12 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		previousError = previous.Error
 	}
 	run.Attempts = append(run.Attempts, entity.Attempt{
-		Step:      i,
-		State:     entity.Running,
-		Output:    prefix,
-		StartedAt: now,
-		Logs:      []entity.LogEntry{{Time: now, Level: "info", Message: started}},
+		Step:        i,
+		State:       entity.Running,
+		Output:      prefix,
+		StartedAt:   now,
+		Logs:        []entity.LogEntry{{Time: now, Level: "info", Message: started}},
+		Instruction: instruction,
 	})
 	attempt := len(run.Attempts) - 1
 	if step.Uses != "" {
@@ -1121,6 +1182,11 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 	if run.Workspace != "" {
 		run.AppendLog(attempt, "info", "Working directory: "+run.Workspace)
 	}
+	if session != "" && revising {
+		run.Attempts[attempt].SessionID = session
+		run.AppendLog(attempt, "info", fmt.Sprintf("Revising in session %s as asked", session))
+		return attempt, revisePrompt(instruction), stepCall{session: session}, nil
+	}
 	if session != "" {
 		run.Attempts[attempt].SessionID = session
 		run.AppendLog(attempt, "info", fmt.Sprintf("Resuming session %s with everything the step did so far", session))
@@ -1132,6 +1198,10 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 	prompt, err := renderStepPrompt(step, run.Brief, outputs)
 	if err == nil && prefix != "" {
 		prompt, err = continuePrompt(prompt, prefix)
+	}
+	if err == nil && revising {
+		run.AppendLog(attempt, "info", fmt.Sprintf("Revising %d bytes of previous output as asked", len(change.output)))
+		prompt, err = reviseWithOutput(prompt, change.output, instruction)
 	}
 	if err == nil {
 		run.AppendLog(attempt, "info", fmt.Sprintf("Prompt rendered (%d bytes); invoking provider %s…", len(prompt), step.Provider))
@@ -1400,6 +1470,28 @@ func (s *RunService) saveSession(run *entity.Run, attempt int, id string) {
 	if err := s.repository.SaveAttempt(s.withTitle(*run), attempt); err != nil {
 		s.runLog(*run).Warn("could not save session", "error", err)
 	}
+}
+
+// revisePrompt asks a resumed session to change the answer it gave.
+func revisePrompt(instruction string) string {
+	return "The user reviewed your final answer and asks for this change:\n\n" + instruction +
+		"\n\nMake the change. Reply with the complete revised final answer, not only the changed parts: " +
+		"it replaces your previous answer and the next steps read it."
+}
+
+const reviseOutput = "\n\n---\nYou already answered the request above. Your answer was:\n<<<PREVIOUS ANSWER\n"
+
+const reviseRequest = "\nPREVIOUS ANSWER>>>\n\nThe user reviewed it and asks for this change:\n\n"
+
+const reviseEnd = "\n\nReply with the complete revised answer, not only the changed parts: it replaces the previous one."
+
+// reviseWithOutput asks for a revision without a session: the step's prompt,
+// its previous answer and the change asked for.
+func reviseWithOutput(prompt, output, instruction string) (string, error) {
+	if len(prompt)+len(reviseOutput)+len(output)+len(reviseRequest)+len(instruction)+len(reviseEnd) > entity.MaxPromptBytes {
+		return "", errors.New("prompt with the previous output and the change exceeds 1 MiB; retry the step instead")
+	}
+	return prompt + reviseOutput + output + reviseRequest + instruction + reviseEnd, nil
 }
 
 func continuePrompt(prompt, partial string) (string, error) {

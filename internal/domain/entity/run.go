@@ -72,6 +72,9 @@ type Attempt struct {
 	// SessionID is the CLI session the attempt ran in, when the provider
 	// keeps sessions (Claude). Continue resumes it.
 	SessionID string
+	// Instruction is the change the user asked for when this attempt revised
+	// the step's previous output; empty for an ordinary attempt.
+	Instruction string
 }
 
 // AppendLog adds a timestamped log line to attempt i.

@@ -205,14 +205,15 @@ func toAttemptModel(attempt entity.Attempt) models.Attempt {
 		logs[i] = models.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
 	}
 	return models.Attempt{
-		Step:       attempt.Step,
-		State:      string(attempt.State),
-		Output:     attempt.Output,
-		Error:      attempt.Error,
-		StartedAt:  attempt.StartedAt,
-		FinishedAt: attempt.FinishedAt,
-		Logs:       logs,
-		SessionID:  attempt.SessionID,
+		Step:        attempt.Step,
+		State:       string(attempt.State),
+		Output:      attempt.Output,
+		Error:       attempt.Error,
+		StartedAt:   attempt.StartedAt,
+		FinishedAt:  attempt.FinishedAt,
+		Logs:        logs,
+		SessionID:   attempt.SessionID,
+		Instruction: attempt.Instruction,
 	}
 }
 
@@ -222,13 +223,14 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		logs[i] = entity.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
 	}
 	return entity.Attempt{
-		Step:       model.Step,
-		State:      entity.State(model.State),
-		Output:     model.Output,
-		Error:      model.Error,
-		StartedAt:  model.StartedAt,
-		FinishedAt: model.FinishedAt,
-		Logs:       logs,
-		SessionID:  model.SessionID,
+		Step:        model.Step,
+		State:       entity.State(model.State),
+		Output:      model.Output,
+		Error:       model.Error,
+		StartedAt:   model.StartedAt,
+		FinishedAt:  model.FinishedAt,
+		Logs:        logs,
+		SessionID:   model.SessionID,
+		Instruction: model.Instruction,
 	}
 }

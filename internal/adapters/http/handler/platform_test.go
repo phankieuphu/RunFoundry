@@ -71,3 +71,67 @@ func TestListProvidersEndpoint(t *testing.T) {
 		t.Fatalf("unexpected providers payload: %+v", got)
 	}
 }
+
+func TestDetectAgentSetupEndpoint(t *testing.T) {
+	h := New("127.0.0.1:7340", Options{
+		Live: true,
+		ProviderStatus: func(context.Context) []ports.ProviderStatus {
+			return []ports.ProviderStatus{
+				{
+					ProviderDescriptor: ports.ProviderDescriptor{
+						ID:          "claude",
+						Name:        "Claude Code",
+						Kind:        ports.ProviderKindCLI,
+						Implemented: true,
+					},
+					Available: true,
+					Version:   "2.1.0",
+					Status:    "Signed in",
+				},
+				{
+					ProviderDescriptor: ports.ProviderDescriptor{
+						ID:          "codex",
+						Name:        "OpenAI Codex CLI",
+						Kind:        ports.ProviderKindCLI,
+						Implemented: true,
+					},
+					Available: false,
+					Error:     "codex not found in PATH",
+				},
+			}
+		},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7340/api/agent-setup/detect", nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agent-setup/detect status = %d, want 200", rec.Code)
+	}
+	var got agentSetupDetectJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.OS == "" || got.Arch == "" || got.Platform == "" {
+		t.Fatalf("missing host platform metadata: %+v", got)
+	}
+	if !got.Live || got.CheckedAt.IsZero() {
+		t.Fatalf("unexpected live/checkedAt metadata: %+v", got)
+	}
+	if len(got.Providers) != 2 || !got.Providers[0].Available || got.Providers[1].Available {
+		t.Fatalf("unexpected providers detection result: %+v", got.Providers)
+	}
+}
+
+func TestNormalizePlatform(t *testing.T) {
+	cases := map[string]string{
+		"darwin":  "macos",
+		"windows": "windows",
+		"linux":   "linux",
+		"freebsd": "linux",
+	}
+	for goos, want := range cases {
+		if got := normalizePlatform(goos); got != want {
+			t.Errorf("normalizePlatform(%q) = %q, want %q", goos, got, want)
+		}
+	}
+}

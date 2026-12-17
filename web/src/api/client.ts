@@ -194,6 +194,8 @@ export interface Attempt {
   finishedAt?: string
   durationMs?: number
   logs?: LogEntry[]
+  /** The change the user asked for when this attempt revised the step's output. */
+  instruction?: string
 }
 
 /** How long a step usually takes: the median of its recent succeeded attempts. */
@@ -340,9 +342,19 @@ export interface LibraryItem {
 
 export type LibraryKind = 'skills' | 'scripts'
 
+export interface AgentSetupDetect {
+  os: string
+  arch: string
+  platform: 'macos' | 'windows' | 'linux'
+  live: boolean
+  checkedAt: string
+  providers: ProviderStatus[]
+}
+
 export const api = {
   info: () => request<Info>('GET', '/info'),
   providers: () => request<ProviderStatus[]>('GET', '/providers'),
+  detectAgentSetup: () => request<AgentSetupDetect>('GET', '/agent-setup/detect'),
   integrations: () => request<IntegrationStatus[]>('GET', '/integrations'),
   artifacts: () => request<ArtifactSummary[]>('GET', '/artifacts'),
   /** The user's skills or scripts, sorted by name. */
@@ -417,6 +429,12 @@ export const api = {
       'POST',
       `/runs/${encodeURIComponent(id)}/continue${step ? `?step=${encodeURIComponent(step)}` : ''}`,
     ),
+  /**
+   * Ask a succeeded agent step to change its output as message says; the
+   * steps that need it run again after it.
+   */
+  reviseStep: (id: string, step: string, message: string) =>
+    request<void>('POST', `/runs/${encodeURIComponent(id)}/revise`, { step, message }),
   watchRun: (id: string, handlers: WatchHandlers<Run>) => watch(`/runs/${encodeURIComponent(id)}/events`, handlers),
   exportUrl: (id: string) => `/api/runs/${encodeURIComponent(id)}/export`,
   chats: () => request<ChatSummary[]>('GET', '/chats'),
