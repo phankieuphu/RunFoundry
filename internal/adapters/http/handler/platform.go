@@ -47,7 +47,7 @@ func (h *handler) listIntegrations(w http.ResponseWriter, r *http.Request) {
 	if h.live {
 		mode = "live"
 	}
-	items := make([]integrationStatusJSON, 0, 3)
+	items := make([]integrationStatusJSON, 0, 4)
 
 	ghItem := integrationStatusJSON{
 		ID:          "github",
@@ -90,6 +90,30 @@ func (h *handler) listIntegrations(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items = append(items, jiraItem)
+
+	if h.signal != nil {
+		signalItem := integrationStatusJSON{
+			ID:          "signal",
+			Name:        "Signal (signal-cli)",
+			Kind:        "messaging",
+			Description: "Send workflow notifications through an externally managed signal-cli daemon, using SIGNAL_CLI_URL and SIGNAL_CLI_ACCOUNT.",
+			Implemented: true,
+			Mode:        mode,
+		}
+		err := h.signal.Configured()
+		if err == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			err = h.signal.Check(ctx)
+			cancel()
+		}
+		if err != nil {
+			signalItem.Error = err.Error()
+		} else {
+			signalItem.Connected = true
+			signalItem.Account = entity.MaskSignalAccount(h.signal.Account())
+		}
+		items = append(items, signalItem)
+	}
 
 	items = append(items, integrationStatusJSON{
 		ID:          "webhooks",
