@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded web UI
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Run Go checks
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Cross-compile release binaries
+        id: build
+        shell: bash
+        run: |
+          mkdir -p dist
+          VER="${{ steps.version.outputs.version }}"
+          for target in "darwin arm64" "darwin amd64" "linux arm64" "linux amd64"; do
+            set -- $target
+            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/runfoundry ./cmd/server
+            tar -czf "dist/runfoundry_${VER}_${1}_${2}.tar.gz" -C dist runfoundry
+            rm -f dist/runfoundry
+          done
+          (cd dist && sha256sum runfoundry_${VER}_*.tar.gz > checksums.txt && cat checksums.txt)
+          echo "sha_darwin_arm64=$(awk '/darwin_arm64/{print $1}' dist/checksums.txt)" >> "$GITHUB_OUTPUT"
+          echo "sha_darwin_amd64=$(awk '/darwin_amd64/{print $1}' dist/checksums.txt)" >> "$GITHUB_OUTPUT"
+          echo "sha_linux_arm64=$(awk '/linux_arm64/{print $1}' dist/checksums.txt)" >> "$GITHUB_OUTPUT"
+          echo "sha_linux_amd64=$(awk '/linux_amd64/{print $1}' dist/checksums.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: RunFoundry ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/runfoundry_*.tar.gz
+            dist/checksums.txt
+
+      - name: Update phankieuphu/homebrew-tap Formula
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA_DARWIN_ARM64: ${{ steps.build.outputs.sha_darwin_arm64 }}
+          SHA_DARWIN_AMD64: ${{ steps.build.outputs.sha_darwin_amd64 }}
+          SHA_LINUX_ARM64: ${{ steps.build.outputs.sha_linux_arm64 }}
+          SHA_LINUX_AMD64: ${{ steps.build.outputs.sha_linux_amd64 }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/phankieuphu/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cat > /tmp/homebrew-tap/Formula/runfoundry.rb <<EOF
+          class Runfoundry < Formula
+            desc "Jenkins for the AI agent era — self-hosted YAML workflow runner for local AI CLIs"
+            homepage "https://github.com/phankieuphu/RunFoundry"
+            version "${VERSION}"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/phankieuphu/RunFoundry/releases/download/v#{version}/runfoundry_#{version}_darwin_arm64.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              end
+              on_intel do
+                url "https://github.com/phankieuphu/RunFoundry/releases/download/v#{version}/runfoundry_#{version}_darwin_amd64.tar.gz"
+                sha256 "${SHA_DARWIN_AMD64}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/phankieuphu/RunFoundry/releases/download/v#{version}/runfoundry_#{version}_linux_arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              end
+              on_intel do
+                url "https://github.com/phankieuphu/RunFoundry/releases/download/v#{version}/runfoundry_#{version}_linux_amd64.tar.gz"
+                sha256 "${SHA_LINUX_AMD64}"
+              end
+            end
+
+            def install
+              bin.install "runfoundry"
+            end
+
+            def caveats
+              <<~EOS
+                RunFoundry stores runs and chats in PostgreSQL.
+
+                Quick start (demo mode, no API keys needed):
+                  createdb runfoundry
+                  runfoundry
+                Then open http://127.0.0.1:7340
+
+                Run with your locally signed-in AI CLIs (Claude Code, Codex, Antigravity):
+                  runfoundry -check-providers
+                  runfoundry -live -full-access
+              EOS
+            end
+
+            test do
+              assert_match "Usage:", shell_output("#{bin}/runfoundry -h 2>&1")
+            end
+          end
+          EOF
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/runfoundry.rb
+          git diff --cached --quiet || (git commit -m "runfoundry ${VERSION}" && git push origin HEAD)
