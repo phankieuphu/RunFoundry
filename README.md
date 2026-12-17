@@ -39,6 +39,17 @@ A lightweight, self-hosted AI automation and orchestration platform built with G
 
 ## Quick start
 
+### Install via Homebrew (macOS & Linux)
+
+```sh
+brew install phankieuphu/tap/runfoundry
+createdb runfoundry              # create the local Postgres database once
+runfoundry                       # demo mode at http://127.0.0.1:7340
+runfoundry -live -full-access    # live mode with your signed-in AI CLIs
+```
+
+### Build from source
+
 Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, install their CLIs and sign in to them. Node.js 22+ is needed only to build or develop the web UI; the finished binary contains the UI and does not need Node.
 
 ### Quick install required CLIs with an AI assistant
