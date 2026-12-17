@@ -74,10 +74,14 @@ type RunService struct {
 	commands ports.Commands
 	// profiles holds the provider profiles steps run as; nil rejects them.
 	profiles ports.Profiles
-	mu       sync.Mutex
-	active   string
-	cancel   context.CancelFunc
-	done     chan struct{}
+	// stepStatus asks every agent to end its reply with a STEP_STATUS line.
+	stepStatus bool
+	// defaultSupervisor supervises runs that do not opt out.
+	defaultSupervisor bool
+	mu                sync.Mutex
+	active            string
+	cancel            context.CancelFunc
+	done              chan struct{}
 	// retryNow asks the active run to retry one of its failed steps while
 	// its other steps keep running.
 	retryNow chan retryRequest
@@ -103,6 +107,19 @@ func WithGitHub(github ports.GitHub) RunOption {
 // the agent.
 func WithCommands(commands ports.Commands) RunOption {
 	return func(s *RunService) { s.commands = commands }
+}
+
+// WithStepStatus asks every agent step to end its reply with
+// "STEP_STATUS: DONE | WARNING | FAILED", so unfinished work fails the step
+// instead of passing as a success.
+func WithStepStatus() RunOption {
+	return func(s *RunService) { s.stepStatus = true }
+}
+
+// WithDefaultSupervisor turns the supervisor on for every run that does not
+// turn it off, when its provider (claude) is available.
+func WithDefaultSupervisor() RunOption {
+	return func(s *RunService) { s.defaultSupervisor = true }
 }
 
 // WithProfiles lets steps and runs choose provider profiles (accounts).
@@ -180,6 +197,9 @@ func (s *RunService) Validate(def entity.Definition) error {
 }
 
 func (s *RunService) ValidateWith(def entity.Definition, lookup entity.WorkflowLookup) error {
+	if err := s.validateSupervision(def); err != nil {
+		return err
+	}
 	if err := s.validateSteps(def, false); err != nil {
 		return err
 	}
@@ -320,6 +340,51 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	}
 	if step.Project != "" || step.Issue != "" || step.IssueType != "" {
 		return fmt.Errorf("step %q: project, issue and issue_type are only for provider %q", step.ID, entity.ProviderJira)
+	}
+	return nil
+}
+
+// validateSupervision checks on_warning and the supervisor of def.
+func (s *RunService) validateSupervision(def entity.Definition) error {
+	valid := func(value string) bool {
+		return value == "" || value == entity.WarningFail || value == entity.WarningPass
+	}
+	if !valid(def.OnWarning) {
+		return fmt.Errorf("on_warning must be %q or %q", entity.WarningFail, entity.WarningPass)
+	}
+	for _, step := range def.Steps {
+		if step.OnWarning == "" {
+			continue
+		}
+		if !valid(step.OnWarning) {
+			return fmt.Errorf("step %q: on_warning must be %q or %q", step.ID, entity.WarningFail, entity.WarningPass)
+		}
+		if step.Uses != "" || step.IsGitHub() || step.IsJira() || step.IsSignal() {
+			return fmt.Errorf("step %q: on_warning is only for agent steps", step.ID)
+		}
+	}
+	if def.Supervisor == nil {
+		return nil
+	}
+	return s.validateSupervisor(*def.Supervisor)
+}
+
+func (s *RunService) validateSupervisor(supervisor entity.Supervisor) error {
+	provider := cmp.Or(supervisor.Provider, defaultSupervisorProvider)
+	if s.runner.providers[provider] == nil {
+		return fmt.Errorf("supervisor uses unknown provider %q", provider)
+	}
+	if supervisor.Profile != "" && !entity.ValidProfileName(supervisor.Profile) {
+		return fmt.Errorf("supervisor has an invalid profile name %q", supervisor.Profile)
+	}
+	if supervisor.Model != "" && !modelName.MatchString(supervisor.Model) {
+		return fmt.Errorf("supervisor has an invalid model %q", supervisor.Model)
+	}
+	if supervisor.Effort != "" && !slices.Contains(efforts, supervisor.Effort) {
+		return fmt.Errorf("supervisor effort must be one of %s", strings.Join(efforts, ", "))
+	}
+	if supervisor.MaxInterventions < 0 || supervisor.MaxInterventions > entity.MaxInterventions {
+		return fmt.Errorf("supervisor max_interventions must be between 0 and %d", entity.MaxInterventions)
 	}
 	return nil
 }
@@ -468,6 +533,16 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
 		GitHubAccount: account, Profiles: profiles,
 		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
+		Supervise: input.Supervise, Unsupervised: input.Unsupervised,
+	}
+	// The default supervisor never blocks a run: without its provider it is off.
+	if !run.Supervise && !run.Unsupervised && s.defaultSupervisor && s.runner.providers[defaultSupervisorProvider] != nil {
+		run.Supervise = true
+	}
+	if supervisor := run.EffectiveSupervisor(); supervisor != nil {
+		if err := s.validateSupervisor(*supervisor); err != nil {
+			return "", fmt.Errorf("%w: %v", entity.ErrInvalid, err)
+		}
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
 	if err := s.launch(run, nil, nil, nil, nil); err != nil {
@@ -995,9 +1070,10 @@ type stepResult struct {
 const (
 	stepWaiting = iota
 	stepRunning
-	stepDone     // succeeded, now or in an earlier execution
-	stepStopped  // failed, canceled or interrupted
-	stepRetrying // failed, waiting to be retried automatically
+	stepDone       // succeeded, now or in an earlier execution
+	stepStopped    // failed, canceled or interrupted
+	stepRetrying   // failed, waiting to be retried automatically
+	stepSupervised // failed or warned, waiting for the supervisor's decision
 )
 
 // retryWhileRunning puts failed step i back in line, with the steps that
@@ -1115,6 +1191,12 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	wake := make(chan int)
 	retried := make([]int, len(steps))
 	running, retrying, failed, broken := 0, 0, false, false
+	// decisions receives the supervisor's decisions; interventions and
+	// history count and describe them per step.
+	decisions := make(chan supervisorDecision)
+	supervising := 0
+	interventions := make([]int, len(steps))
+	history := make([][]string, len(steps))
 	for {
 		s.mu.Lock()
 		for i := range steps {
@@ -1153,7 +1235,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			go s.runStep(stepCtx, runLog, &run, steps[i], i, attempt, prompt, call, prefix, run.Workspace, err, results)
 		}
 		s.mu.Unlock()
-		if running == 0 && retrying == 0 {
+		if running == 0 && retrying == 0 && supervising == 0 {
 			break
 		}
 
@@ -1169,6 +1251,19 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		case request := <-retryNow:
 			s.mu.Lock()
 			request.reply <- s.retryWhileRunning(run, request.index, request.resendSignal, status, prerequisites, only, resume)
+			s.mu.Unlock()
+			continue
+		case decision := <-decisions:
+			s.mu.Lock()
+			supervising--
+			if s.applyDecision(&run, decision, status, outputs, &resume, &revise, stepCtx.Err() != nil || broken) {
+				failed = true
+			}
+			history[decision.step] = append(history[decision.step], decision.describe())
+			if !broken && !s.saveAttempt(run, decision.attempt) {
+				broken = true
+				stopSteps()
+			}
 			s.mu.Unlock()
 			continue
 		}
@@ -1210,6 +1305,11 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 				run.AppendLog(result.attempt, "warn", "Signal steps are not retried automatically; retry the step yourself if the message should be sent")
 				allowed = 0
 			}
+			if errors.As(result.err, new(warningError)) && allowed > 0 {
+				// Rerunning rarely clears a warning: it needs a decision.
+				run.AppendLog(result.attempt, "warn", "Warnings are not retried automatically")
+				allowed = 0
+			}
 			if retried[result.step] < allowed && !broken {
 				retried[result.step]++
 				delay := s.retryDelay(retried[result.step])
@@ -1235,8 +1335,20 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 				}(result.step)
 				break
 			}
-			failed = true
 			status[result.step] = stepStopped
+			if supervisor := run.EffectiveSupervisor(); supervisor != nil && !broken && stepCtx.Err() == nil &&
+				isAgentStep(step) && interventions[result.step] < maxInterventionsOf(*supervisor) {
+				interventions[result.step]++
+				job := s.supervisorJobFor(run, *supervisor, result.step, result.attempt, history[result.step])
+				run.AppendLog(result.attempt, "info", fmt.Sprintf("Asking the supervisor (%s) what to do (%d of %d)",
+					cmp.Or(supervisor.Provider, defaultSupervisorProvider), interventions[result.step], maxInterventionsOf(*supervisor)))
+				stepLog.Info("asking the supervisor", "intervention", interventions[result.step])
+				status[result.step] = stepSupervised
+				supervising++
+				go func() { decisions <- s.decide(stepCtx, job) }()
+				break
+			}
+			failed = true
 		default:
 			outputs[step.ID] = result.output
 			run.AppendLog(result.attempt, "info", fmt.Sprintf("Step succeeded in %s (%d bytes output)", elapsed, len(result.output)))
@@ -1279,6 +1391,65 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		s.save(run)
 	}
 	s.finishRun()
+}
+
+// isAgentStep reports whether step asks an AI.
+func isAgentStep(step entity.Step) bool {
+	return step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
+}
+
+func maxInterventionsOf(supervisor entity.Supervisor) int {
+	if supervisor.MaxInterventions > 0 {
+		return supervisor.MaxInterventions
+	}
+	return entity.DefaultMaxInterventions
+}
+
+// applyDecision carries out the supervisor's decision about a failed step and
+// logs it on the step's attempt. It returns true when the step stays failed.
+// stopping is true when the run is being stopped: then nothing restarts. The
+// caller holds s.mu.
+func (s *RunService) applyDecision(run *entity.Run, decision supervisorDecision, status []int, outputs map[string]string,
+	resume *map[int]string, revise *map[int]revision, stopping bool) bool {
+	i, attempt := decision.step, decision.attempt
+	step := run.Definition.Steps[i]
+	level := "info"
+	if decision.err != nil || decision.Action == entity.SuperviseFail || decision.Action == entity.SuperviseAskHuman {
+		level = "warn"
+	}
+	run.AppendLog(attempt, level, decision.describe())
+	s.runLog(*run).Info("supervisor decided", "step", step.ID, "action", decision.Action, "error", decision.err)
+	if stopping || decision.err != nil {
+		status[i] = stepStopped
+		return true
+	}
+	switch decision.Action {
+	case entity.SuperviseRetry:
+		if *revise == nil {
+			*revise = make(map[int]revision)
+		}
+		(*revise)[i] = revision{instruction: decision.Instruction, output: run.Attempts[attempt].Output}
+		delete(*resume, i)
+		status[i] = stepWaiting
+	case entity.SuperviseContinue:
+		delete(*revise, i)
+		if *resume == nil {
+			*resume = make(map[int]string)
+		}
+		(*resume)[i] = ""
+		status[i] = stepWaiting
+	case entity.SuperviseAccept:
+		accepted := &run.Attempts[attempt]
+		accepted.State = entity.Succeeded
+		run.AppendLog(attempt, "info", "Accepted by the supervisor: "+cmp.Or(accepted.Error, "no error"))
+		accepted.Error = ""
+		outputs[step.ID] = accepted.Output
+		status[i] = stepDone
+	default:
+		status[i] = stepStopped
+		return true
+	}
+	return false
 }
 
 // startAttempt adds a running attempt for step i and renders its prompt. A
@@ -1544,6 +1715,9 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			prompt += fmt.Sprintf("\n\n---\nThe check `%s` fails now. Make it pass. Its output:\n\n%s", step.Check, report)
 		}
 	}
+	if err == nil && s.stepStatus {
+		prompt += statusContract
+	}
 	if err == nil {
 		timeout, _ := stepTimeout(step)
 		runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider,
@@ -1577,12 +1751,19 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 		cancel()
 		output = prefix + output
 		if err == nil {
-			if status := reportedFailure(output); status != "" {
-				// Keep the reply, so the run page shows why and Continue
-				// can pick it up.
+			// Keep the reply of a step that reports a problem, so the run
+			// page shows why and Continue or the supervisor can pick it up.
+			switch outcome := readOutcome(output); {
+			case outcome.kind == "failed":
+				err = fmt.Errorf("the agent reported %s; see its output", outcome.line)
+			case outcome.kind == "warning" && run.Definition.OnWarningOf(i) != entity.WarningPass:
+				err = warningError{line: outcome.line}
+			case outcome.kind == "warning":
+				s.logAttempt(run, attempt, "Step finished with a warning, which this step lets pass: "+outcome.line)
+			}
+			if err != nil {
 				partial.Reset()
 				partial.WriteString(output)
-				err = fmt.Errorf("the agent reported %s; see its output", status)
 			}
 		}
 		if err == nil && checking {
@@ -1748,30 +1929,6 @@ const continueInstruction = "\n\n---\nYou already started answering the request 
 const continueEnd = "\nPARTIAL ANSWER>>>\n"
 
 // continuePrompt asks the provider to finish partial instead of starting over.
-// statusLine matches a status line such as "STATUS: BLOCKED" or
-// "RETRY_STATUS: FAILED" that an agent writes when it could not do its task.
-var statusLine = regexp.MustCompile(`^([A-Z][A-Z_]*_)?STATUS:\s*(BLOCKED|FAILED)\b`)
-
-// reportedFailure returns the status line when an agent's reply says, near
-// its start, that the step is BLOCKED or FAILED. Such a step fails instead of
-// passing an empty result to the next steps, so Retry and Continue apply.
-func reportedFailure(output string) string {
-	lines := 0
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.Trim(strings.TrimSpace(line), "*`# ")
-		if line == "" || strings.HasPrefix(line, "text") && len(line) <= 8 {
-			continue
-		}
-		if match := statusLine.FindString(line); match != "" {
-			return match
-		}
-		if lines++; lines >= 20 {
-			break
-		}
-	}
-	return ""
-}
-
 // resumePrompt asks a resumed session to finish its step. The session already
 // holds the step's instructions and everything it did.
 func resumePrompt(failure string) string {

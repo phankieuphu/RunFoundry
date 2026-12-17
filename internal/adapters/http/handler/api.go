@@ -38,6 +38,8 @@ type stepJSON struct {
 	Check         string `json:"check,omitempty"`
 	Profile       string `json:"profile,omitempty"`
 	GitHubAccount string `json:"githubAccount,omitempty"`
+	// OnWarning is an agent step's own on_warning ("fail" or "pass").
+	OnWarning string `json:"onWarning,omitempty"`
 	// The GitHub fields describe a GitHub step (provider "github") and are
 	// omitted for agent steps. read_pull_request with number 0 asks for one
 	// at run start.
@@ -75,10 +77,13 @@ type stepJSON struct {
 }
 
 type workflowJSON struct {
-	ID      string     `json:"id"`
-	Version int        `json:"version"`
-	Retries int        `json:"retries,omitempty"`
-	Steps   []stepJSON `json:"steps"`
+	ID      string `json:"id"`
+	Version int    `json:"version"`
+	Retries int    `json:"retries,omitempty"`
+	// OnWarning and Supervisor are the workflow's; omitted when unset.
+	OnWarning  string             `json:"onWarning,omitempty"`
+	Supervisor *entity.Supervisor `json:"supervisor,omitempty"`
+	Steps      []stepJSON         `json:"steps"`
 	// RunSteps are the steps a run executes, with each Run workflow step
 	// replaced by the workflow it runs; omitted when that changes nothing.
 	RunSteps []stepJSON `json:"runSteps,omitempty"`
@@ -130,8 +135,11 @@ type runJSON struct {
 	// GitHubAccount and Profiles are the accounts the run uses.
 	GitHubAccount string            `json:"githubAccount,omitempty"`
 	Profiles      map[string]string `json:"profiles,omitempty"`
-	Steps         []stepJSON        `json:"steps"`
-	Attempts      []attemptJSON     `json:"attempts"`
+	// Supervisor is the AI that decides about failed or warning steps;
+	// omitted when the run has none.
+	Supervisor *entity.Supervisor `json:"supervisor,omitempty"`
+	Steps      []stepJSON         `json:"steps"`
+	Attempts   []attemptJSON      `json:"attempts"`
 	// Blocked lists steps that cannot start because a step they need stopped
 	// without succeeding.
 	Blocked []string `json:"blocked"`
@@ -169,6 +177,9 @@ type startRequest struct {
 	// sends; it is ignored in demo mode.
 	SignalGroups      map[string]string `json:"signalGroups"`
 	SignalAllowWrites bool              `json:"signalAllowWrites"`
+	// Supervise turns the supervisor on (true) or off (false) for the run;
+	// absent uses the default, which is on.
+	Supervise *bool `json:"supervise"`
 }
 
 type startResponse struct {
@@ -221,6 +232,8 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
 		GitHubAccount: request.GitHubAccount, Profiles: request.Profiles,
 		SignalGroups: request.SignalGroups, SignalAllowWrites: request.SignalAllowWrites,
+		Supervise:    request.Supervise != nil && *request.Supervise,
+		Unsupervised: request.Supervise != nil && !*request.Supervise,
 	})
 	if err != nil {
 		actionError(w, err)
@@ -329,7 +342,8 @@ func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) toWorkflowJSON(definition entity.Definition) workflowJSON {
-	result := workflowJSON{ID: definition.ID, Version: definition.Version, Retries: definition.Retries, Steps: toStepsJSON(definition)}
+	result := workflowJSON{ID: definition.ID, Version: definition.Version, Retries: definition.Retries,
+		OnWarning: definition.OnWarning, Supervisor: definition.Supervisor, Steps: toStepsJSON(definition)}
 	if definition.UsesWorkflows() {
 		// A workflow that cannot expand still lists; starting it reports why.
 		if expanded, err := h.service.Expand(definition); err == nil {
@@ -345,7 +359,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 		result[i] = stepJSON{
 			ID: step.ID, Provider: step.Provider, Timeout: step.Timeout, Needs: definition.Prerequisites(i),
 			Retries: step.Retries, Model: step.Model, Effort: step.Effort, Skills: step.Skills, Scripts: step.Scripts,
-			Check: step.Check, Profile: step.Profile, GitHubAccount: step.GitHubAccount,
+			Check: step.Check, Profile: step.Profile, GitHubAccount: step.GitHubAccount, OnWarning: step.OnWarning,
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
@@ -424,6 +438,7 @@ func toRunJSON(run entity.Run) runJSON {
 		Workspace:      run.Workspace,
 		GitHubRepo:     run.GitHubRepo,
 		GitHubAccount:  run.GitHubAccount,
+		Supervisor:     run.EffectiveSupervisor(),
 		Profiles:       run.Profiles,
 		PullRequests:   run.PullRequests,
 		JiraProject:    run.JiraProject,

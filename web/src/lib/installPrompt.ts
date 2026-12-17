@@ -1,5 +1,6 @@
 // Generates ready-to-paste AI assistant prompts for installing and verifying
-// the local CLIs required by RunFoundry (Claude Code, Codex, Antigravity, gh, Postgres).
+// the local CLIs required by RunFoundry (Claude Code, Codex, Antigravity, gh, Postgres),
+// and optionally signal-cli for Signal steps.
 
 import type { ProviderStatus } from '@/api/client'
 
@@ -95,6 +96,12 @@ export function buildQuickInstallPrompt(
     '3. Install only the missing CLIs using safe, standard commands (ask before any `sudo` or destructive change).',
     '4. For any CLI that requires interactive browser login, pause and give me the exact login command to run.',
     '5. Finally, run `make check-providers` (and `gh auth status` if `gh` is installed) and print a clean status table.',
+    '6. Optional — Signal notifications (`signal-cli`, for `provider: signal` steps). First ask me whether I want Signal; if I say no, skip this step entirely. If yes:',
+    '   - Install it if missing: `brew install signal-cli` on macOS (it needs Java 21+), otherwise a release from https://github.com/AsamK/signal-cli/releases. Verify with `signal-cli --version`.',
+    '   - Ask whether to link it to my existing Signal account as a new device (simplest; messages to my own number land in Note to Self) or to register a separate number (needs SMS and a captcha).',
+    "   - To link: run `signal-cli link -n RunFoundry`, turn the `sgnl://` link it prints into a QR code (`qrencode -t ANSIUTF8 '<link>'`), and tell me to scan it in Signal → Settings → Linked devices. It expires in a few minutes: if it times out, make a new one.",
+    '   - Start the daemon on a free local port: `signal-cli -a <my number> daemon --http=127.0.0.1:8080` (pick another port if 8080 is taken) and check that `curl http://127.0.0.1:8080/api/v1/check` answers 200.',
+    '   - Tell me to restart RunFoundry with `SIGNAL_CLI_URL=http://127.0.0.1:<port> SIGNAL_CLI_ACCOUNT=<my number>`. Do not send a test message without asking me.',
     ...prereqBlock,
     '',
     'AI provider CLIs to check/install:',

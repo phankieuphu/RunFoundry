@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, GITHUB, JIRA, SIGNAL, type EditableStep, type RunState, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
+import { api, errorMessage, GITHUB, JIRA, SIGNAL, type EditableStep, type OnWarning, type RunState, type Supervisor, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
 import {
   groupOf,
   insertAfterGroup,
@@ -36,6 +36,9 @@ const editId = ref('')
 const draftId = ref('')
 const draftSteps = ref<DraftStep[]>([])
 const draftRetries = ref(0)
+// Workflow-level settings the editor has no fields for; kept so saving does not drop them.
+const draftOnWarning = ref<OnWarning | undefined>()
+const draftSupervisor = ref<Supervisor | undefined>()
 const liveAgent = ref(false)
 const providers = ref<string[]>([])
 const editReady = ref(false)
@@ -44,6 +47,18 @@ let nextStepKey = 0
 const editYaml = computed(() => {
   const lines = ['version: 1', `id: ${JSON.stringify(draftId.value.trim())}`]
   if (draftRetries.value > 0) lines.push(`retries: ${draftRetries.value}`)
+  if (draftOnWarning.value) lines.push(`on_warning: ${JSON.stringify(draftOnWarning.value)}`)
+  const supervisor = draftSupervisor.value
+  if (supervisor) {
+    const fields = [
+      supervisor.provider && `provider: ${JSON.stringify(supervisor.provider)}`,
+      supervisor.profile && `profile: ${JSON.stringify(supervisor.profile)}`,
+      supervisor.model && `model: ${JSON.stringify(supervisor.model)}`,
+      supervisor.effort && `effort: ${JSON.stringify(supervisor.effort)}`,
+      supervisor.maxInterventions && `max_interventions: ${supervisor.maxInterventions}`,
+    ].filter(Boolean)
+    lines.push(fields.length ? 'supervisor:' : 'supervisor: {}', ...fields.map((field) => `  ${field}`))
+  }
   lines.push('steps:')
   for (const step of draftSteps.value) {
     lines.push(`  - id: ${JSON.stringify(step.id.trim())}`)
@@ -102,6 +117,7 @@ const editYaml = computed(() => {
       if (step.scripts?.length) lines.push(`    scripts: ${JSON.stringify(step.scripts)}`)
       if (step.check?.trim()) lines.push(`    check: ${JSON.stringify(step.check.trim())}`)
       if (step.profile?.trim()) lines.push(`    profile: ${JSON.stringify(step.profile.trim())}`)
+      if (step.onWarning) lines.push(`    on_warning: ${JSON.stringify(step.onWarning)}`)
     }
     if ((step.provider === GITHUB || (step.provider !== JIRA && step.provider !== SIGNAL && step.uses === undefined)) && step.githubAccount?.trim()) {
       lines.push(`    github_account: ${JSON.stringify(step.githubAccount.trim())}`)
@@ -316,6 +332,8 @@ async function addWorkflow() {
   draftId.value = ''
   draftSteps.value = []
   draftRetries.value = 0
+  draftOnWarning.value = undefined
+  draftSupervisor.value = undefined
   appendStep()
   editReady.value = false
   editLoading.value = true
@@ -346,6 +364,8 @@ async function editWorkflow(id: string) {
     const [definition, info] = await Promise.all([api.workflowDefinition(id), api.info()])
     draftSteps.value = toDraftSteps(definition.steps)
     draftRetries.value = definition.retries ?? 0
+    draftOnWarning.value = definition.onWarning
+    draftSupervisor.value = definition.supervisor
     providers.value = info.providers
     liveAgent.value = info.live
     editReady.value = true
@@ -360,6 +380,8 @@ function applyWorkflowDraft(draft: WorkflowDraft) {
   if (adding.value) draftId.value = draft.id
   draftSteps.value = toDraftSteps(draft.steps)
   draftRetries.value = draft.retries ?? 0
+  draftOnWarning.value = draft.onWarning
+  draftSupervisor.value = draft.supervisor
   editError.value = ''
 }
 

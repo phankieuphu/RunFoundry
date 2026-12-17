@@ -60,6 +60,12 @@ Help me quick-install and verify the local CLIs needed by RunFoundry on my machi
 3. Install only the missing CLIs using safe, standard commands (ask before any `sudo` or destructive change).
 4. Pause and give me the exact login command for any CLI that needs interactive browser sign-in.
 5. Run `make check-providers` and print a clean status table. Do not ask me to paste API keys — RunFoundry reuses local CLI sessions.
+6. Optional — Signal notifications (`signal-cli`, for `provider: signal` steps). First ask me whether I want Signal; if I say no, skip this step entirely. If yes:
+   - Install it if missing: `brew install signal-cli` on macOS (it needs Java 21+), otherwise a release from https://github.com/AsamK/signal-cli/releases. Verify with `signal-cli --version`.
+   - Ask whether to link it to my existing Signal account as a new device (simplest; messages to my own number land in Note to Self) or to register a separate number (needs SMS and a captcha).
+   - To link: run `signal-cli link -n RunFoundry`, turn the `sgnl://` link it prints into a QR code (`qrencode -t ANSIUTF8 '<link>'`), and tell me to scan it in Signal → Settings → Linked devices. It expires in a few minutes: if it times out, make a new one.
+   - Start the daemon on a free local port: `signal-cli -a <my number> daemon --http=127.0.0.1:8080` (pick another port if 8080 is taken) and check that `curl http://127.0.0.1:8080/api/v1/check` answers 200.
+   - Tell me to restart RunFoundry with `SIGNAL_CLI_URL=http://127.0.0.1:<port> SIGNAL_CLI_ACCOUNT=<my number>`. Do not send a test message without asking me.
 ````
 
 ```sh
@@ -307,7 +313,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
 | `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `version` added with versioned workflows |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?, supervise?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `supervise: false` turns the [supervisor](#step-status-and-the-supervisor) off (it is on by default); `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
 | `GET` | `/api/github/accounts` | Every account `gh` is signed in to for github.com: `[{login, active}]` |
@@ -498,16 +504,51 @@ steps:
 - **Continue** on a stopped agent step resumes the step's own CLI session, with everything it already read, wrote and ran, in the same folder, instead of starting over: `claude --resume <id>`, `codex exec resume <id>`, `agy --conversation <id>`. Each CLI keeps its sessions for this (Claude in `~/.claude/projects/`, Codex in `~/.codex/sessions/`, Antigravity in `~/.gemini/antigravity-cli/conversations/`), and each step logs its session ID. A step without a session (an older run) continues from its partial output as before.
 - **Revise a step by chat.** Under a succeeded agent step, type what to change ("make it shorter", "add error handling") and press **Revise**. The step resumes its CLI session with your message (or, without a session, gets its prompt, its previous output and your message), and its reply replaces the step's output. Every step that needs it runs again on the new output. Each revision is a new attempt that shows your message above it, so the step's attempts read as a conversation. The run must not be running: wait for it to finish or pause it first. GitHub, Jira and Run workflow steps cannot be revised.
 - **`check`: decide in code whether a step has work to do.** An agent step can name a shell command, for example `check: make test`. The engine runs it in the run's folder (timeout: the step's, at most 15 minutes) before calling the agent. Exit 0 → the step succeeds at once with `RETRY_STATUS: NOT_NEEDED` and the check's output, and no CLI is started. Non-zero → the end of its output is added to the prompt, the agent runs, and the check runs again afterwards; if it still fails, the step fails (so `retries`, Retry and Continue apply) even when the agent claimed success. Revise and resumed sessions skip the check before the agent. A run without a folder skips the check.
-- **Steps that report a failure fail.** When an agent's reply starts with a status line such as `STATUS: BLOCKED` or `RETRY_STATUS: FAILED` (any `…STATUS:` in capitals followed by `BLOCKED` or `FAILED`, within its first 20 lines), the step fails with that reason instead of passing an empty result on, so automatic retries, Retry and Continue apply. Ask for such a line in prompts that can get stuck.
+- **Steps that report a failure or a warning fail.** See [Step status and the supervisor](#step-status-and-the-supervisor).
 - **Automatic retries of an agent step resume its session** rather than starting over, so a step that timed out after 55 minutes does not redo those 55 minutes.
 - **Agent work is never deleted.** With full access, even a CLI call without any workspace (a chat, a title) works in a kept folder under `~/ai-workflow-runner/scratch/`.
 - **Retry step** on a failed, canceled or interrupted step reruns only that step from scratch, then the steps that need it; other failed branches stay as they are, and steps that succeeded keep their output. On a step that succeeded, the button reads **Rerun from here** and reruns it together with every step after it that needs it, replacing their results. It shows when the step's own prerequisites have succeeded (`POST /api/runs/{id}/retry?step=<id>`). While parallel steps are still running, a failed step can already be retried: it starts over and joins them, instead of waiting for the run to stop.
-- In the editor: **Retries** next to the workflow ID, and **Check command**, **Profile**, **GitHub account**, **Model**, **Effort** and **Retries** under a step's *Advanced options*.
+- In the editor: **Retries** next to the workflow ID, and **Check command**, **On warning**, **Profile**, **GitHub account**, **Model**, **Effort** and **Retries** under a step's *Advanced options*.
 
 ### Accounts: GitHub accounts and provider profiles
 
 - **GitHub.** `gh` can be signed in to several accounts (`gh auth login` once per account). The start form shows an **Accounts → GitHub** picker when there is more than one; the default is gh's active account. A step can set `github_account: <login>`. GitHub steps and the run folder's clone run as that account, and agent steps get its token as `GH_TOKEN` / `GITHUB_TOKEN`, so their `gh` calls and `git push` over HTTPS use it. gh's active account is never switched. Remotes that use SSH keep using your SSH keys.
 - **AI providers.** Under **Providers → Profiles**, add a profile per extra account: a name and a config folder (`CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME` for Codex), and optionally more environment variables. Sign the profile in once with the command the page shows, for example `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login` or `CODEX_HOME=~/.codex-work codex login`. A run can choose a profile per provider when it starts, and a step can set `profile: <name>`. Profiles are stored in `~/Library/Application Support/runfoundry/profiles.json`. Concurrency caps count each profile separately, and Continue/Revise resume a session under the profile it ran as. Antigravity has no documented config-folder setting, so its profiles can only set environment variables.
+
+### Step status and the supervisor
+
+**Every agent step reports its own status.** The engine adds a short contract to each agent prompt: end the reply with `STEP_STATUS: DONE | WARNING | FAILED - <why>`.
+
+- `DONE` → the step succeeds.
+- `FAILED` → the step fails, and `retries`, Retry and Continue apply.
+- `WARNING` → the step finished but left something undone, for example a pull request that a ruleset kept from merging. By default the step **fails** with that line, and it is not retried automatically, because a rerun rarely fixes the cause. Set `on_warning: pass` on the workflow or on a step to let warnings pass; the warning then goes into the step's log.
+- No `STEP_STATUS` line (an older prompt, or an agent that ignored the contract) → the engine reads the reply's other status lines. Any `…STATUS:` or `… STATUS:` line whose last value is `BLOCKED`, `FAILED`, `FAILURE`, `ERROR`, `INCOMPLETE` or `NOT_…` (for example `MERGE STATUS: NOT MERGED`) fails the step. `NOT_NEEDED`, `NOT_REQUIRED` and `NOT_APPLICABLE` count as fine. A later line with the same name overrides an earlier one, and template lines that list choices (`A | B`) are ignored.
+
+**The supervisor** is an AI (Claude by default) that decides what to do when an agent step fails or warns. It is **on by default** for every run: the start form's **Supervise this run** box is ticked, and unticking it (`"supervise": false`) turns it off for that run, even when the workflow sets `supervisor:`. A workflow's `supervisor:` only chooses its settings. When the default provider (the `claude` CLI) is not available, the default supervisor is simply off and the run starts as usual. It runs only on a failed or warning step, after its automatic retries. Other branches of the run keep running while it decides. It reads the step's task, its reply and the error, and picks one action:
+
+| Action | Effect |
+|---|---|
+| `retry` | Runs the step again with an extra instruction, like Revise |
+| `continue` | Resumes the step's session, like Continue |
+| `accept` | Marks the step succeeded with its output; the steps that need it run |
+| `fail` | Leaves the step failed |
+| `ask_human` | Leaves the step failed and logs a question for you |
+
+```yaml
+supervisor:              # all fields optional; `supervisor: {}` uses Claude's defaults
+  provider: claude
+  profile: work
+  model: claude-opus-5-5
+  effort: high
+  max_interventions: 2   # decisions per step, at most 5 (default 2)
+```
+
+Guardrails:
+
+- It acts on at most `max_interventions` failures of each step. After that, the step stays failed.
+- An instruction that would bypass protections (`--admin`, force pushes, `--no-verify`, skipping reviews or checks, disabling rules, `reset --hard`, deleting `main`/`master`/`develop`) is refused and turned into `ask_human`.
+- An answer that is not valid JSON gets one repair request; a second invalid answer leaves the step failed.
+- Every decision and its reason is written to the step's log as `Supervisor: <action> — <reason>`.
 
 ### Skills and scripts (Library)
 

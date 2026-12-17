@@ -29,6 +29,10 @@ type RunInput struct {
 	// SignalAllowWrites confirms that Signal steps may really send; it
 	// counts only while the app runs live.
 	SignalAllowWrites bool
+	// Supervise turns the supervisor on for the run. Unsupervised turns it
+	// off, even when the workflow has one or it is on by default.
+	Supervise    bool
+	Unsupervised bool
 }
 
 // GitHubTarget returns the repository a GitHub step uses in this run and, for

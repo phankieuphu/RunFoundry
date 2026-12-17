@@ -299,22 +299,6 @@ func TestRetryStepRerunsASucceededStepAndEverythingAfterIt(t *testing.T) {
 	}
 }
 
-func TestReportedFailure(t *testing.T) {
-	cases := map[string]string{
-		"```text\nPUBLISH_STATUS: BLOCKED. Nothing was committed\n```": "PUBLISH_STATUS: BLOCKED",
-		"```text\nRETRY_STATUS: FAILED\n\nSUMMARY ...":                 "RETRY_STATUS: FAILED",
-		"**STATUS: BLOCKED**\nno repo":                                 "STATUS: BLOCKED",
-		"RETRY_STATUS: NOT_NEEDED\nall good":                           "",
-		"## Goal summary\nBuild it. Report STATUS: BLOCKED if stuck.":  "",
-		"Done.\n\nstatus: blocked is lowercase prose":                  "",
-	}
-	for output, want := range cases {
-		if got := reportedFailure(output); got != want {
-			t.Errorf("reportedFailure(%q) = %q, want %q", output, got, want)
-		}
-	}
-}
-
 func TestStepReportingBlockedFailsAndAutoRetryResumesSession(t *testing.T) {
 	var mu sync.Mutex
 	var resumed []string

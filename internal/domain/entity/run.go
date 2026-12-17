@@ -63,9 +63,14 @@ type Run struct {
 	// SignalAllowWrites is true when the user confirmed that Signal steps
 	// may really send. It only counts while the app runs live.
 	SignalAllowWrites bool
-	State             State
-	Created           time.Time
-	Attempts          []Attempt
+	// Supervise turns the supervisor on for this run even when its
+	// workflow has none; Unsupervised turns it off even when the workflow
+	// has one (see EffectiveSupervisor).
+	Supervise    bool
+	Unsupervised bool
+	State     State
+	Created   time.Time
+	Attempts  []Attempt
 }
 
 type LogEntry struct {
@@ -292,4 +297,21 @@ func (r Run) Markdown() (string, error) {
 		fmt.Fprintf(&document, "\n## %s\n\n%s\n", step.ID, strings.TrimSpace(outputs[step.ID]))
 	}
 	return document.String(), nil
+}
+
+// EffectiveSupervisor returns the supervisor of the run: its workflow's, or
+// the default (claude) when the run was started with Supervise. nil means
+// failed steps are left to the user.
+func (r Run) EffectiveSupervisor() *Supervisor {
+	if r.Unsupervised {
+		return nil
+	}
+	if r.Definition.Supervisor != nil {
+		supervisor := *r.Definition.Supervisor
+		return &supervisor
+	}
+	if r.Supervise {
+		return &Supervisor{}
+	}
+	return nil
 }

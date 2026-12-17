@@ -12,6 +12,7 @@ import {
   jiraActionLabel,
   SIGNAL,
   SIGNAL_GROUP_INPUT,
+  type SignalGroup,
   signalActionLabel,
   type EditableStep,
   type GitHubAction,
@@ -645,6 +646,39 @@ onMounted(async () => {
   const [profileList, accountList] = await Promise.allSettled([api.profiles(), api.githubAccounts()])
   if (profileList.status === 'fulfilled') profiles.value = profileList.value
   if (accountList.status === 'fulfilled') githubAccounts.value = accountList.value
+})
+
+// Signal groups of the daemon's account, offered as a list on Signal steps.
+// Fetched the first time a Signal step is shown; on failure the field falls
+// back to typing a group ID.
+const signalGroupList = ref<SignalGroup[] | null>(null)
+const signalGroupsLoading = ref(false)
+const signalGroupsError = ref('')
+async function loadSignalGroups() {
+  if (signalGroupsLoading.value) return
+  signalGroupsLoading.value = true
+  signalGroupsError.value = ''
+  try {
+    signalGroupList.value = await api.signalGroups()
+  } catch (e) {
+    signalGroupList.value = null
+    signalGroupsError.value = errorMessage(e)
+  } finally {
+    signalGroupsLoading.value = false
+  }
+}
+watch(
+  () => Boolean(currentStep.value && isSignalStep(currentStep.value)),
+  (signal) => {
+    if (signal && signalGroupList.value === null && !signalGroupsError.value) void loadSignalGroups()
+  },
+  { immediate: true },
+)
+// A group ID the list does not have (a template or another account's group) stays selectable.
+const signalGroupExtra = computed(() => {
+  const id = currentStep.value?.groupId?.trim() ?? ''
+  if (!id || signalGroupList.value?.some((group) => group.id === id)) return ''
+  return id
 })
 
 function profileNames(provider: string): string[] {
@@ -1611,8 +1645,24 @@ function onSubmit() {
           <template v-else-if="isSignalStep(currentStep)">
             <div class="two-col">
               <div class="field">
-                <label for="wf-step-signal-group">Group ID <span class="opt">(optional)</span></label>
+                <label for="wf-step-signal-group">Group <span class="opt">(optional)</span></label>
+                <select
+                  v-if="signalGroupList"
+                  id="wf-step-signal-group"
+                  data-testid="workflow-step-signal-group"
+                  :value="currentStep.groupId ?? ''"
+                  class="field-input"
+                  :disabled="Boolean(currentStep.recipient?.trim())"
+                  @change="currentStep.groupId = ($event.target as HTMLSelectElement).value || undefined; dirty = true"
+                >
+                  <option value="">Choose when the run starts</option>
+                  <option v-for="group in signalGroupList" :key="group.id" :value="group.id">{{ group.name }}</option>
+                  <option v-if="signalGroupExtra" :value="signalGroupExtra">
+                    {{ signalGroupExtra === SIGNAL_GROUP_INPUT ? 'Choose when the run starts' : 'Not in your groups' }} ({{ signalGroupExtra }})
+                  </option>
+                </select>
                 <input
+                  v-else
                   id="wf-step-signal-group"
                   data-testid="workflow-step-signal-group"
                   :value="currentStep.groupId ?? ''"
@@ -1622,6 +1672,11 @@ function onSubmit() {
                   :placeholder="`Chosen at start (${SIGNAL_GROUP_INPUT})`"
                   @input="currentStep.groupId = ($event.target as HTMLInputElement).value || undefined; dirty = true"
                 />
+                <small v-if="signalGroupsLoading" class="opt" data-testid="workflow-step-signal-groups-loading">Loading Signal groups…</small>
+                <small v-else-if="signalGroupsError" class="opt" data-testid="workflow-step-signal-groups-error">
+                  Could not list Signal groups ({{ signalGroupsError }}). Type a group ID, or
+                  <button type="button" class="link-button" @click="loadSignalGroups">try again</button>.
+                </small>
               </div>
               <div class="field">
                 <label for="wf-step-signal-recipient">Recipient <span class="opt">(optional, instead of a group)</span></label>
@@ -1761,6 +1816,7 @@ function onSubmit() {
                 <span v-if="currentStep.model?.trim()" class="adv-badge mono">{{ currentStep.model.trim() }}</span>
                 <span v-if="currentStep.effort" class="adv-badge">{{ currentStep.effort }}</span>
                 <span v-if="currentStep.check?.trim()" class="adv-badge">check</span>
+                <span v-if="currentStep.onWarning" class="adv-badge">warning: {{ currentStep.onWarning }}</span>
                 <span v-if="currentStep.profile?.trim()" class="adv-badge mono">{{ currentStep.profile.trim() }}</span>
                 <span v-if="currentStep.skills?.length" class="adv-badge">{{ currentStep.skills.length }} skill{{ currentStep.skills.length > 1 ? 's' : '' }}</span>
                 <span v-if="currentStep.scripts?.length" class="adv-badge">{{ currentStep.scripts.length }} script{{ currentStep.scripts.length > 1 ? 's' : '' }}</span>
@@ -1815,6 +1871,25 @@ function onSubmit() {
                 <p class="github-step-hint">
                   Runs before the agent: if it exits 0 the step succeeds without calling the AI (RETRY_STATUS: NOT_NEEDED).
                   If it fails, its output goes into the prompt, and it runs again after the agent.
+                </p>
+              </div>
+
+              <div v-if="!isToolStep(currentStep)" class="field">
+                <label for="wf-step-on-warning">On warning</label>
+                <select
+                  id="wf-step-on-warning"
+                  data-testid="workflow-step-on-warning"
+                  v-model="currentStep.onWarning"
+                  class="field-input"
+                  @change="dirty = true"
+                >
+                  <option :value="undefined">workflow default</option>
+                  <option value="fail">fail the step</option>
+                  <option value="pass">let the step pass</option>
+                </select>
+                <p class="github-step-hint">
+                  The agent ends its reply with STEP_STATUS: DONE, WARNING or FAILED. A warning means the step's goal
+                  was not fully reached, for example a merge a ruleset blocked.
                 </p>
               </div>
 
@@ -1983,6 +2058,18 @@ function onSubmit() {
 </template>
 
 <style scoped>
+.link-button {
+  display: inline;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pico-primary);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
 .draft-panel {
   border: 1px solid var(--app-border);
   border-radius: 0.625rem;
