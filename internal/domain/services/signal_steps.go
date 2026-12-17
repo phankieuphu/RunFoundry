@@ -40,11 +40,14 @@ type signalCall struct {
 }
 
 // signalOutput is a Signal step's output: what was sent, without the message
-// or the recipient.
+// or the recipient. Recipients and Failed count the daemon's per-recipient
+// results; Failed > 0 marks a partial delivery.
 type signalOutput struct {
-	Timestamp int64  `json:"timestamp"`
-	Target    string `json:"target"`
-	DryRun    bool   `json:"dryRun"`
+	Timestamp  int64  `json:"timestamp"`
+	Target     string `json:"target"`
+	DryRun     bool   `json:"dryRun"`
+	Recipients int    `json:"recipients,omitempty"`
+	Failed     int    `json:"failed,omitempty"`
 }
 
 // validateSignal checks a step with provider "signal".
@@ -240,15 +243,31 @@ func (s *RunService) runSignal(ctx context.Context, call signalCall) (string, er
 	} else if err := entity.ValidateSignalMessage(call.msg); err != nil {
 		return "", err
 	}
-	timestamp := sent.Timestamp
+	out := signalOutput{Timestamp: sent.Timestamp, Target: call.target(), DryRun: sent.DryRun,
+		Recipients: sent.Recipients, Failed: sent.Failed}
 	if sent.DryRun {
-		timestamp = 0
+		out = signalOutput{Target: call.target(), DryRun: true}
 	}
-	data, err := json.Marshal(signalOutput{Timestamp: timestamp, Target: call.target(), DryRun: sent.DryRun})
+	data, err := json.Marshal(out)
 	if err != nil {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// partialDeliveryNote is the warning for a Signal step whose message reached
+// only some recipients; empty otherwise. The step still counts as sent, so
+// it is never repeated to the whole group without the user's confirmation.
+func partialDeliveryNote(step entity.Step, output string) string {
+	if !step.IsSignal() {
+		return ""
+	}
+	var out signalOutput
+	if json.Unmarshal([]byte(output), &out) != nil || out.DryRun || out.Failed <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("Signal accepted the message, but %d of %d recipients could not be sent to. It is not resent automatically; "+
+		"retrying this step and confirming the resend would send it to every recipient again", out.Failed, out.Recipients)
 }
 
 // signalUncertain returns the Signal steps among those that would run again

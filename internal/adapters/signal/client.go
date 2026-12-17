@@ -146,19 +146,39 @@ func (c *Client) ListGroups(ctx context.Context) ([]entity.SignalGroup, error) {
 
 // sendResult is signal-cli's answer to "send": the message timestamp (Unix
 // milliseconds) and one result per recipient, such as
-// {"timestamp":1781600000000,"results":[{"type":"SUCCESS",...}]}.
+// {"timestamp":1781600000000,"results":[{"recipientAddress":{...},"type":"SUCCESS"}]}.
 type sendResult struct {
 	Timestamp int64             `json:"timestamp"`
 	Results   []recipientResult `json:"results"`
 }
 
-// minTimestamp is 2015-01-01 in Unix milliseconds: a send timestamp before
-// it is not a real one (zero, or seconds instead of milliseconds).
-const minTimestamp = 1420070400000
+// minTimestamp is 2015-01-01 and maxTimestamp 2286-11-20 in Unix
+// milliseconds: a send timestamp outside them is not a real one (zero,
+// seconds, or micro- or nanoseconds instead of milliseconds).
+const (
+	minTimestamp = 1420070400000
+	maxTimestamp = 9999999999999
+)
 
-// recipientResult is the outcome for one recipient; "SUCCESS" when sent.
+// recipientResult is the outcome for one recipient, such as
+// {"recipientAddress":{"number":"+1555..."},"type":"SUCCESS"}. Only the type
+// is read, so recipients never reach errors or logs.
 type recipientResult struct {
 	Type string `json:"type"`
+}
+
+// resultSuccess is the type of a recipient the message was sent to.
+const resultSuccess = "SUCCESS"
+
+// failureTypes are the types signal-cli (0.11 to 0.13) reports for a
+// recipient the message was not sent to. Any other type, or none, is not
+// understood, so it cannot prove the message failed.
+var failureTypes = map[string]bool{
+	"NETWORK_FAILURE":        true,
+	"UNREGISTERED_FAILURE":   true,
+	"IDENTITY_FAILURE":       true,
+	"RATE_LIMIT_FAILURE":     true,
+	"PROOF_REQUIRED_FAILURE": true,
 }
 
 func (c *Client) Send(ctx context.Context, msg entity.SignalMessage) (entity.SignalSent, error) {
@@ -181,17 +201,38 @@ func (c *Client) Send(ctx context.Context, msg entity.SignalMessage) (entity.Sig
 	if err := c.call(ctx, "send", c.params(params), &result, true); err != nil {
 		return entity.SignalSent{}, err
 	}
-	// The daemon answered, but without a timestamp or per-recipient results
-	// it is not known whether the message went out.
+	return classify(result, target)
+}
+
+// classify turns the daemon's answer to a send into a result. Only a
+// response whose every recipient reports a known failure is a definite
+// failure, which may be retried without risking a duplicate. A response
+// without a valid timestamp or recipient results, or whose results are not
+// understood, leaves the outcome unknown. Any SUCCESS means the message was
+// sent, even when other recipients failed (a partial delivery): sending it
+// again would reach those who already got it.
+func classify(result sendResult, target string) (entity.SignalSent, error) {
+	succeeded, failed := 0, 0
+	for _, r := range result.Results {
+		switch {
+		case r.Type == resultSuccess:
+			succeeded++
+		case failureTypes[r.Type]:
+			failed++
+		}
+	}
 	switch {
-	case len(result.Results) > 0 && !slices.ContainsFunc(result.Results, func(r recipientResult) bool { return r.Type == "SUCCESS" }):
+	case len(result.Results) > 0 && failed == len(result.Results):
 		return entity.SignalSent{}, errors.New("signal-cli reported that no recipient accepted the message")
-	case result.Timestamp < minTimestamp:
+	case result.Timestamp < minTimestamp || result.Timestamp > maxTimestamp:
 		return entity.SignalSent{}, fmt.Errorf("%w (the response has no valid send timestamp)", entity.ErrSignalDeliveryUnknown)
 	case len(result.Results) == 0:
 		return entity.SignalSent{}, fmt.Errorf("%w (the response has no recipient results)", entity.ErrSignalDeliveryUnknown)
+	case succeeded == 0:
+		return entity.SignalSent{}, fmt.Errorf("%w (the response has recipient results of an unknown type)", entity.ErrSignalDeliveryUnknown)
 	}
-	return entity.SignalSent{Timestamp: result.Timestamp, Target: target}, nil
+	return entity.SignalSent{Timestamp: result.Timestamp, Target: target, Recipients: len(result.Results),
+		Failed: len(result.Results) - succeeded}, nil
 }
 
 // params adds the configured account to params; without one, account is

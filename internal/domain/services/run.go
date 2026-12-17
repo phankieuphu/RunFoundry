@@ -124,6 +124,11 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 	if err != nil {
 		return nil, err
 	}
+	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
+		titles: make(map[string]string)}
+	for _, option := range options {
+		option(service)
+	}
 	for _, run := range runs {
 		if run.State == entity.Running {
 			run, err = repository.Get(run.ID)
@@ -137,9 +142,10 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 					continue
 				}
 				run.FinishAttempt(i, entity.Interrupted, attempt.Output, "application stopped")
-				// A Signal send cut off by the stop may have been delivered.
+				// A live Signal send cut off by the stop may have been
+				// delivered. A preview sent nothing, so it may run again.
 				if step := attempt.Step; step >= 0 && step < len(run.Definition.Steps) &&
-					run.Definition.Steps[step].IsSignal() && run.SignalAllowWrites {
+					run.Definition.Steps[step].IsSignal() && entity.SignalWritesAllowed(service.signalLive, run.SignalAllowWrites) {
 					run.Attempts[i].DeliveryUnknown = true
 				}
 			}
@@ -148,11 +154,6 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 			}
 			logger.Warn("run interrupted by previous shutdown", "run", run.ID, "workflow", run.Definition.ID)
 		}
-	}
-	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
-		titles: make(map[string]string)}
-	for _, option := range options {
-		option(service)
 	}
 	return service, nil
 }
@@ -1090,6 +1091,10 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			outputs[step.ID] = result.output
 			run.AppendLog(result.attempt, "info", fmt.Sprintf("Step succeeded in %s (%d bytes output)", elapsed, len(result.output)))
 			run.FinishAttempt(result.attempt, entity.Succeeded, result.output, "")
+			if note := partialDeliveryNote(step, result.output); note != "" {
+				run.AppendLog(result.attempt, "warn", note)
+				stepLog.Warn("Signal message reached only some recipients")
+			}
 			status[result.step] = stepDone
 			stepLog.Info("step succeeded", "duration", elapsed, "output_bytes", len(result.output))
 		}

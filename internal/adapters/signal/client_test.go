@@ -447,3 +447,111 @@ func TestRequestIDsAreUnique(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+// signal-cli fixtures in the shape signal-cli 0.13 answers "send" over
+// JSON-RPC, with recipient addresses that must never reach the result or an
+// error.
+const (
+	fixtureGroupSuccess = `{"timestamp":1781600000000,"results":[
+		{"recipientAddress":{"uuid":"0b1f7e2c-4d3a-4f5e-9a8b-1c2d3e4f5a6b","number":"+15550000001"},"groupId":"YWJjZA==","type":"SUCCESS"},
+		{"recipientAddress":{"uuid":"1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f","number":"+15550000002"},"groupId":"YWJjZA==","type":"SUCCESS"}]}`
+	fixtureGroupPartial = `{"timestamp":1781600000000,"results":[
+		{"recipientAddress":{"number":"+15550000001"},"type":"SUCCESS"},
+		{"recipientAddress":{"number":"+15550000002"},"type":"UNREGISTERED_FAILURE"},
+		{"recipientAddress":{"number":"+15550000003"},"type":"NETWORK_FAILURE"}]}`
+	fixtureAllFailed = `{"timestamp":1781600000000,"results":[
+		{"recipientAddress":{"number":"+15550000001"},"type":"RATE_LIMIT_FAILURE"},
+		{"recipientAddress":{"number":"+15550000002"},"type":"IDENTITY_FAILURE"}]}`
+)
+
+func sendWithResult(t *testing.T, raw string) (entity.SignalSent, error) {
+	t.Helper()
+	daemon := newFakeDaemon(t)
+	daemon.reply = func(_ string, id any, _ map[string]any) any {
+		return map[string]any{"jsonrpc": "2.0", "id": id, "result": json.RawMessage(raw)}
+	}
+	return New(daemon.server.URL, "").Send(context.Background(), entity.SignalMessage{GroupID: "YWJjZA==", Message: "x"})
+}
+
+func TestSendClassifiesSignalCLIResponses(t *testing.T) {
+	sent, err := sendWithResult(t, fixtureGroupSuccess)
+	if err != nil || sent != (entity.SignalSent{Timestamp: 1781600000000, Target: "YWJjZA==", Recipients: 2}) {
+		t.Fatalf("success = %+v, %v", sent, err)
+	}
+
+	// A partial delivery reached someone: it is sent, never a failure that
+	// could be retried to the whole group without confirmation.
+	sent, err = sendWithResult(t, fixtureGroupPartial)
+	if err != nil || sent.Timestamp != 1781600000000 || sent.Recipients != 3 || sent.Failed != 2 {
+		t.Fatalf("partial = %+v, %v", sent, err)
+	}
+
+	_, err = sendWithResult(t, fixtureAllFailed)
+	if err == nil || errors.Is(err, entity.ErrSignalDeliveryUnknown) {
+		t.Fatalf("all failed = %v, want a definite failure", err)
+	}
+	if strings.Contains(err.Error(), "+1555") {
+		t.Fatalf("error leaks a recipient: %v", err)
+	}
+}
+
+// Results the adapter does not understand cannot prove a failure, so they
+// must not allow an unconfirmed retry: the outcome is unknown.
+func TestSendUnrecognizedResultTypesAreUnknown(t *testing.T) {
+	for name, raw := range map[string]string{
+		"missing type":         `{"timestamp":1781600000000,"results":[{"recipientAddress":{"number":"+15550000001"}}]}`,
+		"renamed type":         `{"timestamp":1781600000000,"results":[{"kind":"SUCCESS"}]}`,
+		"new failure type":     `{"timestamp":1781600000000,"results":[{"type":"SOMETHING_NEW"}]}`,
+		"known and unknown":    `{"timestamp":1781600000000,"results":[{"type":"NETWORK_FAILURE"},{"type":"SOMETHING_NEW"}]}`,
+		"lowercase success":    `{"timestamp":1781600000000,"results":[{"type":"success"}]}`,
+		"microsecond time":     `{"timestamp":1781600000000000,"results":[{"type":"SUCCESS"}]}`,
+		"negative time":        `{"timestamp":-1781600000000,"results":[{"type":"SUCCESS"}]}`,
+		"results not an array": `{"timestamp":1781600000000,"results":{"type":"SUCCESS"}}`,
+		"result is a string":   `"sent"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent, err := sendWithResult(t, raw)
+			if !errors.Is(err, entity.ErrSignalDeliveryUnknown) {
+				t.Fatalf("Send = %+v, %v; want ErrSignalDeliveryUnknown", sent, err)
+			}
+			if strings.Contains(err.Error(), "+1555") {
+				t.Fatalf("error leaks a recipient: %v", err)
+			}
+		})
+	}
+}
+
+func TestTimestampBounds(t *testing.T) {
+	for _, tc := range []struct {
+		timestamp int64
+		ok        bool
+	}{
+		{minTimestamp - 1, false}, {minTimestamp, true}, {maxTimestamp, true}, {maxTimestamp + 1, false},
+	} {
+		_, err := classify(sendResult{Timestamp: tc.timestamp, Results: []recipientResult{{Type: resultSuccess}}}, "g")
+		if (err == nil) != tc.ok {
+			t.Errorf("timestamp %d: err = %v, want ok=%v", tc.timestamp, err, tc.ok)
+		}
+	}
+}
+
+// The request matches signal-cli's JSON-RPC "send" parameters: groupId as a
+// string, recipient as an array, attachments as an array of host paths, and
+// the account when one is configured.
+func TestSendRequestShape(t *testing.T) {
+	daemon := newFakeDaemon(t)
+	client := New(daemon.server.URL, "+15551234567")
+	if _, err := client.Send(context.Background(), entity.SignalMessage{Recipient: "+15559876543", Message: "hi",
+		Attachments: []string{"/srv/a.pdf", "/srv/b.png"}}); err != nil {
+		t.Fatal(err)
+	}
+	request := daemon.sent()[0]
+	if request["jsonrpc"] != "2.0" || request["method"] != "send" {
+		t.Fatalf("request = %v", request)
+	}
+	got, _ := json.Marshal(request["params"])
+	want := `{"account":"+15551234567","attachments":["/srv/a.pdf","/srv/b.png"],"message":"hi","recipient":["+15559876543"]}`
+	if string(got) != want {
+		t.Fatalf("params = %s\nwant %s", got, want)
+	}
+}

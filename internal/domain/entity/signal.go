@@ -60,8 +60,8 @@ type SignalMessage struct {
 	GroupID   string
 	Recipient string
 	Message   string
-	// Attachments are references to files to attach. No reference is
-	// authorized yet, so any is rejected.
+	// Attachments are absolute paths of files inside the configured
+	// attachments folder, already resolved and checked by the services.
 	Attachments []string
 }
 
@@ -73,6 +73,12 @@ type SignalSent struct {
 	Target string
 	// DryRun is true when nothing was sent.
 	DryRun bool
+	// Recipients is how many per-recipient results the daemon reported, and
+	// Failed how many of them failed. Failed > 0 is a partial delivery: the
+	// daemon sent the message to some recipients only. It still counts as
+	// sent, so it is never repeated without the user's confirmation.
+	Recipients int
+	Failed     int
 }
 
 // ValidSignalGroupID reports whether id is a base64 Signal group ID. The ID
