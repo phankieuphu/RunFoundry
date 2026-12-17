@@ -58,6 +58,11 @@ type RunService struct {
 	github ports.GitHub
 	// jira reads and writes Jira for Jira steps; nil rejects them.
 	jira ports.Jira
+	// signal sends messages for Signal steps; nil rejects them. signalLive
+	// is true when this process may really send (live mode); runs must
+	// also confirm it.
+	signal     ports.Signal
+	signalLive bool
 	// workflows finds the workflows Run workflow steps run; nil rejects them.
 	workflows entity.WorkflowLookup
 	mu        sync.Mutex
@@ -125,7 +130,15 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 			run.State = entity.Interrupted
 			// Keep the partial output saved before the stop; Continue can use it.
 			for i, attempt := range run.Attempts {
+				if attempt.State != entity.Running {
+					continue
+				}
 				run.FinishAttempt(i, entity.Interrupted, attempt.Output, "application stopped")
+				// A Signal send cut off by the stop may have been delivered.
+				if step := attempt.Step; step >= 0 && step < len(run.Definition.Steps) &&
+					run.Definition.Steps[step].IsSignal() && run.SignalAllowWrites {
+					run.Attempts[i].DeliveryUnknown = true
+				}
 			}
 			if err := repository.Save(run); err != nil {
 				return nil, err
@@ -261,8 +274,14 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	if step.IsGitHub() {
 		return s.validateGitHub(step)
 	}
+	if !step.IsSignal() && (step.GroupID != "" || step.Recipient != "" || step.Message != "") {
+		return fmt.Errorf("step %q: group_id, recipient and message are only for provider %q", step.ID, entity.ProviderSignal)
+	}
 	if step.IsJira() {
 		return s.validateJira(step)
+	}
+	if step.IsSignal() {
+		return s.validateSignal(step)
 	}
 	if strings.TrimSpace(step.Prompt) == "" {
 		return fmt.Errorf("invalid or duplicate step %q", step.ID)
@@ -289,7 +308,7 @@ func validateModel(step entity.Step) error {
 	if step.Model == "" && step.Effort == "" {
 		return nil
 	}
-	if step.Uses != "" || step.IsGitHub() || step.IsJira() {
+	if step.Uses != "" || step.IsGitHub() || step.IsJira() || step.IsSignal() {
 		return fmt.Errorf("step %q: model and effort are only for agent steps", step.ID)
 	}
 	if step.Model != "" && !modelName.MatchString(step.Model) {
@@ -363,6 +382,10 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	if err != nil {
 		return "", err
 	}
+	signalGroups, err := s.signalInputs(def, input.SignalGroups)
+	if err != nil {
+		return "", err
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return "", err
@@ -377,6 +400,7 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	run := entity.Run{
 		ID: hex.EncodeToString(id[:]), Title: entity.ChatTitle(brief), Definition: def, Brief: brief, Workspace: workspace,
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
+		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
 	if err := s.launch(run, nil, nil); err != nil {
@@ -391,7 +415,7 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 // hasAgentSteps reports whether def calls an AI, which is what needs a folder.
 func hasAgentSteps(def entity.Definition) bool {
 	return slices.ContainsFunc(def.Steps, func(step entity.Step) bool {
-		return step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+		return step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
 	})
 }
 
@@ -511,6 +535,9 @@ func (s *RunService) Retry(id string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
+		return err
+	}
 	return s.launch(run, nil, nil)
 }
 
@@ -552,7 +579,14 @@ func (s *RunService) RetryStep(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, downstream(run.Definition, index))
+	// Retrying a Signal step itself is the user's decision to send again;
+	// Signal steps after it that already sent, or may have, are not repeated.
+	only := downstream(run.Definition, index)
+	keepSentSignals(run, only, index)
+	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
+		return err
+	}
+	return s.launch(run, nil, only)
 }
 
 // downstream returns step index and every step that needs it, directly or
@@ -604,6 +638,9 @@ func (s *RunService) Continue(id, step string) error {
 		return fmt.Errorf("%w: the failed step has no partial output to continue", entity.ErrState)
 	}
 	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
 		return err
 	}
 	return s.launch(run, partials, nil)
@@ -962,11 +999,18 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		s.mu.Lock()
 		stepLog := runLog.With("step", step.ID, "index", result.step, "provider", step.Provider,
 			"attempt", stepAttempts(run, result.step))
+		// A Signal message the daemon accepted counts as sent even when the
+		// run was stopped right after, so it is not sent again.
+		sentSignal := step.IsSignal() && result.err == nil && result.output != ""
 		switch {
-		case stepCtx.Err() != nil:
+		case stepCtx.Err() != nil && !sentSignal:
 			stopped := s.cancellationState()
 			run.AppendLog(result.attempt, "warn", fmt.Sprintf("Step stopped (%s) after %s%s", stopped, elapsed, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, stopped, result.partial, stepCtx.Err().Error())
+			if deliveryUnknown(step, result.err) {
+				run.Attempts[result.attempt].DeliveryUnknown = true
+				run.AppendLog(result.attempt, "warn", entity.ErrSignalDeliveryUnknown.Error())
+			}
 			status[result.step] = stepStopped
 			stepLog.Warn("step stopped", "state", stopped, "duration", elapsed)
 		case result.err != nil:
@@ -978,7 +1022,16 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			run.AppendLog(result.attempt, "error", fmt.Sprintf("Step failed after %s: %s%s", elapsed, detail, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, entity.Failed, result.partial, detail)
 			stepLog.Error("step failed", "duration", elapsed, "error", detail, "partial_bytes", len(result.partial))
-			if allowed := run.Definition.RetriesOf(result.step); retried[result.step] < allowed && !broken {
+			allowed := run.Definition.RetriesOf(result.step)
+			if deliveryUnknown(step, result.err) {
+				run.Attempts[result.attempt].DeliveryUnknown = true
+			}
+			if step.IsSignal() && allowed > 0 {
+				// A repeated send could deliver the message twice.
+				run.AppendLog(result.attempt, "warn", "Signal steps are not retried automatically; retry the step yourself if the message should be sent")
+				allowed = 0
+			}
+			if retried[result.step] < allowed && !broken {
 				retried[result.step]++
 				delay := s.retryDelay(retried[result.step])
 				run.AppendLog(result.attempt, "warn", fmt.Sprintf("Retrying automatically in %s (retry %d of %d)", delay, retried[result.step], allowed))
@@ -1052,6 +1105,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 type stepCall struct {
 	github githubCall
 	jira   jiraCall
+	signal signalCall
 	// session is the CLI session an agent step resumes on Continue.
 	session string
 }
@@ -1071,6 +1125,8 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		started = fmt.Sprintf("Step %q started (github %s, timeout=%s)", step.ID, step.Action, timeout)
 	case step.IsJira():
 		started = fmt.Sprintf("Step %q started (jira %s, timeout=%s)", step.ID, step.Action, timeout)
+	case step.IsSignal():
+		started = fmt.Sprintf("Step %q started (signal %s, timeout=%s)", step.ID, step.Action, timeout)
 	}
 	// An earlier attempt of a GitHub write may have created the item already.
 	retried := slices.ContainsFunc(run.Attempts, func(a entity.Attempt) bool { return a.Step == i })
@@ -1082,7 +1138,7 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		}
 	}
 	session := ""
-	if continuing && previous != nil && previous.SessionID != "" && step.Uses == "" && !step.IsGitHub() && !step.IsJira() {
+	if continuing && previous != nil && previous.SessionID != "" && step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal() {
 		session = previous.SessionID
 		prefix = ""
 	}
@@ -1117,6 +1173,13 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 			run.AppendLog(attempt, "info", call.describe())
 		}
 		return attempt, "", stepCall{jira: call}, err
+	}
+	if step.IsSignal() {
+		call, err := s.prepareSignal(*run, step, outputs)
+		if err == nil {
+			run.AppendLog(attempt, "info", call.describe())
+		}
+		return attempt, "", stepCall{signal: call}, err
 	}
 	if run.Workspace != "" {
 		run.AppendLog(attempt, "info", "Working directory: "+run.Workspace)
@@ -1178,6 +1241,19 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			if err == nil {
 				err = stepCtx.Err()
 			}
+			cancel()
+		}
+		results <- stepResult{step: i, attempt: attempt, output: output, err: err, elapsed: time.Since(started)}
+		return
+	}
+	if step.IsSignal() {
+		if err == nil {
+			timeout, _ := stepTimeout(step)
+			// The destination and message are never logged.
+			runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider, "action", step.Action,
+				"target", call.signal.target(), "live", call.signal.live)
+			stepCtx, cancel := context.WithTimeout(ctx, timeout)
+			output, err = s.runSignal(stepCtx, call.signal)
 			cancel()
 		}
 		results <- stepResult{step: i, attempt: attempt, output: output, err: err, elapsed: time.Since(started)}
