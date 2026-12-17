@@ -22,7 +22,9 @@ import (
 	"runfoundry/internal/adapters/http/handler"
 	"runfoundry/internal/adapters/jira"
 	"runfoundry/internal/adapters/library"
+	"runfoundry/internal/adapters/profiles"
 	"runfoundry/internal/adapters/repository"
+	"runfoundry/internal/adapters/shell"
 	"runfoundry/internal/adapters/yaml"
 	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
@@ -73,6 +75,13 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		filepath.Join(configDir, "ai-workflow-runner", "library"),
 	))
 
+	// Provider profiles: other accounts the AI CLIs can run as.
+	profileStore := profiles.New(filepath.Join(resolveCompatDir(
+		filepath.Join(configDir, "runfoundry"),
+		filepath.Join(configDir, "ai-workflow-runner"),
+	), "profiles.json"))
+	profileService := services.NewProfileService(profileStore, aiprovider.IDs)
+
 	// database
 	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
 	if err != nil {
@@ -108,6 +117,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
 		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
 		services.WithLibrary(skillsAndScripts),
+		// Step checks run on this machine in the run's folder.
+		services.WithCommands(shell.Runner{}),
+		services.WithProfiles(profileStore),
 	}
 	var chatOptions []services.ChatOption
 	// Live runs and chats get short AI-written titles; demo providers would
@@ -158,6 +170,10 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	// HTTP server
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
 		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
+		Profiles: profileService,
+		ProfileStatus: func(ctx context.Context, profile entity.ProviderProfile) ports.ProfileStatus {
+			return aiprovider.CheckProfile(ctx, profile, cfg.Live)
+		},
 	})
 	if err != nil {
 		return err

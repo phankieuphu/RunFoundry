@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
 )
 
@@ -35,6 +36,10 @@ type Options struct {
 	AuthToken string
 	// ProviderStatus optionally overrides live provider health checks (used in tests).
 	ProviderStatus func(context.Context) []ports.ProviderStatus
+	// Profiles is optional; nil leaves out the /api/profiles endpoints.
+	// ProfileStatus checks a provider's sign-in under a profile.
+	Profiles      ProfileManager
+	ProfileStatus func(context.Context, entity.ProviderProfile) ports.ProfileStatus
 	// UI holds the built Vue app (index.html and assets/); nil serves only /api.
 	UI fs.FS
 }
@@ -49,6 +54,8 @@ type handler struct {
 	jira           ports.Jira
 	live           bool
 	providerStatus func(context.Context) []ports.ProviderStatus
+	profiles       ProfileManager
+	profileCheck   profileCheck
 }
 
 // New returns the app handler. Requests must use host as their Host header.
@@ -63,6 +70,8 @@ func New(host string, options Options) http.Handler {
 		jira:           options.Jira,
 		live:           options.Live,
 		providerStatus: options.ProviderStatus,
+		profiles:       options.Profiles,
+		profileCheck:   options.ProfileStatus,
 	}
 
 	mux := http.NewServeMux()
@@ -82,8 +91,15 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("PUT /api/workflows/{id}/definition", h.updateWorkflowDefinition)
 	}
 	mux.HandleFunc("GET /api/folders", listFolders)
+	if h.profiles != nil {
+		mux.HandleFunc("GET /api/profiles", h.listProfiles)
+		mux.HandleFunc("PUT /api/profiles/{provider}/{name}", h.saveProfile)
+		mux.HandleFunc("DELETE /api/profiles/{provider}/{name}", h.deleteProfile)
+		mux.HandleFunc("GET /api/profiles/{provider}/{name}/status", h.profileStatus)
+	}
 	if h.github != nil {
 		mux.HandleFunc("GET /api/github/account", h.githubAccount)
+		mux.HandleFunc("GET /api/github/accounts", h.githubAccounts)
 		mux.HandleFunc("GET /api/github/owners", h.githubOwners)
 		mux.HandleFunc("GET /api/github/repos", h.githubRepositories)
 		mux.HandleFunc("GET /api/github/pulls", h.githubPullRequests)

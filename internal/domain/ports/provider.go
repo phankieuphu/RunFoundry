@@ -116,3 +116,65 @@ type ProviderStatus struct {
 	Status    string `json:"status,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
+
+type envKey struct{}
+
+// WithEnv returns ctx carrying extra environment variables for the commands
+// a step starts: a provider profile's config folder, or the GitHub token of
+// the account the run uses. Variables already on ctx are kept unless env
+// sets them again.
+func WithEnv(ctx context.Context, env map[string]string) context.Context {
+	if len(env) == 0 {
+		return ctx
+	}
+	merged := make(map[string]string, len(env))
+	for key, value := range EnvOf(ctx) {
+		merged[key] = value
+	}
+	for key, value := range env {
+		merged[key] = value
+	}
+	return context.WithValue(ctx, envKey{}, merged)
+}
+
+// EnvOf returns the variables set with WithEnv, or nil. Callers must not
+// change the map.
+func EnvOf(ctx context.Context) map[string]string {
+	env, _ := ctx.Value(envKey{}).(map[string]string)
+	return env
+}
+
+// EnvList returns the variables set with WithEnv as KEY=value entries, ready
+// to append to os.Environ().
+func EnvList(ctx context.Context) []string {
+	env := EnvOf(ctx)
+	list := make([]string, 0, len(env))
+	for key, value := range env {
+		list = append(list, key+"="+value)
+	}
+	return list
+}
+
+type profileKey struct{}
+
+// WithProfileName returns ctx naming the provider profile a step runs as, so
+// limits apply per account.
+func WithProfileName(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, profileKey{}, name)
+}
+
+// ProfileName returns the name set with WithProfileName, or "".
+func ProfileName(ctx context.Context) string {
+	name, _ := ctx.Value(profileKey{}).(string)
+	return name
+}
+
+// ProfileStatus reports whether a provider CLI is signed in under a profile.
+type ProfileStatus struct {
+	Available bool   `json:"available"`
+	Version   string `json:"version,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Error     string `json:"error,omitempty"`
+	// SignIn is the terminal command that signs the CLI in under the profile.
+	SignIn string `json:"signIn,omitempty"`
+}

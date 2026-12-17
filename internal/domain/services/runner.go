@@ -41,7 +41,7 @@ func (r *Runner) StreamStep(ctx context.Context, providerID, prompt string, onTe
 	if provider == nil {
 		return "", fmt.Errorf("provider %q is not configured", providerID)
 	}
-	release, err := r.limiter.Acquire(ctx, providerID)
+	release, err := r.limiter.AcquireProfile(ctx, providerID, ports.ProfileName(ctx))
 	if err != nil {
 		return "", err
 	}

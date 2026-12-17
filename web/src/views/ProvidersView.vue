@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, errorMessage, type ProviderStatus } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import ProviderProfiles from '@/components/ProviderProfiles.vue'
 import { buildQuickInstallPrompt, buildSingleProviderPrompt } from '@/lib/installPrompt'
 
 const providers = ref<ProviderStatus[]>([])
@@ -182,6 +183,8 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
         </footer>
       </article>
     </div>
+
+    <ProviderProfiles />
   </div>
 </template>
 

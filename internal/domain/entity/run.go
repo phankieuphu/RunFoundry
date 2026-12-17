@@ -50,9 +50,15 @@ type Run struct {
 	// JiraIssues maps Jira step IDs to the issue key given when the run
 	// started, for steps without an issue of their own.
 	JiraIssues map[string]string
-	State      State
-	Created    time.Time
-	Attempts   []Attempt
+	// GitHubAccount is the gh login the run's GitHub steps and agents use;
+	// empty uses gh's active account.
+	GitHubAccount string
+	// Profiles maps a provider to the profile its steps run as, for steps
+	// without a profile of their own.
+	Profiles map[string]string
+	State    State
+	Created  time.Time
+	Attempts []Attempt
 }
 
 type LogEntry struct {
@@ -75,6 +81,9 @@ type Attempt struct {
 	// Instruction is the change the user asked for when this attempt revised
 	// the step's previous output; empty for an ordinary attempt.
 	Instruction string
+	// Profile is the provider profile the attempt ran as; Continue and
+	// Revise resume its session under the same profile.
+	Profile string
 }
 
 // AppendLog adds a timestamped log line to attempt i.

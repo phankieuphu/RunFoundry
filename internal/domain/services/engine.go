@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // EvalCondition evaluates a step's optional `when` expression against the run
@@ -55,33 +56,54 @@ func textContainsAny(needle, brief string, outputs map[string]string) bool {
 }
 
 // ProviderLimiter enforces per-provider concurrency limits using buffered
-// channels so a slow or rate-limited provider cannot starve others.
+// channels so a slow or rate-limited provider cannot starve others. Each
+// profile (account) of a provider gets its own slots, with the provider's
+// limit, since providers limit each account on its own.
 type ProviderLimiter struct {
+	limits     map[string]int
+	mu         sync.Mutex
 	semaphores map[string]chan struct{}
 }
 
 // NewProviderLimiter constructs a limiter from providerID -> maxConcurrent.
 // Non-positive limits are ignored (unlimited).
 func NewProviderLimiter(limits map[string]int) *ProviderLimiter {
-	sems := make(map[string]chan struct{}, len(limits))
+	kept := make(map[string]int, len(limits))
 	for id, max := range limits {
 		if max > 0 {
-			sems[id] = make(chan struct{}, max)
+			kept[id] = max
 		}
 	}
-	return &ProviderLimiter{semaphores: sems}
+	return &ProviderLimiter{limits: kept, semaphores: make(map[string]chan struct{})}
 }
 
 // Acquire blocks until a slot is available for providerID or ctx is canceled.
 // The returned release function must be called once when work finishes.
 func (l *ProviderLimiter) Acquire(ctx context.Context, providerID string) (func(), error) {
+	return l.AcquireProfile(ctx, providerID, "")
+}
+
+// AcquireProfile is Acquire for one profile of providerID; "" is the
+// provider's default account.
+func (l *ProviderLimiter) AcquireProfile(ctx context.Context, providerID, profile string) (func(), error) {
 	if l == nil {
 		return func() {}, nil
 	}
-	sem, ok := l.semaphores[providerID]
+	max, ok := l.limits[providerID]
 	if !ok {
 		return func() {}, nil
 	}
+	key := providerID
+	if profile != "" {
+		key += "/" + profile
+	}
+	l.mu.Lock()
+	sem, ok := l.semaphores[key]
+	if !ok {
+		sem = make(chan struct{}, max)
+		l.semaphores[key] = sem
+	}
+	l.mu.Unlock()
 	select {
 	case sem <- struct{}{}:
 		return func() { <-sem }, nil

@@ -15,6 +15,8 @@ var (
 	ErrChatNotFound = errors.New("chat not found")
 	// ErrLibraryNotFound marks a skill or script the library does not have.
 	ErrLibraryNotFound = errors.New("not in the library")
+	// ErrProfileNotFound is returned for a provider profile that does not exist.
+	ErrProfileNotFound = errors.New("provider profile not found")
 	ErrChatBusy        = errors.New("wait for the current reply or cancel it")
 	// ErrInvalid marks bad caller input; wrap it with the detail.
 	ErrInvalid = errors.New("invalid input")

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 const (
@@ -298,8 +299,89 @@ func (c CLI) run(ctx context.Context, limit int, args ...string) ([]byte, error)
 	return c.runInput(ctx, limit, "", args...)
 }
 
-// runInput runs gh with stdin as its standard input.
+// runInput runs gh with stdin as its standard input, as the account on ctx
+// (ports.WithGitHubAccount) when there is one.
 func (c CLI) runInput(ctx context.Context, limit int, stdin string, args ...string) ([]byte, error) {
+	var env []string
+	if login := ports.GitHubAccountOf(ctx); login != "" {
+		token, err := c.Token(ctx, login)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, "GH_TOKEN="+token)
+	}
+	return c.exec(ctx, limit, stdin, env, args...)
+}
+
+// Accounts lists the accounts signed in to gh for github.com, the active one
+// first.
+func (c CLI) Accounts(ctx context.Context) ([]entity.GitHubAccount, error) {
+	out, err := c.exec(ctx, maxJSONBytes, "", withoutTokens(), "auth", "status", "--hostname", "github.com", "--json", "hosts")
+	if err != nil {
+		// An older gh without --json: only the active account is known.
+		account, accountErr := c.Account(ctx)
+		if accountErr != nil {
+			return nil, err
+		}
+		account.Active = true
+		return []entity.GitHubAccount{account}, nil
+	}
+	var status struct {
+		Hosts map[string][]struct {
+			Login  string
+			Active bool
+			State  string
+		}
+	}
+	if err := json.Unmarshal(out, &status); err != nil {
+		return nil, fmt.Errorf("read gh auth status: %w", err)
+	}
+	var accounts []entity.GitHubAccount
+	for _, account := range status.Hosts["github.com"] {
+		if account.Login != "" && account.State == "success" {
+			accounts = append(accounts, entity.GitHubAccount{Login: account.Login, Active: account.Active})
+		}
+	}
+	slices.SortStableFunc(accounts, func(a, b entity.GitHubAccount) int {
+		switch {
+		case a.Active == b.Active:
+			return strings.Compare(a.Login, b.Login)
+		case a.Active:
+			return -1
+		default:
+			return 1
+		}
+	})
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("%w: gh is not signed in. Run gh auth login", entity.ErrGitHubUnavailable)
+	}
+	return accounts, nil
+}
+
+// Token returns gh's token for login on github.com without making it the
+// active account.
+func (c CLI) Token(ctx context.Context, login string) (string, error) {
+	if !entity.ValidGitHubOwner(login) {
+		return "", fmt.Errorf("%w: %q is not a GitHub login", entity.ErrInvalid, login)
+	}
+	out, err := c.exec(ctx, 4<<10, "", withoutTokens(), "auth", "token", "--hostname", "github.com", "--user", login)
+	if err != nil {
+		return "", fmt.Errorf("%w: gh has no token for %s; run gh auth login and sign in as %s (%v)",
+			entity.ErrGitHubUnavailable, login, login, err)
+	}
+	token := strings.TrimSpace(string(out))
+	if token == "" || strings.ContainsAny(token, " \n\r\t") {
+		return "", fmt.Errorf("%w: gh returned no token for %s", entity.ErrGitHubUnavailable, login)
+	}
+	return token, nil
+}
+
+// withoutTokens clears token variables, so gh answers from its own sign-ins
+// instead of a token in the app's environment.
+func withoutTokens() []string { return []string{"GH_TOKEN=", "GITHUB_TOKEN="} }
+
+// exec runs gh with stdin and env added to the app's environment.
+func (c CLI) exec(ctx context.Context, limit int, stdin string, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.binary, args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	if cmd.Err != nil {
@@ -307,6 +389,7 @@ func (c CLI) runInput(ctx context.Context, limit int, stdin string, args ...stri
 	}
 	// Never prompt, page, or print update notices: nobody is at a terminal.
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat", "NO_COLOR=1")
+	cmd.Env = append(cmd.Env, env...)
 	stdout := &capped{limit: limit}
 	var stderr capped
 	stderr.limit = 4 << 10

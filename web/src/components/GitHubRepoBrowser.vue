@@ -4,7 +4,7 @@ import { api, ApiError, errorMessage, type RepositoryPage } from '@/api/client'
 
 // Lists repositories the signed-in GitHub CLI user can see. Loads when first
 // shown, so the local folder tab never waits on GitHub.
-const props = defineProps<{ active: boolean; selected?: string }>()
+const props = defineProps<{ active: boolean; selected?: string; /** gh account to browse as; empty is the active one. */ account?: string }>()
 const emit = defineEmits<{ choose: [repo: string] }>()
 
 const searchInput = ref<HTMLInputElement>()
@@ -43,7 +43,7 @@ async function start() {
   unavailable.value = ''
   error.value = ''
   try {
-    owners.value = await api.githubOwners()
+    owners.value = await api.githubOwners(props.account)
     owner.value = owners.value[0] ?? ''
     await load()
   } catch (e) {
@@ -58,7 +58,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const next = await api.githubRepos(owner.value, query.value.trim(), page.value)
+    const next = await api.githubRepos(owner.value, query.value.trim(), page.value, props.account)
     if (seq === requestSeq) result.value = next
   } catch (e) {
     if (seq === requestSeq) handle(e)
@@ -89,6 +89,17 @@ watch(
     }
   },
   { immediate: true },
+)
+
+// Another account sees other owners and repositories: start over.
+watch(
+  () => props.account,
+  () => {
+    loaded.value = false
+    owner.value = ''
+    result.value = null
+    if (props.active) start()
+  },
 )
 
 watch(owner, (_next, previous) => {

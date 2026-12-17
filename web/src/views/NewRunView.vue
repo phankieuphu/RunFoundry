@@ -6,6 +6,7 @@ import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
+import RunAccounts from '@/components/RunAccounts.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { parallelGroups } from '@/lib/parallel'
 import {
@@ -27,6 +28,8 @@ const fileError = ref('')
 const dragging = ref(false)
 const workspace = ref('')
 const githubRepo = ref('')
+const githubAccount = ref('')
+const profiles = ref<Record<string, string>>({})
 const pullRequests = ref<Record<string, number | undefined>>({})
 const jiraProject = ref('')
 const jiraIssues = ref<Record<string, string>>({})
@@ -133,9 +136,10 @@ async function start() {
     const numbers: Record<string, number> = {}
     for (const [step, n] of Object.entries(pullRequests.value)) if (n) numbers[step] = n
     const { id } = await api.startRun(props.id, { brief: composedBrief }, workspace.value, {
+      account: githubAccount.value,
       repo: needsRepo.value ? githubRepo.value : undefined,
       pullRequests: numbers,
-    }, { project: jiraProject.value, issues: jiraIssues.value })
+    }, { project: jiraProject.value, issues: jiraIssues.value }, profiles.value)
     await router.push({ name: 'run', params: { id } })
   } catch (e) {
     submitError.value = errorMessage(e)
@@ -217,9 +221,17 @@ function onKeydown(event: KeyboardEvent) {
             v-model="workspace"
             v-model:github="githubRepo"
             :github-steps="needsRepo"
+            :github-account="githubAccount"
             :disabled="submitting"
           />
         </div>
+        <RunAccounts
+          v-model:account="githubAccount"
+          v-model:profiles="profiles"
+          :steps="runStepsOf(workflow)"
+          :disabled="submitting"
+          class="field"
+        />
         <div v-if="runStepsOf(workflow).some((step) => step.action === 'read_pull_request')" class="field">
           <PullRequestFields v-model="pullRequests" :steps="runStepsOf(workflow)" :repo="githubRepo" :disabled="submitting" />
         </div>

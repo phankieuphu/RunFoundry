@@ -165,17 +165,19 @@ func toRunModel(run entity.Run) models.Run {
 		steps[i] = models.Step(step)
 	}
 	return models.Run{
-		ID:           run.ID,
-		Title:        run.Title,
-		Definition:   models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
-		Brief:        run.Brief,
-		Workspace:    run.Workspace,
-		GitHubRepo:   run.GitHubRepo,
-		PullRequests: run.PullRequests,
-		JiraProject:  run.JiraProject,
-		JiraIssues:   run.JiraIssues,
-		State:        string(run.State),
-		Created:      run.Created,
+		ID:            run.ID,
+		Title:         run.Title,
+		Definition:    models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
+		Brief:         run.Brief,
+		Workspace:     run.Workspace,
+		GitHubRepo:    run.GitHubRepo,
+		PullRequests:  run.PullRequests,
+		JiraProject:   run.JiraProject,
+		JiraIssues:    run.JiraIssues,
+		GitHubAccount: run.GitHubAccount,
+		Profiles:      run.Profiles,
+		State:         string(run.State),
+		Created:       run.Created,
 	}
 }
 
@@ -185,17 +187,19 @@ func toRunDomain(model models.Run) entity.Run {
 		steps[i] = entity.Step(step)
 	}
 	return entity.Run{
-		ID:           model.ID,
-		Title:        model.Title,
-		Definition:   entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
-		Brief:        model.Brief,
-		Workspace:    model.Workspace,
-		GitHubRepo:   model.GitHubRepo,
-		PullRequests: model.PullRequests,
-		JiraProject:  model.JiraProject,
-		JiraIssues:   model.JiraIssues,
-		State:        entity.State(model.State),
-		Created:      model.Created,
+		ID:            model.ID,
+		Title:         model.Title,
+		Definition:    entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
+		Brief:         model.Brief,
+		Workspace:     model.Workspace,
+		GitHubRepo:    model.GitHubRepo,
+		PullRequests:  model.PullRequests,
+		JiraProject:   model.JiraProject,
+		JiraIssues:    model.JiraIssues,
+		GitHubAccount: model.GitHubAccount,
+		Profiles:      model.Profiles,
+		State:         entity.State(model.State),
+		Created:       model.Created,
 	}
 }
 
@@ -214,6 +218,7 @@ func toAttemptModel(attempt entity.Attempt) models.Attempt {
 		Logs:        logs,
 		SessionID:   attempt.SessionID,
 		Instruction: attempt.Instruction,
+		Profile:     attempt.Profile,
 	}
 }
 
@@ -232,5 +237,6 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		Logs:        logs,
 		SessionID:   model.SessionID,
 		Instruction: model.Instruction,
+		Profile:     model.Profile,
 	}
 }

@@ -18,8 +18,12 @@ type Run struct {
 	// (by Jira step ID) given when the run started.
 	JiraProject string            `json:",omitempty"`
 	JiraIssues  map[string]string `json:",omitempty"`
-	State       string
-	Created     time.Time
+	// GitHubAccount is the gh login the run uses; Profiles maps providers to
+	// the profile the run uses for them. Both are omitted when unset.
+	GitHubAccount string            `json:",omitempty"`
+	Profiles      map[string]string `json:",omitempty"`
+	State         string
+	Created       time.Time
 }
 
 type Definition struct {
@@ -46,6 +50,10 @@ type Step struct {
 	Scripts  []string `json:",omitempty"`
 	When     string   `json:",omitempty"`
 	Approval bool     `json:",omitempty"`
+	// Check, Profile and GitHubAccount are omitted when unset.
+	Check         string `json:",omitempty"`
+	Profile       string `json:",omitempty"`
+	GitHubAccount string `json:",omitempty"`
 	// The GitHub fields are omitted for agent steps. They must stay in the
 	// order of entity.Step, which the repository converts directly.
 	Action string   `json:",omitempty"`
@@ -86,4 +94,6 @@ type Attempt struct {
 	SessionID  string     `json:",omitempty"`
 	// Instruction is the user's revision request for this attempt.
 	Instruction string `json:",omitempty"`
+	// Profile is the provider profile the attempt ran as.
+	Profile string `json:",omitempty"`
 }

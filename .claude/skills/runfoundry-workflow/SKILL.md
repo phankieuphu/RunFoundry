@@ -34,8 +34,15 @@ steps:
     needs: []                # [] = start at once; omitted = after the previous step
     skills: [go-conventions] # Library skills it follows (agent steps only)
     scripts: [run-tests]     # Library scripts it may run (full access only)
+    profile: work            # provider profile (account) to run as; Providers page
+    github_account: my-bot   # gh login for this step (agent or github steps)
     prompt: |
       Plan: {{ input.brief }}
+  - id: retry-build
+    provider: claude
+    check: make test         # runs first: exit 0 = step done, AI not called
+    prompt: |
+      Fix what still fails.
   - id: build
     provider: codex
     needs: [plan]
@@ -55,6 +62,8 @@ steps:
 - `skills` and `scripts` must exist in the Library (`GET /api/skills`, `GET /api/scripts`;
   files in `~/Library/Application Support/runfoundry/library/`) and are allowed on agent steps only.
 - `uses:` takes only `with: {brief: …}`. Nesting is limited to 8 levels.
+- `check` and `profile` are for agent steps only; `github_account` for agent and GitHub steps.
+  A `profile` must exist for the step's provider when the run starts.
 
 ## Prompts that survive failures
 
@@ -65,6 +74,10 @@ steps:
   the step, so retries and Continue apply, instead of passing an empty result on.
 - Tell implementation steps to check the existing files and commits first, so a retry finishes the
   work instead of redoing it.
+- For a "verify and retry" step, use `check: <build/test command>` instead of asking the agent to
+  find out whether anything is wrong. The engine runs it in the run folder: when it passes, the
+  step succeeds with `RETRY_STATUS: NOT_NEEDED` and no CLI call; when it fails, its output is added
+  to the prompt, and the check runs again after the agent (still failing fails the step).
 - Pick each provider for what it is good at: `claude` for code and repo work, `codex` for
   planning and review, `antigravity` for UI. Keep fast steps on low effort.
 - Steps with `needs: []` or the same prerequisites run in parallel (up to `-max-parallel`, default
