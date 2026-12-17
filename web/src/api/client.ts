@@ -50,6 +50,14 @@ export interface Step {
   issue?: string
   /** Jira step, create_issue: the issue type; empty is Task. */
   issueType?: string
+  /** Signal step (provider "signal"): static group ID or runtime expression (e.g. "{{ input.group_id }}"). */
+  groupId?: string
+  /** Signal step: direct recipient identifier. */
+  recipient?: string
+  /** Signal step: message template. */
+  message?: string
+  /** Signal step: authorized attachment resource references. */
+  attachments?: string[]
   /** Run workflow step: the saved workflow it runs. */
   uses?: string
   /** Run workflow step: the brief it gives that workflow; empty passes the parent's brief. */
@@ -139,6 +147,52 @@ export function needsJiraProject(step: Step): boolean {
   return isJiraStep(step) && step.action === 'create_issue' && !step.project
 }
 
+/** Provider of steps that send Signal notifications through an external signal-cli daemon. */
+export const SIGNAL = 'signal'
+
+export type SignalAction = 'send'
+
+/** Signal actions in editor order. */
+export const SIGNAL_ACTIONS: { id: SignalAction; label: string; short: string; writes: boolean }[] = [
+  { id: 'send', label: 'Send message', short: 'Send message', writes: true },
+]
+
+export function isSignalStep(step: Pick<Step, 'provider'>): boolean {
+  return step.provider === SIGNAL
+}
+
+/** Short label of a Signal step's action, e.g. "Send message". */
+export function signalActionLabel(step: Pick<Step, 'action'>): string {
+  return SIGNAL_ACTIONS.find((action) => action.id === step.action)?.short ?? step.action ?? 'Signal'
+}
+
+/** True for Signal steps that send a message. */
+export function writesToSignal(step: Step): boolean {
+  return isSignalStep(step) && !!SIGNAL_ACTIONS.find((action) => action.id === step.action)?.writes
+}
+
+/** The group_id placeholder that asks for the group when the run starts (same as leaving it empty). */
+export const SIGNAL_GROUP_INPUT = '{{ input.group_id }}'
+
+/**
+ * True when a groupId value is the run-start placeholder rather than a static group ID.
+ * Matches the backend (entity.IsSignalGroupInput): only `{{ input.group_id }}` is accepted;
+ * any other template is rejected when the workflow is saved.
+ */
+export function isSignalGroupTemplate(value: string | undefined): boolean {
+  if (!value) return false
+  return /^\{\{\s*input\.group_id\s*\}\}$/.test(value)
+}
+
+/** True for a Signal step whose target group must be selected when the run starts. */
+export function asksForSignalGroup(step: Step): boolean {
+  if (!isSignalStep(step)) return false
+  if (step.action && step.action !== 'send') return false
+  if (step.recipient?.trim()) return false
+  const groupId = step.groupId?.trim() ?? ''
+  return groupId === '' || isSignalGroupTemplate(groupId)
+}
+
 export interface EditableStep extends Step {
   prompt: string
   responseStructure?: string
@@ -194,6 +248,8 @@ export interface Attempt {
   finishedAt?: string
   durationMs?: number
   logs?: LogEntry[]
+  /** True when a Signal send failed ambiguously and delivery could not be confirmed. */
+  deliveryUnknown?: boolean
 }
 
 /** How long a step usually takes: the median of its recent succeeded attempts. */
@@ -215,6 +271,10 @@ export interface Run extends RunSummary {
   jiraProject?: string
   /** Jira issue keys given at start, by Jira step ID. */
   jiraIssues?: Record<string, string>
+  /** Signal group IDs given at start, by Signal step ID. */
+  signalGroups?: Record<string, string>
+  /** True when the run was started with explicit authorization for live Signal notifications. */
+  signalAllowWrites?: boolean
   steps: Step[]
   attempts: Attempt[]
   /** Step IDs that cannot start because a step they need stopped without succeeding. */
@@ -371,7 +431,14 @@ export const api = {
   estimates: (workflowId: string) =>
     request<{ steps: Record<string, StepEstimate> }>('GET', `/workflows/${encodeURIComponent(workflowId)}/estimates`),
   /** workspace is an optional absolute folder path that every step runs in. */
-  startRun: (workflow: string, inputs: Record<string, string>, workspace?: string, github?: RunGitHub, jira?: RunJira) =>
+  startRun: (
+    workflow: string,
+    inputs: Record<string, string>,
+    workspace?: string,
+    github?: RunGitHub,
+    jira?: RunJira,
+    signal?: SignalRunInputs,
+  ) =>
     request<{ id: string }>('POST', '/runs', {
       workflow,
       inputs,
@@ -380,6 +447,19 @@ export const api = {
       pullRequests: github?.pullRequests && Object.keys(github.pullRequests).length ? github.pullRequests : undefined,
       jiraProject: jira?.project || undefined,
       jiraIssues: jira?.issues && Object.keys(jira.issues).length ? jira.issues : undefined,
+      signalGroups:
+        signal?.signalGroups && Object.keys(signal.signalGroups).length ? signal.signalGroups : undefined,
+      signalAllowWrites: signal?.signalAllowWrites !== undefined ? signal.signalAllowWrites : undefined,
+    }),
+  /** Signal daemon configuration and reachability status. */
+  signalStatus: () => request<SignalStatus>('GET', '/integrations/signal/status'),
+  /** Eligible Signal groups for the configured daemon account, sorted by name. */
+  signalGroups: () => request<SignalGroup[]>('GET', '/integrations/signal/groups'),
+  /** Preview or send a predefined Signal test message to an eligible group. */
+  signalTest: (body: SignalTestRequest) =>
+    request<SignalTestResult>('POST', '/integrations/signal/test', {
+      groupId: body.groupId,
+      allowWrites: body.allowWrites ?? false,
     }),
   /** The Jira user the app's credentials belong to. Fails with 503 when Jira is not connected. */
   jiraAccount: () => request<{ name: string; site: string }>('GET', '/jira/account'),
@@ -441,6 +521,34 @@ export interface RunGitHub {
   repo?: string
   /** Pull request numbers by GitHub step ID. */
   pullRequests?: Record<string, number>
+}
+
+export interface SignalStatus {
+  configured: boolean
+  reachable: boolean
+  account: string
+  liveWritesEnabled: boolean
+}
+
+export interface SignalGroup {
+  id: string
+  name: string
+}
+
+export interface SignalTestRequest {
+  groupId: string
+  allowWrites?: boolean
+}
+
+export interface SignalTestResult {
+  timestamp: number
+  target: string
+  dryRun: boolean
+}
+
+export interface SignalRunInputs {
+  signalGroups?: Record<string, string>
+  signalAllowWrites?: boolean
 }
 
 export interface Repository {

@@ -10,6 +10,9 @@ import {
   JIRA,
   JIRA_ACTIONS,
   jiraActionLabel,
+  SIGNAL,
+  SIGNAL_GROUP_INPUT,
+  signalActionLabel,
   type EditableStep,
   type GitHubAction,
   type JiraAction,
@@ -128,6 +131,7 @@ const yamlOpen = ref(false)
 const dirty = ref(false)
 const promptRef = ref<HTMLTextAreaElement | null>(null)
 const bodyRef = ref<HTMLTextAreaElement | null>(null)
+const messageRef = ref<HTMLTextAreaElement | null>(null)
 const briefRef = ref<HTMLTextAreaElement | null>(null)
 const stepIdRef = ref<HTMLInputElement | null>(null)
 
@@ -141,8 +145,18 @@ function isJiraStep(step: DraftStep) {
   return step.provider === JIRA
 }
 
-// Fields of GitHub and Jira steps, cleared when a step stops being one.
-const TOOL_FIELDS = ['action', 'repo', 'number', 'title', 'body', 'labels', 'head', 'base', 'draft', 'reason', 'project', 'issue', 'issueType'] as const
+function isSignalStep(step: DraftStep) {
+  return step.provider === SIGNAL
+}
+
+/** GitHub, Jira and Signal steps run a tool action instead of an AI prompt. */
+function isToolStep(step: DraftStep) {
+  return isGitHubStep(step) || isJiraStep(step) || isSignalStep(step)
+}
+
+// Fields of GitHub, Jira and Signal steps, cleared when a step stops being one.
+const TOOL_FIELDS = ['action', 'repo', 'number', 'title', 'body', 'labels', 'head', 'base', 'draft', 'reason', 'project', 'issue', 'issueType', 'groupId', 'recipient', 'message', 'attachments'] as const
+const SIGNAL_ONLY = ['groupId', 'recipient', 'message', 'attachments'] as const
 const GITHUB_ONLY = ['repo', 'number', 'head', 'base', 'draft', 'reason'] as const
 const JIRA_ONLY = ['project', 'issue', 'issueType'] as const
 
@@ -194,10 +208,17 @@ const stepSource = computed({
     delete step.brief
     const previous = step.provider
     step.provider = value
-    if (value === GITHUB || value === JIRA) {
+    if (value === SIGNAL) {
       if (previous !== value) {
-        // The two tools' actions and fields differ; start the action over.
+        for (const field of TOOL_FIELDS) if (!(SIGNAL_ONLY as readonly string[]).includes(field)) delete step[field]
+      }
+      step.action = 'send'
+      step.responseStructure = ''
+    } else if (value === GITHUB || value === JIRA) {
+      if (previous !== value) {
+        // The tools' actions and fields differ; start the action over.
         for (const field of value === GITHUB ? JIRA_ONLY : GITHUB_ONLY) delete step[field]
+        for (const field of SIGNAL_ONLY) delete step[field]
         delete step.action
       }
       step.action ||= value === GITHUB ? 'read_pull_request' : 'read_issue'
@@ -562,10 +583,10 @@ function handleRemoveStep() {
   dirty.value = true
 }
 
-function insertVariable(token: string, field: 'prompt' | 'body' | 'brief' = 'prompt') {
+function insertVariable(token: string, field: 'prompt' | 'body' | 'brief' | 'message' = 'prompt') {
   const step = currentStep.value
   if (!step) return
-  const el = field === 'body' ? bodyRef.value : field === 'brief' ? briefRef.value : promptRef.value
+  const el = field === 'body' ? bodyRef.value : field === 'brief' ? briefRef.value : field === 'message' ? messageRef.value : promptRef.value
   const current = step[field] ?? ''
   const start = el?.selectionStart ?? current.length
   const end = el?.selectionEnd ?? current.length
@@ -656,7 +677,9 @@ function onSubmit() {
           (s.action === 'create_pull_request' && !s.head?.trim())
         : isJiraStep(s)
           ? !s.action || (s.action === 'create_issue' && !s.title?.trim()) || (s.action === 'add_comment' && !s.body?.trim())
-          : !s.provider || !s.prompt.trim()),
+          : isSignalStep(s)
+            ? !s.action || !s.message?.trim() || Boolean(s.groupId?.trim() && s.recipient?.trim())
+            : !s.provider || !s.prompt.trim()),
   )
   if (invalidIdx !== -1 && invalidIdx !== selectedIndex.value) {
     selectedIndex.value = invalidIdx
@@ -935,6 +958,10 @@ function onSubmit() {
                     <ProviderIcon provider="jira" size="sm" />
                     <span class="mono">jira · {{ jiraActionLabel(step) }}</span>
                   </template>
+                  <template v-else-if="isSignalStep(step)">
+                    <ProviderIcon provider="signal" size="sm" />
+                    <span class="mono">signal · {{ signalActionLabel(step) }}</span>
+                  </template>
                   <template v-else>
                     <ProviderIcon v-if="step.provider" :provider="step.provider" size="sm" />
                     <span class="mono">{{ step.provider || 'no provider' }}</span>
@@ -1049,6 +1076,7 @@ function onSubmit() {
             <ProviderIcon v-if="isWorkflowStep(currentStep)" provider="workflow" size="sm" />
             <ProviderIcon v-else-if="isGitHubStep(currentStep)" provider="github" size="sm" />
             <ProviderIcon v-else-if="isJiraStep(currentStep)" provider="jira" size="sm" />
+            <ProviderIcon v-else-if="isSignalStep(currentStep)" provider="signal" size="sm" />
             <ProviderIcon v-else-if="currentStep.provider" :provider="currentStep.provider" size="sm" />
             <strong class="truncate">{{ currentStep.id.trim() || 'Untitled step' }}</strong>
           </div>
@@ -1163,7 +1191,7 @@ function onSubmit() {
                   <option disabled value="">Select a provider</option>
                   <optgroup label="AI providers">
                     <option
-                      v-if="currentStep.provider && currentStep.provider !== GITHUB && currentStep.provider !== JIRA && !providers.includes(currentStep.provider)"
+                      v-if="currentStep.provider && currentStep.provider !== GITHUB && currentStep.provider !== JIRA && currentStep.provider !== SIGNAL && !providers.includes(currentStep.provider)"
                       :value="currentStep.provider"
                     >
                       {{ currentStep.provider }}
@@ -1175,6 +1203,7 @@ function onSubmit() {
                   <optgroup label="Tools">
                     <option :value="GITHUB">github</option>
                     <option :value="JIRA">jira</option>
+                    <option :value="SIGNAL">signal</option>
                     <option :value="WORKFLOW_SOURCE">workflow</option>
                   </optgroup>
                 </select>
@@ -1554,6 +1583,71 @@ function onSubmit() {
             </template>
           </template>
 
+          <!-- Row 2 for Signal steps: destination and message -->
+          <template v-else-if="isSignalStep(currentStep)">
+            <div class="two-col">
+              <div class="field">
+                <label for="wf-step-signal-group">Group ID <span class="opt">(optional)</span></label>
+                <input
+                  id="wf-step-signal-group"
+                  data-testid="workflow-step-signal-group"
+                  :value="currentStep.groupId ?? ''"
+                  type="text"
+                  class="field-input mono"
+                  :disabled="Boolean(currentStep.recipient?.trim())"
+                  :placeholder="`Chosen at start (${SIGNAL_GROUP_INPUT})`"
+                  @input="currentStep.groupId = ($event.target as HTMLInputElement).value || undefined; dirty = true"
+                />
+              </div>
+              <div class="field">
+                <label for="wf-step-signal-recipient">Recipient <span class="opt">(optional, instead of a group)</span></label>
+                <input
+                  id="wf-step-signal-recipient"
+                  data-testid="workflow-step-signal-recipient"
+                  :value="currentStep.recipient ?? ''"
+                  type="text"
+                  class="field-input mono"
+                  :disabled="Boolean(currentStep.groupId?.trim())"
+                  placeholder="+15551234567"
+                  @input="currentStep.recipient = ($event.target as HTMLInputElement).value.trim() || undefined; dirty = true"
+                />
+              </div>
+            </div>
+            <p class="github-step-hint" data-testid="workflow-step-signal-hint">
+              Sends one message through the signal-cli daemon. Leave both empty to choose the group when the run starts.
+              It is a preview unless the app runs live and the run confirms live Signal sends, and it is never retried automatically.
+            </p>
+            <div class="field">
+              <div class="prompt-head">
+                <label for="wf-step-signal-message">Message</label>
+                <div class="var-chips">
+                  <span class="var-label">Insert:</span>
+                  <button type="button" class="var-chip" @click="insertVariable('{{ input.brief }}', 'message')">+ brief</button>
+                  <button
+                    v-for="prevId in previousSteps"
+                    :key="prevId"
+                    type="button"
+                    class="var-chip"
+                    @click="insertVariable(`{{ steps.${prevId}.output }}`, 'message')"
+                  >
+                    + {{ prevId }}.output
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="wf-step-signal-message"
+                data-testid="workflow-step-signal-message"
+                ref="messageRef"
+                v-model="currentStep.message"
+                rows="5"
+                class="field-textarea"
+                required
+                placeholder="Click a chip above to insert the brief or an earlier step's output."
+                @input="dirty = true"
+              ></textarea>
+            </div>
+          </template>
+
           <!-- Row 2: Prompt + One-Click Variable Chips -->
           <div v-else class="field">
             <div class="prompt-head">
@@ -1617,7 +1711,7 @@ function onSubmit() {
                   <path d="m9 18 6-6-6-6" />
                 </svg>
                 <span>Advanced options</span>
-                <span class="adv-hint">{{ isGitHubStep(currentStep) || isJiraStep(currentStep) ? '(Timeout, Retries)' : '(Model, Effort, Skills, Scripts, Response structure, Timeout, Retries)' }}</span>
+                <span class="adv-hint">{{ isToolStep(currentStep) ? '(Timeout, Retries)' : '(Model, Effort, Skills, Scripts, Response structure, Timeout, Retries)' }}</span>
               </span>
               <span class="adv-badges">
                 <span v-if="currentStep.timeout?.trim()" class="adv-badge mono">
@@ -1633,7 +1727,7 @@ function onSubmit() {
             </button>
 
             <div v-if="advancedOpen" class="adv-body" data-testid="workflow-step-advanced">
-              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field model-row">
+              <div v-if="!isToolStep(currentStep)" class="field model-row">
                 <div class="model-col">
                   <label for="wf-step-model">Model <span class="opt">(optional, CLI default)</span></label>
                   <input
@@ -1665,7 +1759,7 @@ function onSubmit() {
                 </div>
               </div>
 
-              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field model-row">
+              <div v-if="!isToolStep(currentStep)" class="field model-row">
                 <fieldset class="model-col lib-pick" data-testid="workflow-step-skills">
                   <legend>Skills <span class="opt">(instructions it follows)</span></legend>
                   <p v-if="libraryChoices(librarySkills, currentStep.skills).length === 0" class="lib-empty">
@@ -1700,7 +1794,7 @@ function onSubmit() {
                 </fieldset>
               </div>
 
-              <div v-if="!isGitHubStep(currentStep) && !isJiraStep(currentStep)" class="field">
+              <div v-if="!isToolStep(currentStep)" class="field">
                 <label for="wf-step-structure">
                   Response structure <span class="opt">(optional)</span>
                 </label>

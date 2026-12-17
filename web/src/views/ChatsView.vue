@@ -1,12 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, isGitHubStep, runStepsOf, type Workflow } from '@/api/client'
+import {
+  api,
+  asksForSignalGroup,
+  errorMessage,
+  isGitHubStep,
+  isSignalStep,
+  runStepsOf,
+  signalActionLabel,
+  type SignalRunInputs,
+  type Workflow,
+} from '@/api/client'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ChatComposer from '@/components/ChatComposer.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
+import SignalFields from '@/components/SignalFields.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { pickProvider, settings } from '@/stores/settings'
 import { refreshChats } from '@/stores/chats'
@@ -26,6 +37,9 @@ const pullRequests = ref<Record<string, number | undefined>>({})
 // Jira project and issue keys for workflows with Jira steps.
 const jiraProject = ref('')
 const jiraIssues = ref<Record<string, string>>({})
+// Signal groups and explicit write confirmation for workflows with Signal steps.
+const signalGroups = ref<Record<string, string>>({})
+const signalAllowWrites = ref(false)
 const loading = ref(true)
 const loadError = ref('')
 const sending = ref(false)
@@ -39,6 +53,13 @@ const readsPullRequests = computed(() => runSteps.value.some((step) => isGitHubS
 const needsRepo = computed(
   () => runSteps.value.some((step) => isGitHubStep(step) && !step.repo),
 )
+const signalSteps = computed(() => runSteps.value.filter(isSignalStep))
+const requiredSignalGroupSteps = computed(() => signalSteps.value.filter(asksForSignalGroup))
+
+watch(workflowId, () => {
+  signalGroups.value = {}
+  signalAllowWrites.value = false
+})
 
 onMounted(async () => {
   try {
@@ -59,13 +80,31 @@ async function send(content: string) {
   sendError.value = ''
   try {
     if (workflow.value) {
+      const missingSignalStep = requiredSignalGroupSteps.value.find((step) => !signalGroups.value[step.id])
+      if (missingSignalStep) {
+        sendError.value = `Select a Signal group for step "${missingSignalStep.id}" before starting this workflow.`
+        return
+      }
       // The message becomes the workflow's brief.
       const numbers: Record<string, number> = {}
       for (const [step, n] of Object.entries(pullRequests.value)) if (n) numbers[step] = n
-      const { id } = await api.startRun(workflow.value.id, { brief: content }, workspace.value, {
-        repo: needsRepo.value ? githubRepo.value : undefined,
-        pullRequests: numbers,
-      }, { project: jiraProject.value, issues: jiraIssues.value })
+      const signalPayload: SignalRunInputs | undefined = signalSteps.value.length
+        ? {
+            signalGroups: Object.keys(signalGroups.value).length ? signalGroups.value : undefined,
+            signalAllowWrites: signalAllowWrites.value,
+          }
+        : undefined
+      const { id } = await api.startRun(
+        workflow.value.id,
+        { brief: content },
+        workspace.value,
+        {
+          repo: needsRepo.value ? githubRepo.value : undefined,
+          pullRequests: numbers,
+        },
+        { project: jiraProject.value, issues: jiraIssues.value },
+        signalPayload,
+      )
       await router.push({ name: 'run', params: { id } })
     } else {
       const { id } = await api.createChat(provider.value, content)
@@ -116,6 +155,14 @@ async function send(content: string) {
           :disabled="sending"
           class="workspace-row"
         />
+        <SignalFields
+          v-if="workflow && signalSteps.length"
+          v-model:groups="signalGroups"
+          v-model:allow-writes="signalAllowWrites"
+          :steps="runSteps"
+          :disabled="sending"
+          class="workspace-row"
+        />
         <ChatComposer
           ref="composer"
           v-model="message"
@@ -152,7 +199,9 @@ async function send(content: string) {
               <span class="step-index">{{ index + 1 }}</span>
               <ProviderIcon :provider="step.uses ? 'workflow' : step.provider" size="sm" />
               <span class="step-name">{{ step.id }}</span>
-              <span class="muted">· {{ step.uses ? `runs ${step.uses}` : step.provider }}</span>
+              <span class="muted">
+                · {{ step.uses ? `runs ${step.uses}` : isSignalStep(step) ? `signal ${signalActionLabel(step)}` : step.provider }}
+              </span>
             </li>
             <li v-if="index < workflow.steps.length - 1" class="step-sep" aria-hidden="true">→</li>
           </template>

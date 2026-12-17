@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, errorMessage, isGitHubStep, isJiraStep, type Workflow } from '@/api/client'
+import { api, errorMessage, isGitHubStep, isJiraStep, isSignalStep, type Workflow } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 
 const workflows = ref<Workflow[]>([])
@@ -11,7 +11,7 @@ const agentSteps = computed(() => {
   const rows: { workflow: string; stepId: string; provider: string; model?: string; effort?: string; timeout?: string }[] = []
   for (const wf of workflows.value) {
     for (const step of wf.steps) {
-      if (step.uses || isGitHubStep(step) || isJiraStep(step)) continue
+      if (step.uses || isGitHubStep(step) || isJiraStep(step) || isSignalStep(step)) continue
       rows.push({
         workflow: wf.id,
         stepId: step.id,

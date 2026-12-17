@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { githubActionLabel, isGitHubStep, isJiraStep, jiraActionLabel, type Attempt, type RunState, type Step, type StepEstimate } from '@/api/client'
+import {
+  githubActionLabel,
+  isGitHubStep,
+  isJiraStep,
+  isSignalStep,
+  jiraActionLabel,
+  signalActionLabel,
+  type Attempt,
+  type RunState,
+  type Step,
+  type StepEstimate,
+} from '@/api/client'
 import { listNames, parallelGroups } from '@/lib/parallel'
 import ProviderIcon from './ProviderIcon.vue'
 import RichMessage from './RichMessage.vue'
@@ -406,6 +417,9 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
             <template v-else-if="isJiraStep(step)">
               <span class="provider-pill" :data-testid="`step-action-${step.id}`">{{ jiraActionLabel(step) }}</span>
               <code v-if="jiraTarget(step)" class="provider-pill" :data-testid="`step-target-${step.id}`">{{ jiraTarget(step) }}</code>
+            </template>
+            <template v-else-if="isSignalStep(step)">
+              <span class="provider-pill" :data-testid="`step-action-${step.id}`">{{ signalActionLabel(step) }}</span>
             </template>
             <span v-if="step.timeout" class="timeout-pill">timeout {{ step.timeout }}</span>
           </div>
