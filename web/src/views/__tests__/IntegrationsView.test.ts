@@ -210,7 +210,42 @@ describe('IntegrationsView Signal card', () => {
     resolveLive({ timestamp: 1781600000000, target: 'ZGVmZw==', dryRun: false })
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="signal-test-live"]').text()).toContain('Test message accepted by daemon')
+    const liveBanner = wrapper.get('[data-testid="signal-test-live"]')
+    expect(liveBanner.text()).toContain('Test message accepted by daemon')
+    expect(liveBanner.text()).toContain('does not guarantee receipt by every group member')
+  })
+
+  it('distinguishes definite delivery failure (502) and unavailable (503) test errors cleanly', async () => {
+    vi.spyOn(api, 'integrations').mockResolvedValueOnce(sampleIntegrations)
+    vi.spyOn(api, 'signalStatus').mockResolvedValueOnce({
+      configured: true,
+      reachable: true,
+      account: '+••••4567',
+      liveWritesEnabled: true,
+    })
+    vi.spyOn(api, 'signalGroups').mockResolvedValueOnce(sampleGroups)
+    vi.spyOn(api, 'signalTest')
+      .mockRejectedValueOnce(new ApiError(502, 'Daemon rejected group send'))
+      .mockRejectedValueOnce(new ApiError(503, 'Signal daemon unavailable'))
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="signal-group-select"]').setValue('YWJj+123/==')
+    await wrapper.get('[data-testid="signal-send-test"]').trigger('click')
+    await flushPromises()
+
+    const failAlert = wrapper.get('[data-testid="signal-send-error"]')
+    expect(failAlert.attributes('role')).toBe('alert')
+    expect(failAlert.text()).toContain('Delivery failed.')
+    expect(failAlert.text()).toContain('Daemon rejected group send')
+
+    await wrapper.get('[data-testid="signal-send-test"]').trigger('click')
+    await flushPromises()
+
+    const unavailAlert = wrapper.get('[data-testid="signal-send-error"]')
+    expect(unavailAlert.text()).toContain('Signal unavailable.')
+    expect(unavailAlert.text()).toContain('Signal daemon unavailable')
   })
 
   it('warns on unknown delivery outcome (504 timeout) about potential duplicate delivery', async () => {

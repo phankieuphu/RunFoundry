@@ -87,7 +87,10 @@ describe('SignalFields', () => {
     expect(wrapper.find('[data-testid="signal-group-error-notify"]').exists()).toBe(false)
 
     // Confirm live writes, then switch destination -> confirmation resets to false
-    await wrapper.get('[data-testid="signal-allow-writes"]').setValue(true)
+    const allowCheckbox = wrapper.get('[data-testid="signal-allow-writes"]')
+    expect(allowCheckbox.attributes('aria-describedby')).toBe('signal-write-mode-hint')
+    expect(wrapper.get('#signal-write-mode-hint').attributes('aria-live')).toBe('polite')
+    await allowCheckbox.setValue(true)
     await flushPromises()
     expect(allowWritesModel.value).toBe(true)
 

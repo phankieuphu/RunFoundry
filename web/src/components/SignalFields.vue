@@ -295,16 +295,17 @@ function isMissingRequired(stepId: string): boolean {
             v-model="allowLiveSend"
             type="checkbox"
             :disabled="disabled || !canAllowLiveWrites"
+            aria-describedby="signal-write-mode-hint"
             data-testid="signal-allow-writes"
           />
           <span>Allow live Signal notifications for this run</span>
         </label>
-        <p aria-live="polite" class="confirm-hint" data-testid="signal-write-mode-hint">
+        <p id="signal-write-mode-hint" aria-live="polite" class="confirm-hint" data-testid="signal-write-mode-hint">
           <template v-if="signalStatus && !signalStatus.liveWritesEnabled">
             Live writes are disabled by the server. Signal steps will run as previews and send no messages.
           </template>
           <template v-else-if="allowLiveSend">
-            Live delivery enabled. Signal steps will send real notifications through signal-cli.
+            Live delivery enabled. Signal steps will submit notifications through signal-cli.
           </template>
           <template v-else>
             Preview only. Leave unchecked to simulate Signal steps without sending messages.

@@ -7,6 +7,7 @@ import {
   isSignalStep,
   jiraActionLabel,
   signalActionLabel,
+  signalDeliveryOutcome,
   type Attempt,
   type RunState,
   type Step,
@@ -342,6 +343,14 @@ function formatLogTime(value: string): string {
   })
 }
 
+function formatDeliveryTime(ms: number): string {
+  try {
+    return new Date(ms).toLocaleString()
+  } catch {
+    return String(ms)
+  }
+}
+
 function toggleStepLogs(key: string) {
   openLogs.value[key] = !openLogs.value[key]
 }
@@ -452,6 +461,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               type="button"
               class="step-action-btn"
               title="Ask the provider to finish this step's partial output instead of starting it over"
+              :aria-busy="acting"
               :disabled="acting"
               :data-testid="`step-continue-${step.id}`"
               @click="emit('continue', step.id)"
@@ -469,6 +479,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               :title="stepState(index) === 'succeeded'
                 ? 'Run this step again from scratch, then every step after it that needs it (their results are replaced)'
                 : 'Run this step again from scratch, then the steps that need it. Other failed steps stay as they are.'"
+              :aria-busy="acting"
               :disabled="acting"
               :data-testid="`step-retry-${step.id}`"
               @click="emit('retry', step.id)"
@@ -528,6 +539,7 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               :estimates="estimates"
               :data-testid="`workflow-steps-${step.id}`"
               :retryable="retryable"
+              :running="running"
               :stale="stale"
               @continue="(id) => emit('continue', id)"
               @retry="(id) => emit('retry', id)"
@@ -664,15 +676,28 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
                 <span class="result-collapsed-cta">Show</span>
               </button>
             </template>
+            <template v-for="delivery in [signalDeliveryOutcome(step, attempt)]" :key="`sig-${n}`">
+              <p
+                v-if="delivery && delivery.state !== 'unknown'"
+                :role="delivery.state === 'failed' || delivery.state === 'unavailable' ? 'alert' : 'status'"
+                :class="['signal-delivery-note', delivery.state]"
+                :data-delivery-state="delivery.state"
+                :data-testid="`step-signal-status-${step.id}`"
+              >
+                <strong>{{ delivery.label }}.</strong> {{ delivery.detail }}
+                <span v-if="delivery.timestamp"> Timestamp: {{ formatDeliveryTime(delivery.timestamp) }}.</span>
+              </p>
+            </template>
             <pre v-if="attempt.error" class="error-pre" data-testid="step-error">{{ attempt.error }}</pre>
             <p
               v-if="attempt.deliveryUnknown"
               class="delivery-unknown"
               role="alert"
+              data-delivery-state="unknown"
               :data-testid="`step-delivery-unknown-${step.id}`"
             >
-              Delivery not confirmed: this Signal message may already have been sent. Check the group before retrying;
-              a retry asks you to confirm and could deliver it twice.
+              <strong>Delivery not confirmed:</strong> this Signal message may already have been sent. Check the group before retrying;
+              a retry asks you to confirm and could send a duplicate message.
             </p>
           </section>
         </div>
@@ -1124,13 +1149,41 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   color: var(--app-accent);
   font-weight: 500;
 }
+.signal-delivery-note {
+  margin: 0.5rem 0 0;
+  padding: 0.55rem 0.85rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--app-border);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+.signal-delivery-note.preview {
+  border-color: color-mix(in srgb, var(--app-info) 40%, var(--app-border));
+  background: var(--app-info-bg);
+  color: var(--app-info);
+}
+.signal-delivery-note.accepted {
+  border-color: color-mix(in srgb, var(--app-success) 40%, var(--app-border));
+  background: var(--app-success-bg);
+  color: var(--app-success);
+}
+.signal-delivery-note.failed,
+.signal-delivery-note.unavailable {
+  border-color: color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  border-left: 3px solid var(--app-danger);
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
+}
 .delivery-unknown {
   margin: 0.5rem 0 0;
   padding: 0.6rem 0.95rem;
   border-radius: 0.5rem;
-  border: 1px solid color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  border: 1px solid color-mix(in srgb, var(--app-warning) 50%, var(--app-border));
+  border-left: 3px solid var(--app-warning);
+  background: var(--app-warning-bg);
+  color: var(--app-warning);
   font-size: 0.82rem;
-  font-weight: 600;
+  line-height: 1.5;
 }
 .error-pre {
   margin: 0.5rem 0 0;

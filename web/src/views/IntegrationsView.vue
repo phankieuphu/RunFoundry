@@ -28,6 +28,7 @@ const signalError = ref('')
 const groupsError = ref('')
 const sendError = ref('')
 const sendOutcomeUnknown = ref(false)
+const sendErrorUnavailable = ref(false)
 
 const otherIntegrations = computed(() => integrations.value.filter((item) => item.id !== 'signal'))
 const signalConnected = computed(() => Boolean(signalStatus.value?.configured && signalStatus.value?.reachable))
@@ -102,6 +103,7 @@ async function refreshSignal() {
       testResult.value = null
       sendError.value = ''
       sendOutcomeUnknown.value = false
+      sendErrorUnavailable.value = false
     }
   } catch (e) {
     signalError.value = errorMessage(e)
@@ -124,6 +126,7 @@ async function sendTestMessage() {
   testResult.value = null
   sendError.value = ''
   sendOutcomeUnknown.value = false
+  sendErrorUnavailable.value = false
   try {
     const allowWrites = Boolean(allowLiveSend.value && signalStatus.value?.liveWritesEnabled)
     testResult.value = await api.signalTest({
@@ -134,6 +137,7 @@ async function sendTestMessage() {
     const msg = errorMessage(e)
     sendError.value = msg
     sendOutcomeUnknown.value = isUnknownDeliveryError(e, msg)
+    sendErrorUnavailable.value = !sendOutcomeUnknown.value && e instanceof ApiError && e.status === 503
   } finally {
     sendingTest.value = false
   }
@@ -145,6 +149,7 @@ watch(selectedGroupId, () => {
   testResult.value = null
   sendError.value = ''
   sendOutcomeUnknown.value = false
+  sendErrorUnavailable.value = false
 })
 
 onMounted(refreshAll)
@@ -167,7 +172,7 @@ onMounted(refreshAll)
     </header>
 
     <div v-if="error" role="alert" class="rf-alert">{{ error }}</div>
-    <p v-if="loading && otherIntegrations.length === 0 && !error" aria-busy="true" class="muted">
+    <p v-if="loading && otherIntegrations.length === 0 && !error" aria-busy="true" aria-live="polite" class="muted">
       Checking integrations…
     </p>
 
@@ -379,11 +384,17 @@ onMounted(refreshAll)
                   v-model="allowLiveSend"
                   type="checkbox"
                   :disabled="!signalStatus?.liveWritesEnabled || sendingTest || loadingGroups || loadingStatus"
+                  :aria-describedby="!signalStatus?.liveWritesEnabled ? 'signal-live-disabled-hint' : 'signal-mode-hint'"
                   data-testid="signal-allow-live"
                 />
                 <span>Allow live test message</span>
               </label>
-              <small v-if="!signalStatus?.liveWritesEnabled" class="signal-hint" data-testid="signal-live-disabled-hint">
+              <small
+                v-if="!signalStatus?.liveWritesEnabled"
+                id="signal-live-disabled-hint"
+                class="signal-hint"
+                data-testid="signal-live-disabled-hint"
+              >
                 Live writes are disabled by the server. Test messages run as previews only.
               </small>
             </div>
@@ -422,16 +433,18 @@ onMounted(refreshAll)
               <div v-else-if="testResult && !testResult.dryRun" class="signal-result live" data-testid="signal-test-live">
                 <strong>Test message accepted by daemon.</strong>
                 <span v-if="testResult.timestamp"> Timestamp: {{ formatTimestamp(testResult.timestamp) }}.</span>
+                <span> Daemon acceptance does not guarantee receipt by every group member.</span>
               </div>
 
               <p
                 v-else-if="!sendError"
+                id="signal-mode-hint"
                 :class="['signal-note', { warn: allowLiveSend && signalStatus?.liveWritesEnabled }]"
                 data-testid="signal-mode-hint"
               >
                 {{
                   allowLiveSend && signalStatus?.liveWritesEnabled
-                    ? 'Live send enabled. A predefined test message will be delivered to the selected group.'
+                    ? 'Live send enabled. A predefined test message will be submitted to the Signal daemon for the selected group.'
                     : 'Preview only. No message will be sent.'
                 }}
               </p>
@@ -447,7 +460,7 @@ onMounted(refreshAll)
               message.
             </div>
             <div v-else-if="sendError" role="alert" class="signal-alert" data-testid="signal-send-error">
-              {{ sendError }}
+              <strong>{{ sendErrorUnavailable ? 'Signal unavailable.' : 'Delivery failed.' }}</strong> {{ sendError }}
             </div>
           </div>
         </div>
@@ -476,6 +489,7 @@ onMounted(refreshAll)
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 1rem;
   margin-bottom: 1.25rem;
 }
@@ -637,6 +651,8 @@ onMounted(refreshAll)
 }
 .signal-field select {
   margin: 0;
+  width: 100%;
+  max-width: 100%;
   padding: 0.4rem 0.6rem;
   font-size: 0.84rem;
   height: auto;
