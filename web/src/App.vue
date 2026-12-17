@@ -192,6 +192,13 @@ const groupedChats = computed(() => {
           </svg>
           Providers
         </RouterLink>
+        <RouterLink to="/setup" class="side-item" active-class="active" data-testid="nav-agent-setup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 17l6-6-6-6" />
+            <path d="M12 19h8" />
+          </svg>
+          Agent Setup
+        </RouterLink>
         <RouterLink to="/integrations" class="side-item" active-class="active" data-testid="nav-integrations">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />

@@ -21,6 +21,7 @@ export const router = createRouter({
     { path: '/library', name: 'library', component: () => import('./views/LibraryView.vue') },
     { path: '/agents', name: 'agents', component: () => import('./views/AgentsView.vue') },
     { path: '/providers', name: 'providers', component: () => import('./views/ProvidersView.vue') },
+    { path: '/setup', name: 'agent-setup', component: () => import('./views/AgentSetupView.vue') },
     { path: '/integrations', name: 'integrations', component: () => import('./views/IntegrationsView.vue') },
     { path: '/artifacts', name: 'artifacts', component: () => import('./views/ArtifactsView.vue') },
     { path: '/:pathMatch(.*)*', name: 'not-found', component: () => import('./views/NotFoundView.vue') },

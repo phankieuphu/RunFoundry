@@ -51,6 +51,12 @@ type Run struct {
 	// JiraIssues maps Jira step IDs to the issue key given when the run
 	// started, for steps without an issue of their own.
 	JiraIssues map[string]string
+	// GitHubAccount is the gh login the run's GitHub steps and agents use;
+	// empty uses gh's active account.
+	GitHubAccount string
+	// Profiles maps a provider to the profile its steps run as, for steps
+	// without a profile of their own.
+	Profiles map[string]string
 	// SignalGroups maps Signal step IDs to the base64 group ID chosen when
 	// the run started, for steps without a group or recipient of their own.
 	SignalGroups map[string]string
@@ -79,6 +85,12 @@ type Attempt struct {
 	// SessionID is the CLI session the attempt ran in, when the provider
 	// keeps sessions (Claude). Continue resumes it.
 	SessionID string
+	// Instruction is the change the user asked for when this attempt revised
+	// the step's previous output; empty for an ordinary attempt.
+	Instruction string
+	// Profile is the provider profile the attempt ran as; Continue and
+	// Revise resume its session under the same profile.
+	Profile string
 	// DeliveryUnknown is true for a Signal send that failed in a way that
 	// may have delivered the message, so it is not repeated without the
 	// user retrying that step on purpose.

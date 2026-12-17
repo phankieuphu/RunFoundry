@@ -18,6 +18,10 @@ type Run struct {
 	// (by Jira step ID) given when the run started.
 	JiraProject string            `json:",omitempty"`
 	JiraIssues  map[string]string `json:",omitempty"`
+	// GitHubAccount is the gh login the run uses; Profiles maps providers to
+	// the profile the run uses for them. Both are omitted when unset.
+	GitHubAccount string            `json:",omitempty"`
+	Profiles      map[string]string `json:",omitempty"`
 	// SignalGroups maps Signal step IDs to the base64 group IDs chosen when
 	// the run started, and SignalAllowWrites is whether the user confirmed
 	// live sends. The confirmation alone never sends: the app must run live.
@@ -51,6 +55,10 @@ type Step struct {
 	Scripts  []string `json:",omitempty"`
 	When     string   `json:",omitempty"`
 	Approval bool     `json:",omitempty"`
+	// Check, Profile and GitHubAccount are omitted when unset.
+	Check         string `json:",omitempty"`
+	Profile       string `json:",omitempty"`
+	GitHubAccount string `json:",omitempty"`
 	// The GitHub fields are omitted for agent steps. They must stay in the
 	// order of entity.Step, which the repository converts directly.
 	Action string   `json:",omitempty"`
@@ -95,6 +103,10 @@ type Attempt struct {
 	FinishedAt time.Time  `json:",omitempty"`
 	Logs       []LogEntry `json:",omitempty"`
 	SessionID  string     `json:",omitempty"`
+	// Instruction is the user's revision request for this attempt.
+	Instruction string `json:",omitempty"`
+	// Profile is the provider profile the attempt ran as.
+	Profile string `json:",omitempty"`
 	// DeliveryUnknown marks a Signal send that may have been delivered.
 	DeliveryUnknown bool `json:",omitempty"`
 }

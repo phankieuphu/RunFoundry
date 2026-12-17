@@ -102,6 +102,18 @@ type Step struct {
 	When string `yaml:"when,omitempty"`
 	// Approval pauses execution for human approval before running this step.
 	Approval bool `yaml:"approval,omitempty"`
+	// Check is a shell command, such as "make test", that decides in code
+	// whether an agent step has work to do. It runs in the run's folder
+	// before the agent: when it passes, the step succeeds without calling the
+	// AI; when it fails, its output goes into the prompt. It runs again after
+	// the agent, and the step fails while it still fails.
+	Check string `yaml:"check,omitempty"`
+	// Profile names the provider profile (account) an agent step runs as.
+	// Empty uses the run's profile for the provider, or none.
+	Profile string `yaml:"profile,omitempty"`
+	// GitHubAccount is the gh account (login) the step uses, overriding the
+	// run's. Agent steps get its token, so their gh and git push use it.
+	GitHubAccount string `yaml:"github_account,omitempty"`
 
 	// The fields below are for GitHub steps (Provider "github") only.
 

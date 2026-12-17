@@ -270,10 +270,11 @@ The UI is a Vue 3 single-page app in `web/`, built with Vite and TypeScript. It 
 | Workflows | `/workflows` | Workflow catalog with run history. **Add workflow**, edit, drag-and-drop step ordering, and AI drafting chat (see [The workflow editor](#the-workflow-editor)) |
 | New run | `/workflows/:id/run` | Run form: brief textarea **with Attach file / drag-and-drop support** (send attached file directly or insert into the brief editor), workspace folder, GitHub repo/PRs, and Jira project/issues |
 | Runs | `/runs` | Filterable list of all workflow runs with state badges and quick navigation |
-| Run | `/runs/:id` | Live step pipeline (parallel groups, nested workflows), attempts and logs, streaming output over SSE, time estimates; Pause / Resume / Cancel / Retry / Retry step / Continue / Download Markdown |
+| Run | `/runs/:id` | Live step pipeline (parallel groups, nested workflows), attempts and logs, streaming output over SSE, time estimates; Pause / Resume / Cancel / Retry / Retry step / Continue / Revise a step by chat / Download Markdown |
 | Chat | `/chats/:id` | Conversation with file attachment support; Enter sends, Stop cancels the reply in progress. Replies stream in over SSE |
 | Library | `/library` | Create and edit reusable **Skills** (Markdown instructions) and **Scripts** attached to agent steps |
 | Agents, Providers, Integrations, Artifacts | `/agents`, `/providers`, `/integrations`, `/artifacts` | Inspect agent step definitions, CLI provider health/versions, GitHub/Jira connection status, and downloadable run outputs |
+| Agent Setup | `/setup` | Install guides for Claude Code, Codex and Antigravity on macOS and Windows, with detection of the host OS and which CLIs are installed |
 
 How it is served and built:
 
@@ -306,11 +307,12 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
 | `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `version` added with versioned workflows |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
-| `GET` | `/api/github/owners` | The signed-in user and their organizations |
-| `GET` | `/api/github/repos?owner=&q=&page=` | Repositories of an owner, most recently updated first, filtered by `q`, 30 per page |
+| `GET` | `/api/github/accounts` | Every account `gh` is signed in to for github.com: `[{login, active}]` |
+| `GET` | `/api/github/owners?account=` | The signed-in user (or `account`) and their organizations |
+| `GET` | `/api/github/repos?owner=&q=&page=&account=` | Repositories of an owner, most recently updated first, filtered by `q`, 30 per page |
 | `GET` | `/api/github/pulls?repo=` | Open pull requests of `owner/repo`, for the number suggestions |
 | `GET` | `/api/jira/account` | The Jira user the credentials belong to, and the site; `503` when Jira is not connected |
 | `GET` | `/api/jira/projects` | Projects that user can see, sorted by key |
@@ -324,6 +326,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
 | `POST` | `/api/runs/{id}/retry` | Retry a failed or interrupted run → `204`. Steps that succeeded keep their output; every unfinished step runs again. `?step=<id>` retries only that step and the steps that need it; add `&resendSignal=true` to confirm resending a Signal step that sent, or may have sent, its message (otherwise `409`). `resendSignal` other than `true`/`false`, or without `step`, is a `400` |
 | `POST` | `/api/runs/{id}/continue` | Finish stopped steps → `204`: an agent step resumes its CLI session; a step without one continues from its partial output. `?step=<id>` continues one step; other unfinished steps start over |
+| `POST` | `/api/runs/{id}/revise` | Body `{"step": "<id>", "message": "<change>"}` → `204`: a succeeded agent step changes its output as the message asks (in its CLI session when it kept one, otherwise with its prompt, previous output and the message), then every step that needs it runs again. Allowed when the run succeeded, failed, was interrupted or is paused; `409` while it runs |
 | `POST` | `/api/runs/{id}/approve` | Continue a run waiting for approval (phase 5, *planned*) |
 | `GET` | `/api/runs/{id}/export` | Download the result as Markdown |
 | `GET` | `/api/chats` | Chats, most recently active first |
@@ -333,6 +336,9 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `POST` | `/api/chats/{id}/messages` | Send `{content}` → `202`; the reply is generated in the background, `409` while one is pending |
 | `POST` | `/api/chats/{id}/cancel` | Stop the reply in progress → `204` |
 | `GET` | `/api/providers` | Installed providers and sign-in status *(planned)* |
+| `GET` | `/api/profiles` | Provider profiles: `[{provider, name, configDir?, env?}]` |
+| `PUT` / `DELETE` | `/api/profiles/{provider}/{name}` | Create or replace (`{configDir?, env?}`), or remove a profile; the config folder is created |
+| `GET` | `/api/profiles/{provider}/{name}/status` | Whether the CLI is signed in under the profile, and the sign-in command: `{available, status?, error?, signIn?}` |
 
 ## Live updates (SSE)
 
@@ -490,11 +496,18 @@ steps:
 - GitHub and Jira writes are safe to retry: they reuse the issue, pull request or comment an earlier try created.
 - The **Retry** button on a failed run still works as before: it reruns the unfinished steps, with their automatic retries.
 - **Continue** on a stopped agent step resumes the step's own CLI session, with everything it already read, wrote and ran, in the same folder, instead of starting over: `claude --resume <id>`, `codex exec resume <id>`, `agy --conversation <id>`. Each CLI keeps its sessions for this (Claude in `~/.claude/projects/`, Codex in `~/.codex/sessions/`, Antigravity in `~/.gemini/antigravity-cli/conversations/`), and each step logs its session ID. A step without a session (an older run) continues from its partial output as before.
+- **Revise a step by chat.** Under a succeeded agent step, type what to change ("make it shorter", "add error handling") and press **Revise**. The step resumes its CLI session with your message (or, without a session, gets its prompt, its previous output and your message), and its reply replaces the step's output. Every step that needs it runs again on the new output. Each revision is a new attempt that shows your message above it, so the step's attempts read as a conversation. The run must not be running: wait for it to finish or pause it first. GitHub, Jira and Run workflow steps cannot be revised.
+- **`check`: decide in code whether a step has work to do.** An agent step can name a shell command, for example `check: make test`. The engine runs it in the run's folder (timeout: the step's, at most 15 minutes) before calling the agent. Exit 0 → the step succeeds at once with `RETRY_STATUS: NOT_NEEDED` and the check's output, and no CLI is started. Non-zero → the end of its output is added to the prompt, the agent runs, and the check runs again afterwards; if it still fails, the step fails (so `retries`, Retry and Continue apply) even when the agent claimed success. Revise and resumed sessions skip the check before the agent. A run without a folder skips the check.
 - **Steps that report a failure fail.** When an agent's reply starts with a status line such as `STATUS: BLOCKED` or `RETRY_STATUS: FAILED` (any `…STATUS:` in capitals followed by `BLOCKED` or `FAILED`, within its first 20 lines), the step fails with that reason instead of passing an empty result on, so automatic retries, Retry and Continue apply. Ask for such a line in prompts that can get stuck.
 - **Automatic retries of an agent step resume its session** rather than starting over, so a step that timed out after 55 minutes does not redo those 55 minutes.
 - **Agent work is never deleted.** With full access, even a CLI call without any workspace (a chat, a title) works in a kept folder under `~/ai-workflow-runner/scratch/`.
 - **Retry step** on a failed, canceled or interrupted step reruns only that step from scratch, then the steps that need it; other failed branches stay as they are, and steps that succeeded keep their output. On a step that succeeded, the button reads **Rerun from here** and reruns it together with every step after it that needs it, replacing their results. It shows when the step's own prerequisites have succeeded (`POST /api/runs/{id}/retry?step=<id>`). While parallel steps are still running, a failed step can already be retried: it starts over and joins them, instead of waiting for the run to stop.
-- In the editor: **Retries** next to the workflow ID, and **Model**, **Effort** and **Retries** under a step's *Advanced options*.
+- In the editor: **Retries** next to the workflow ID, and **Check command**, **Profile**, **GitHub account**, **Model**, **Effort** and **Retries** under a step's *Advanced options*.
+
+### Accounts: GitHub accounts and provider profiles
+
+- **GitHub.** `gh` can be signed in to several accounts (`gh auth login` once per account). The start form shows an **Accounts → GitHub** picker when there is more than one; the default is gh's active account. A step can set `github_account: <login>`. GitHub steps and the run folder's clone run as that account, and agent steps get its token as `GH_TOKEN` / `GITHUB_TOKEN`, so their `gh` calls and `git push` over HTTPS use it. gh's active account is never switched. Remotes that use SSH keep using your SSH keys.
+- **AI providers.** Under **Providers → Profiles**, add a profile per extra account: a name and a config folder (`CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME` for Codex), and optionally more environment variables. Sign the profile in once with the command the page shows, for example `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login` or `CODEX_HOME=~/.codex-work codex login`. A run can choose a profile per provider when it starts, and a step can set `profile: <name>`. Profiles are stored in `~/Library/Application Support/runfoundry/profiles.json`. Concurrency caps count each profile separately, and Continue/Revise resume a session under the profile it ran as. Antigravity has no documented config-folder setting, so its profiles can only set environment variables.
 
 ### Skills and scripts (Library)
 

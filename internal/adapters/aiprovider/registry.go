@@ -3,8 +3,12 @@ package aiprovider
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
+	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
 )
 
@@ -154,4 +158,60 @@ func (p Checked) GenerateStream(ctx context.Context, prompt string, onText func(
 		return "", fmt.Errorf("%s unavailable, run -check-providers for details: %w", p.ID, err)
 	}
 	return p.Provider.GenerateStream(ctx, prompt, onText)
+}
+
+// CheckProfile probes provider's CLI with profile's environment, so the UI
+// can tell whether that account is signed in.
+func CheckProfile(ctx context.Context, profile entity.ProviderProfile, live bool) ports.ProfileStatus {
+	status := ports.ProfileStatus{SignIn: SignInCommand(profile)}
+	if !live {
+		status.Available = true
+		status.Status = "Demo mode (sample responses)"
+		return status
+	}
+	cli, ok := CLIProviders(false)[profile.Provider]
+	if !ok {
+		status.Error = "provider not registered"
+		return status
+	}
+	checkCtx, cancel := context.WithTimeout(ports.WithEnv(ctx, profile.Environment()), 10*time.Second)
+	defer cancel()
+	version, detail, err := cli.Check(checkCtx)
+	status.Version, status.Status = version, detail
+	if err != nil {
+		status.Error = err.Error()
+	} else {
+		status.Available = true
+	}
+	return status
+}
+
+// SignInCommand is the terminal command that signs a provider's CLI in under
+// profile.
+func SignInCommand(profile entity.ProviderProfile) string {
+	env := profile.Environment()
+	keys := slices.Sorted(maps.Keys(env))
+	parts := make([]string, 0, len(keys)+3)
+	for _, key := range keys {
+		parts = append(parts, key+"="+shellQuote(env[key]))
+	}
+	switch profile.Provider {
+	case "claude":
+		parts = append(parts, "claude", "auth", "login")
+	case "codex":
+		parts = append(parts, "codex", "login")
+	case "antigravity":
+		parts = append(parts, "agy")
+	default:
+		return ""
+	}
+	return strings.Join(parts, " ")
+}
+
+// shellQuote quotes value for a POSIX shell when it needs it.
+func shellQuote(value string) string {
+	if value != "" && strings.Trim(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./~:@%+=,") == "" {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }

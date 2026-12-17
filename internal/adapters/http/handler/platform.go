@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
 
@@ -34,12 +35,51 @@ type artifactSummaryJSON struct {
 	DownloadURL string    `json:"downloadUrl"`
 }
 
+type agentSetupDetectJSON struct {
+	OS        string                 `json:"os"`
+	Arch      string                 `json:"arch"`
+	Platform  string                 `json:"platform"`
+	Live      bool                   `json:"live"`
+	CheckedAt time.Time              `json:"checkedAt"`
+	Providers []ports.ProviderStatus `json:"providers"`
+}
+
+func normalizePlatform(goos string) string {
+	switch goos {
+	case "darwin":
+		return "macos"
+	case "windows":
+		return "windows"
+	default:
+		return "linux"
+	}
+}
+
 func (h *handler) listProviders(w http.ResponseWriter, r *http.Request) {
 	if h.providerStatus != nil {
 		writeJSON(w, http.StatusOK, h.providerStatus(r.Context()))
 		return
 	}
 	writeJSON(w, http.StatusOK, aiprovider.CheckCatalog(r.Context(), h.live))
+}
+
+func (h *handler) detectAgentSetup(w http.ResponseWriter, r *http.Request) {
+	var providers []ports.ProviderStatus
+	if h.providerStatus != nil {
+		providers = h.providerStatus(r.Context())
+	} else {
+		// Always probe local CLIs so setup detection reports real host readiness
+		// even when the server is running in demo mode.
+		providers = aiprovider.CheckCatalog(r.Context(), true)
+	}
+	writeJSON(w, http.StatusOK, agentSetupDetectJSON{
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
+		Platform:  normalizePlatform(runtime.GOOS),
+		Live:      h.live,
+		CheckedAt: time.Now().UTC(),
+		Providers: providers,
+	})
 }
 
 func (h *handler) listIntegrations(w http.ResponseWriter, r *http.Request) {

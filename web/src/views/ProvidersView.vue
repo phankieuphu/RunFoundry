@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, errorMessage, type ProviderStatus } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import ProviderProfiles from '@/components/ProviderProfiles.vue'
 import { buildQuickInstallPrompt, buildSingleProviderPrompt } from '@/lib/installPrompt'
 
 const providers = ref<ProviderStatus[]>([])
@@ -66,7 +67,10 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
         <h1>Providers</h1>
         <p class="rf-sub">CLI sessions reuse your local authenticated login — no API keys required.</p>
       </div>
-      <button type="button" class="btn-secondary" :disabled="loading" @click="refresh">Check status</button>
+      <div class="head-actions">
+        <RouterLink to="/setup" class="btn-secondary link-btn" data-testid="providers-agent-setup-link">Agent setup</RouterLink>
+        <button type="button" class="btn-secondary" :disabled="loading" @click="refresh">Check status</button>
+      </div>
     </header>
 
     <section class="ai-install-card" aria-label="Quick install CLIs with AI" data-testid="ai-install-card">
@@ -179,6 +183,8 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
         </footer>
       </article>
     </div>
+
+    <ProviderProfiles />
   </div>
 </template>
 
@@ -366,6 +372,14 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
   background: var(--app-surface);
 }
 
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.link-btn {
+  text-decoration: none;
+}
 .provider-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

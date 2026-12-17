@@ -16,7 +16,9 @@ import {
   type EditableStep,
   type GitHubAction,
   type JiraAction,
+  type GitHubAccount,
   type LibraryItem,
+  type ProviderProfile,
   type Workflow,
   type WorkflowDraft,
 } from '@/api/client'
@@ -635,6 +637,19 @@ onMounted(async () => {
     // The library is optional; the editor works without it.
   }
 })
+
+// Provider profiles and gh accounts, suggested on steps. Both are optional.
+const profiles = ref<ProviderProfile[]>([])
+const githubAccounts = ref<GitHubAccount[]>([])
+onMounted(async () => {
+  const [profileList, accountList] = await Promise.allSettled([api.profiles(), api.githubAccounts()])
+  if (profileList.status === 'fulfilled') profiles.value = profileList.value
+  if (accountList.status === 'fulfilled') githubAccounts.value = accountList.value
+})
+
+function profileNames(provider: string): string[] {
+  return profiles.value.filter((profile) => profile.provider === provider).map((profile) => profile.name)
+}
 
 // Names listed on a step but missing from the library, so they can be seen and removed.
 function libraryChoices(items: LibraryItem[], chosen: string[] | undefined): LibraryItem[] {
@@ -1736,7 +1751,7 @@ function onSubmit() {
                   <path d="m9 18 6-6-6-6" />
                 </svg>
                 <span>Advanced options</span>
-                <span class="adv-hint">{{ isToolStep(currentStep) ? '(Timeout, Retries)' : '(Model, Effort, Skills, Scripts, Response structure, Timeout, Retries)' }}</span>
+                <span class="adv-hint">{{ isGitHubStep(currentStep) ? '(GitHub account, Timeout, Retries)' : isToolStep(currentStep) ? '(Timeout, Retries)' : '(Check, Profile, Model, Effort, Skills, Scripts, Response structure, Timeout, Retries)' }}</span>
               </span>
               <span class="adv-badges">
                 <span v-if="currentStep.timeout?.trim()" class="adv-badge mono">
@@ -1745,6 +1760,8 @@ function onSubmit() {
                 <span v-if="currentStep.responseStructure?.trim()" class="adv-badge">Structured</span>
                 <span v-if="currentStep.model?.trim()" class="adv-badge mono">{{ currentStep.model.trim() }}</span>
                 <span v-if="currentStep.effort" class="adv-badge">{{ currentStep.effort }}</span>
+                <span v-if="currentStep.check?.trim()" class="adv-badge">check</span>
+                <span v-if="currentStep.profile?.trim()" class="adv-badge mono">{{ currentStep.profile.trim() }}</span>
                 <span v-if="currentStep.skills?.length" class="adv-badge">{{ currentStep.skills.length }} skill{{ currentStep.skills.length > 1 ? 's' : '' }}</span>
                 <span v-if="currentStep.scripts?.length" class="adv-badge">{{ currentStep.scripts.length }} script{{ currentStep.scripts.length > 1 ? 's' : '' }}</span>
                 <span v-if="currentStep.retries !== undefined" class="adv-badge">retries {{ currentStep.retries }}</span>
@@ -1781,6 +1798,58 @@ function onSubmit() {
                     <option :value="undefined">default</option>
                     <option v-for="effort in EFFORTS" :key="effort" :value="effort">{{ effort }}</option>
                   </select>
+                </div>
+              </div>
+
+              <div v-if="!isToolStep(currentStep)" class="field">
+                <label for="wf-step-check">Check command <span class="opt">(optional, runs in the run's folder)</span></label>
+                <input
+                  id="wf-step-check"
+                  data-testid="workflow-step-check"
+                  v-model="currentStep.check"
+                  type="text"
+                  class="field-input mono"
+                  placeholder="make test"
+                  @input="dirty = true"
+                />
+                <p class="github-step-hint">
+                  Runs before the agent: if it exits 0 the step succeeds without calling the AI (RETRY_STATUS: NOT_NEEDED).
+                  If it fails, its output goes into the prompt, and it runs again after the agent.
+                </p>
+              </div>
+
+              <div v-if="!isToolStep(currentStep) || isGitHubStep(currentStep)" class="field model-row">
+                <div v-if="!isToolStep(currentStep)" class="model-col">
+                  <label for="wf-step-profile">Profile <span class="opt">(optional, the run's otherwise)</span></label>
+                  <input
+                    id="wf-step-profile"
+                    data-testid="workflow-step-profile"
+                    v-model="currentStep.profile"
+                    type="text"
+                    class="field-input mono"
+                    list="wf-step-profile-options"
+                    placeholder="default account"
+                    @input="dirty = true"
+                  />
+                  <datalist id="wf-step-profile-options">
+                    <option v-for="name in profileNames(currentStep.provider)" :key="name" :value="name" />
+                  </datalist>
+                </div>
+                <div class="model-col">
+                  <label for="wf-step-github-account">GitHub account <span class="opt">(optional, the run's otherwise)</span></label>
+                  <input
+                    id="wf-step-github-account"
+                    data-testid="workflow-step-github-account"
+                    v-model="currentStep.githubAccount"
+                    type="text"
+                    class="field-input mono"
+                    list="wf-step-github-account-options"
+                    placeholder="run's account"
+                    @input="dirty = true"
+                  />
+                  <datalist id="wf-step-github-account-options">
+                    <option v-for="account in githubAccounts" :key="account.login" :value="account.login" />
+                  </datalist>
                 </div>
               </div>
 

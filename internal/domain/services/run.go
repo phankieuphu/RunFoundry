@@ -1,12 +1,14 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,10 +70,14 @@ type RunService struct {
 	signalAttachments string
 	// workflows finds the workflows Run workflow steps run; nil rejects them.
 	workflows entity.WorkflowLookup
-	mu        sync.Mutex
-	active    string
-	cancel    context.CancelFunc
-	done      chan struct{}
+	// commands runs step checks; nil skips them and always calls the agent.
+	commands ports.Commands
+	// profiles holds the provider profiles steps run as; nil rejects them.
+	profiles ports.Profiles
+	mu       sync.Mutex
+	active   string
+	cancel   context.CancelFunc
+	done     chan struct{}
 	// retryNow asks the active run to retry one of its failed steps while
 	// its other steps keep running.
 	retryNow chan retryRequest
@@ -93,8 +99,17 @@ func WithGitHub(github ports.GitHub) RunOption {
 	return func(s *RunService) { s.github = github }
 }
 
-// WithMaxParallel limits how many steps of a run call providers at the same
-// time. Values below 1 keep the default.
+// WithCommands lets agent steps run their check command before and after
+// the agent.
+func WithCommands(commands ports.Commands) RunOption {
+	return func(s *RunService) { s.commands = commands }
+}
+
+// WithProfiles lets steps and runs choose provider profiles (accounts).
+func WithProfiles(profiles ports.Profiles) RunOption {
+	return func(s *RunService) { s.profiles = profiles }
+}
+
 // WithRunFolders gives every run started without a workspace a kept folder
 // under dir, cloned from the run's GitHub repository when it has one.
 func WithRunFolders(dir string) RunOption {
@@ -106,6 +121,8 @@ func WithTitler(titler TitleFunc) RunOption {
 	return func(s *RunService) { s.titler = titler }
 }
 
+// WithMaxParallel limits how many steps of a run call providers at the same
+// time. Values below 1 keep the default.
 func WithMaxParallel(n int) RunOption {
 	return func(s *RunService) {
 		if n >= 1 {
@@ -272,6 +289,9 @@ func checkPlaceholders(id, template string, ancestors map[string]bool) error {
 
 // validateKind checks the fields that depend on what the step does.
 func (s *RunService) validateKind(step entity.Step, expanded bool) error {
+	if err := validateStepExtras(step); err != nil {
+		return err
+	}
 	if step.Uses != "" {
 		return validateUses(step, expanded)
 	}
@@ -300,6 +320,40 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	}
 	if step.Project != "" || step.Issue != "" || step.IssueType != "" {
 		return fmt.Errorf("step %q: project, issue and issue_type are only for provider %q", step.ID, entity.ProviderJira)
+	}
+	return nil
+}
+
+// maxCheckBytes bounds a step's check command.
+const maxCheckBytes = 4 << 10
+
+// validateStepExtras checks check, profile and github_account: check and
+// profile are only for agent steps, github_account for agent and GitHub steps.
+func validateStepExtras(step entity.Step) error {
+	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
+	if step.Check != "" {
+		if !agent {
+			return fmt.Errorf("step %q: check is only for agent steps", step.ID)
+		}
+		if strings.TrimSpace(step.Check) == "" || len(step.Check) > maxCheckBytes || strings.ContainsRune(step.Check, 0) {
+			return fmt.Errorf("step %q: check must be a shell command of at most 4 KiB", step.ID)
+		}
+	}
+	if step.Profile != "" {
+		if !agent {
+			return fmt.Errorf("step %q: profile is only for agent steps", step.ID)
+		}
+		if !entity.ValidProfileName(step.Profile) {
+			return fmt.Errorf("step %q has an invalid profile name %q", step.ID, step.Profile)
+		}
+	}
+	if step.GitHubAccount != "" {
+		if !agent && !step.IsGitHub() {
+			return fmt.Errorf("step %q: github_account is only for agent and GitHub steps", step.ID)
+		}
+		if !entity.ValidGitHubOwner(step.GitHubAccount) {
+			return fmt.Errorf("step %q has an invalid github_account %q", step.ID, step.GitHubAccount)
+		}
 	}
 	return nil
 }
@@ -386,6 +440,14 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	if err != nil {
 		return "", err
 	}
+	account := strings.TrimSpace(input.GitHubAccount)
+	if account != "" && !entity.ValidGitHubOwner(account) {
+		return "", fmt.Errorf("%w: %q is not a GitHub login", entity.ErrInvalid, account)
+	}
+	profiles, err := s.profileInputs(def, input.Profiles)
+	if err != nil {
+		return "", err
+	}
 	signalGroups, err := s.signalInputs(def, input.SignalGroups)
 	if err != nil {
 		return "", err
@@ -395,7 +457,7 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		return "", err
 	}
 	if workspace == "" && s.runFolders != "" && hasAgentSteps(def) {
-		if workspace, err = s.makeRunFolder(hex.EncodeToString(id[:]), repo); err != nil {
+		if workspace, err = s.makeRunFolder(hex.EncodeToString(id[:]), repo, account); err != nil {
 			return "", err
 		}
 	}
@@ -404,16 +466,58 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	run := entity.Run{
 		ID: hex.EncodeToString(id[:]), Title: entity.ChatTitle(brief), Definition: def, Brief: brief, Workspace: workspace,
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
+		GitHubAccount: account, Profiles: profiles,
 		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	if err := s.launch(run, nil, nil, nil); err != nil {
+	if err := s.launch(run, nil, nil, nil, nil); err != nil {
 		return "", err
 	}
 	if s.titler != nil {
 		go s.nameRun(run.ID, brief)
 	}
 	return run.ID, nil
+}
+
+// profileInputs checks the run's profile for each provider and the profiles
+// steps name: each must exist for the step's provider.
+func (s *RunService) profileInputs(def entity.Definition, chosen map[string]string) (map[string]string, error) {
+	profiles := make(map[string]string)
+	for provider, name := range chosen {
+		if name = strings.TrimSpace(name); name != "" {
+			profiles[provider] = name
+		}
+	}
+	type want struct{ provider, name, step string }
+	var wanted []want
+	for provider, name := range profiles {
+		if s.runner.providers[provider] == nil {
+			return nil, fmt.Errorf("%w: unknown provider %q for a profile", entity.ErrInvalid, provider)
+		}
+		wanted = append(wanted, want{provider, name, ""})
+	}
+	for _, step := range def.Steps {
+		if step.Profile != "" {
+			wanted = append(wanted, want{step.Provider, step.Profile, step.ID})
+		}
+	}
+	for _, w := range wanted {
+		if s.profiles == nil {
+			return nil, fmt.Errorf("%w: provider profiles are not available", entity.ErrInvalid)
+		}
+		if _, err := s.profiles.Get(w.provider, w.name); err != nil {
+			where := "the run"
+			if w.step != "" {
+				where = fmt.Sprintf("step %q", w.step)
+			}
+			return nil, fmt.Errorf("%w: %s uses %s profile %q, which does not exist. Add it under Providers",
+				entity.ErrInvalid, where, w.provider, w.name)
+		}
+	}
+	if len(profiles) == 0 {
+		return nil, nil
+	}
+	return profiles, nil
 }
 
 // hasAgentSteps reports whether def calls an AI, which is what needs a folder.
@@ -425,7 +529,7 @@ func hasAgentSteps(def entity.Definition) bool {
 
 // makeRunFolder creates the kept folder of run id: a clone of repo when the
 // run has one, so agents can commit and push, otherwise an empty folder.
-func (s *RunService) makeRunFolder(id, repo string) (string, error) {
+func (s *RunService) makeRunFolder(id, repo, account string) (string, error) {
 	dir := filepath.Join(s.runFolders, id)
 	if err := os.MkdirAll(s.runFolders, 0o755); err != nil {
 		return "", fmt.Errorf("create run folder: %w", err)
@@ -433,7 +537,7 @@ func (s *RunService) makeRunFolder(id, repo string) (string, error) {
 	if repo != "" && s.github != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		if err := s.github.Clone(ctx, repo, dir); err != nil {
+		if err := s.github.Clone(ports.WithGitHubAccount(ctx, account), repo, dir); err != nil {
 			os.RemoveAll(dir)
 			return "", fmt.Errorf("clone %s into a run folder: %w; choose a workspace folder instead", repo, err)
 		}
@@ -542,7 +646,7 @@ func (s *RunService) Retry(id string) error {
 	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
 		return err
 	}
-	return s.launch(run, nil, nil, sentSignals(run, -1))
+	return s.launch(run, nil, nil, nil, sentSignals(run, -1))
 }
 
 func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
@@ -594,7 +698,48 @@ func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
 		return err
 	}
-	return s.launch(run, nil, only, sentSignals(run, index))
+	return s.launch(run, nil, only, nil, sentSignals(run, index))
+}
+
+// Revise runs succeeded agent step again with the user's message, so the
+// step changes its output instead of starting over, then reruns every step
+// that needs it.
+func (s *RunService) Revise(id, step, message string) error {
+	message = strings.TrimSpace(message)
+	if message == "" || len(message) > entity.MaxPromptBytes {
+		return fmt.Errorf("%w: write what to change, at most 1 MiB", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if run.State != entity.Succeeded && !resumable(run.State) {
+		return fmt.Errorf("%w: wait for the run to finish, or pause it, before revising a step", entity.ErrState)
+	}
+	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
+	if index < 0 {
+		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
+	}
+	target := run.Definition.Steps[index]
+	if target.Uses != "" || target.IsGitHub() || target.IsJira() || target.IsSignal() {
+		return fmt.Errorf("%w: only agent steps can be revised", entity.ErrInvalid)
+	}
+	output, done := run.Outputs()[step]
+	if !done {
+		return fmt.Errorf("%w: step %q has no up-to-date result to revise; retry it instead", entity.ErrState, step)
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	// Signal steps after it that already sent keep their result; ones that
+	// may have sent stop the revision, as for Retry step.
+	only := downstream(run.Definition, index)
+	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
+		return err
+	}
+	return s.launch(run, nil, only, map[int]revision{index: {instruction: message, output: output}}, sentSignals(run, index))
 }
 
 // downstream returns step index and every step that needs it, directly or
@@ -651,22 +796,24 @@ func (s *RunService) Continue(id, step string) error {
 	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
 		return err
 	}
-	return s.launch(run, partials, nil, sentSignals(run, -1))
+	return s.launch(run, partials, nil, nil, sentSignals(run, -1))
 }
 
 // launch starts executing run. resume maps step indexes to partial output
 // that the provider is asked to continue instead of starting over.
 // launch executes run's unfinished steps. only, when not nil, limits which
-// steps may start. sent holds the Signal steps that already sent their
-// message: they keep their result instead of sending again.
-func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, sent map[int]bool) error {
+// steps may start. revise maps step indexes to the change the user asked
+// for in their succeeded output. sent holds the Signal steps that already
+// sent their message: they keep their result instead of sending again.
+func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
+	sent map[int]bool) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
 	}
 	// A run from before run folders, or started without one, gets its kept
 	// folder when it is retried or continued.
 	if run.Workspace == "" && s.runFolders != "" && len(run.Attempts) > 0 && hasAgentSteps(run.Definition) {
-		folder, err := s.makeRunFolder(run.ID, run.GitHubRepo)
+		folder, err := s.makeRunFolder(run.ID, run.GitHubRepo, run.GitHubAccount)
 		if err != nil {
 			return err
 		}
@@ -702,7 +849,7 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
 	s.retryNow = make(chan retryRequest)
-	go s.execute(ctx, run, resume, only, sent, s.retryNow)
+	go s.execute(ctx, run, resume, only, revise, sent, s.retryNow)
 	return nil
 }
 
@@ -754,7 +901,7 @@ func (s *RunService) Resume(id string) error {
 	}
 	// Steps stopped with a session or partial output pick up from there;
 	// the rest of the unfinished steps start as usual.
-	return s.launch(run, run.ContinuablePartials(), nil, sentSignals(run, -1))
+	return s.launch(run, run.ContinuablePartials(), nil, nil, sentSignals(run, -1))
 }
 
 func (s *RunService) Close() error {
@@ -903,7 +1050,8 @@ type retryRequest struct {
 	reply        chan error
 }
 
-func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, sent map[int]bool, retryNow <-chan retryRequest) {
+func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
+	sent map[int]bool, retryNow <-chan retryRequest) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -987,7 +1135,9 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 				continue
 			}
 			prefix, continuing := resume[i]
-			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, outputs)
+			// An automatic retry of a revision resumes its session when it
+			// kept one, or asks for the revision again.
+			attempt, prompt, call, err := s.startAttempt(&run, i, prefix, continuing, revise[i], outputs)
 			if call.session != "" {
 				// A resumed session writes a fresh final answer.
 				prefix = ""
@@ -1141,12 +1291,29 @@ type stepCall struct {
 	signal signalCall
 	// session is the CLI session an agent step resumes on Continue.
 	session string
+	// precheck runs the step's check before the agent: only for a fresh
+	// attempt, not when it continues, resumes or revises.
+	precheck bool
+	// profile is the provider profile an agent step runs as, and
+	// githubAccount the gh login a GitHub or agent step uses; "" for none.
+	profile       string
+	githubAccount string
+}
+
+// revision is a change the user asked for in a step's succeeded output.
+type revision struct {
+	instruction string
+	// output is the result being revised.
+	output string
 }
 
 // continuing is true when Continue picks the step up: it resumes the step's
 // CLI session when the last attempt kept one, otherwise it continues from
-// prefix, the partial output.
-func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continuing bool, outputs map[string]string) (int, string, stepCall, error) {
+// prefix, the partial output. change, when set, asks the step to revise its
+// output: in its session when it kept one, otherwise with the prompt, the
+// output and the instruction.
+func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continuing bool, change revision,
+	outputs map[string]string) (int, string, stepCall, error) {
 	step := run.Definition.Steps[i]
 	now := time.Now().UTC()
 	timeout, _ := stepTimeout(step)
@@ -1170,9 +1337,20 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 			break
 		}
 	}
+	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
+	instruction := ""
+	if agent {
+		instruction = change.instruction
+	}
 	session := ""
-	if continuing && previous != nil && previous.SessionID != "" && step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal() {
+	if (continuing || instruction != "") && previous != nil && previous.SessionID != "" && agent {
 		session = previous.SessionID
+		prefix = ""
+	}
+	// Resuming a revision that stopped finishes it; it is not asked again.
+	revising := instruction != "" && !(continuing && session != "")
+	if continuing && instruction != "" && session == "" {
+		// Without a session the revision starts over from the first output.
 		prefix = ""
 	}
 	previousError := ""
@@ -1180,11 +1358,12 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		previousError = previous.Error
 	}
 	run.Attempts = append(run.Attempts, entity.Attempt{
-		Step:      i,
-		State:     entity.Running,
-		Output:    prefix,
-		StartedAt: now,
-		Logs:      []entity.LogEntry{{Time: now, Level: "info", Message: started}},
+		Step:        i,
+		State:       entity.Running,
+		Output:      prefix,
+		StartedAt:   now,
+		Logs:        []entity.LogEntry{{Time: now, Level: "info", Message: started}},
+		Instruction: instruction,
 	})
 	attempt := len(run.Attempts) - 1
 	if step.Uses != "" {
@@ -1198,7 +1377,11 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		if err == nil {
 			run.AppendLog(attempt, "info", call.describe())
 		}
-		return attempt, "", stepCall{github: call}, err
+		account := cmp.Or(step.GitHubAccount, run.GitHubAccount)
+		if err == nil && account != "" {
+			run.AppendLog(attempt, "info", "GitHub account: "+account)
+		}
+		return attempt, "", stepCall{github: call, githubAccount: account}, err
 	}
 	if step.IsJira() {
 		call, err := prepareJira(*run, step, retried, outputs)
@@ -1217,10 +1400,31 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 	if run.Workspace != "" {
 		run.AppendLog(attempt, "info", "Working directory: "+run.Workspace)
 	}
+	// A session lives in the config folder of the profile it ran as, so a
+	// resumed session keeps that profile.
+	profile := cmp.Or(step.Profile, run.Profiles[step.Provider])
+	if session != "" && previous != nil {
+		profile = previous.Profile
+	}
+	run.Attempts[attempt].Profile = profile
+	identity := stepCall{profile: profile, githubAccount: cmp.Or(step.GitHubAccount, run.GitHubAccount)}
+	if profile != "" {
+		run.AppendLog(attempt, "info", fmt.Sprintf("Profile: %s/%s", step.Provider, profile))
+	}
+	if identity.githubAccount != "" {
+		run.AppendLog(attempt, "info", "GitHub account: "+identity.githubAccount)
+	}
+	if session != "" && revising {
+		run.Attempts[attempt].SessionID = session
+		run.AppendLog(attempt, "info", fmt.Sprintf("Revising in session %s as asked", session))
+		identity.session = session
+		return attempt, revisePrompt(instruction), identity, nil
+	}
 	if session != "" {
 		run.Attempts[attempt].SessionID = session
 		run.AppendLog(attempt, "info", fmt.Sprintf("Resuming session %s with everything the step did so far", session))
-		return attempt, resumePrompt(previousError), stepCall{session: session}, nil
+		identity.session = session
+		return attempt, resumePrompt(previousError), identity, nil
 	}
 	if prefix != "" {
 		run.AppendLog(attempt, "info", fmt.Sprintf("Continuing from %d bytes of partial output", len(prefix)))
@@ -1229,10 +1433,15 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 	if err == nil && prefix != "" {
 		prompt, err = continuePrompt(prompt, prefix)
 	}
+	if err == nil && revising {
+		run.AppendLog(attempt, "info", fmt.Sprintf("Revising %d bytes of previous output as asked", len(change.output)))
+		prompt, err = reviseWithOutput(prompt, change.output, instruction)
+	}
 	if err == nil {
 		run.AppendLog(attempt, "info", fmt.Sprintf("Prompt rendered (%d bytes); invoking provider %s…", len(prompt), step.Provider))
 	}
-	return attempt, prompt, stepCall{}, err
+	identity.precheck = step.Check != "" && prefix == "" && !revising
+	return attempt, prompt, identity, err
 }
 
 // runStep calls the provider for one attempt and reports to results. It
@@ -1254,7 +1463,7 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			timeout, _ := stepTimeout(step)
 			runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider, "action", step.Action,
 				"repo", call.github.repo, "pull_request", call.github.number)
-			stepCtx, cancel := context.WithTimeout(ctx, timeout)
+			stepCtx, cancel := context.WithTimeout(ports.WithGitHubAccount(ctx, call.githubAccount), timeout)
 			output, err = s.runGitHub(stepCtx, call.github)
 			if err == nil {
 				err = stepCtx.Err()
@@ -1310,11 +1519,36 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			s.logAttempt(run, attempt, toolsNote(step, tools))
 		}
 	}
+	// envCtx carries the step's identity: its profile's config folder and
+	// the GitHub account's token, for the agent and its check.
+	envCtx := ctx
+	if err == nil {
+		envCtx, err = s.stepIdentity(ctx, step, call)
+	}
+	checking := err == nil && step.Check != "" && s.commands != nil
+	if checking && workspace == "" {
+		checking = false
+		s.logAttempt(run, attempt, "Check skipped: the run has no folder to run it in")
+	}
+	if checking && call.precheck {
+		passed, report, checkErr := s.runCheck(envCtx, run, step, attempt, workspace)
+		switch {
+		case checkErr != nil:
+			err = checkErr
+		case passed:
+			s.logAttempt(run, attempt, "Check passed; agent not called")
+			output = fmt.Sprintf("RETRY_STATUS: NOT_NEEDED\n\nCheck `%s` passed, so the agent was not called.\n\n%s", step.Check, report)
+			results <- stepResult{step: i, attempt: attempt, output: output, err: nil, elapsed: time.Since(started)}
+			return
+		default:
+			prompt += fmt.Sprintf("\n\n---\nThe check `%s` fails now. Make it pass. Its output:\n\n%s", step.Check, report)
+		}
+	}
 	if err == nil {
 		timeout, _ := stepTimeout(step)
 		runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider,
 			"timeout", timeout, "prompt_bytes", len(prompt))
-		stepCtx, cancel := context.WithTimeout(ctx, timeout)
+		stepCtx, cancel := context.WithTimeout(envCtx, timeout)
 		if tools != (ports.Tools{}) {
 			stepCtx = ports.WithTools(stepCtx, tools)
 		}
@@ -1351,8 +1585,87 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 				err = fmt.Errorf("the agent reported %s; see its output", status)
 			}
 		}
+		if err == nil && checking {
+			passed, report, checkErr := s.runCheck(envCtx, run, step, attempt, workspace)
+			switch {
+			case checkErr != nil:
+				err = checkErr
+			case !passed:
+				partial.Reset()
+				partial.WriteString(output)
+				err = fmt.Errorf("the check `%s` still fails after the agent:\n%s", step.Check, lastBytes(report, 2048))
+			default:
+				s.logAttempt(run, attempt, "Check passed after the agent")
+			}
+		}
 	}
 	results <- stepResult{step: i, attempt: attempt, output: output, partial: partial.String(), err: err, elapsed: time.Since(started)}
+}
+
+// stepIdentity returns ctx with the environment an agent step runs in: its
+// profile's variables and, with a GitHub account, that account's token for
+// the agent's gh and git push over HTTPS.
+func (s *RunService) stepIdentity(ctx context.Context, step entity.Step, call stepCall) (context.Context, error) {
+	env := make(map[string]string)
+	if call.profile != "" {
+		if s.profiles == nil {
+			return ctx, errors.New("provider profiles are not available")
+		}
+		profile, err := s.profiles.Get(step.Provider, call.profile)
+		if err != nil {
+			return ctx, fmt.Errorf("profile %s/%s: %w", step.Provider, call.profile, err)
+		}
+		maps.Copy(env, profile.Environment())
+		ctx = ports.WithProfileName(ctx, call.profile)
+	}
+	if call.githubAccount != "" {
+		if s.github == nil {
+			return ctx, errors.New("GitHub is not available, so the step cannot use a GitHub account")
+		}
+		token, err := s.github.Token(ctx, call.githubAccount)
+		if err != nil {
+			return ctx, err
+		}
+		env["GH_TOKEN"], env["GITHUB_TOKEN"] = token, token
+	}
+	return ports.WithEnv(ctx, env), nil
+}
+
+// maxCheckTimeout bounds one run of a step's check.
+const maxCheckTimeout = 15 * time.Minute
+
+// runCheck runs step's check in workspace. passed is true when it exits 0;
+// report holds its exit code and the end of its output.
+func (s *RunService) runCheck(ctx context.Context, run *entity.Run, step entity.Step, attempt int,
+	workspace string) (passed bool, report string, err error) {
+	timeout, _ := stepTimeout(step)
+	timeout = min(timeout, maxCheckTimeout)
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	s.logAttempt(run, attempt, fmt.Sprintf("Running check `%s` (timeout=%s)", step.Check, timeout))
+	started := time.Now()
+	code, output, err := s.commands.Run(checkCtx, workspace, step.Check)
+	if err != nil {
+		if ctx.Err() == nil && checkCtx.Err() != nil {
+			return false, "", fmt.Errorf("the check `%s` did not finish within %s", step.Check, timeout)
+		}
+		return false, "", fmt.Errorf("the check `%s` could not run: %w", step.Check, err)
+	}
+	elapsed := time.Since(started).Round(time.Millisecond)
+	s.logAttempt(run, attempt, fmt.Sprintf("Check exited %d after %s", code, elapsed))
+	output = strings.TrimSpace(output)
+	if output == "" {
+		output = "(no output)"
+	}
+	return code == 0, fmt.Sprintf("Exit code %d. Output:\n```\n%s\n```", code, output), nil
+}
+
+// lastBytes returns the end of text, at most n bytes.
+func lastBytes(text string, n int) string {
+	if len(text) <= n {
+		return text
+	}
+	return "…" + text[len(text)-n:]
 }
 
 // modelNote describes the model and effort a step asks for, for its log.
@@ -1509,6 +1822,28 @@ func (s *RunService) saveSession(run *entity.Run, attempt int, id string) {
 	if err := s.repository.SaveAttempt(s.withTitle(*run), attempt); err != nil {
 		s.runLog(*run).Warn("could not save session", "error", err)
 	}
+}
+
+// revisePrompt asks a resumed session to change the answer it gave.
+func revisePrompt(instruction string) string {
+	return "The user reviewed your final answer and asks for this change:\n\n" + instruction +
+		"\n\nMake the change. Reply with the complete revised final answer, not only the changed parts: " +
+		"it replaces your previous answer and the next steps read it."
+}
+
+const reviseOutput = "\n\n---\nYou already answered the request above. Your answer was:\n<<<PREVIOUS ANSWER\n"
+
+const reviseRequest = "\nPREVIOUS ANSWER>>>\n\nThe user reviewed it and asks for this change:\n\n"
+
+const reviseEnd = "\n\nReply with the complete revised answer, not only the changed parts: it replaces the previous one."
+
+// reviseWithOutput asks for a revision without a session: the step's prompt,
+// its previous answer and the change asked for.
+func reviseWithOutput(prompt, output, instruction string) (string, error) {
+	if len(prompt)+len(reviseOutput)+len(output)+len(reviseRequest)+len(instruction)+len(reviseEnd) > entity.MaxPromptBytes {
+		return "", errors.New("prompt with the previous output and the change exceeds 1 MiB; retry the step instead")
+	}
+	return prompt + reviseOutput + output + reviseRequest + instruction + reviseEnd, nil
 }
 
 func continuePrompt(prompt, partial string) (string, error) {

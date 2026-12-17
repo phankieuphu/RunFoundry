@@ -7,6 +7,8 @@ vi.mock('@/stores/chats', () => ({ refreshChats: vi.fn() }))
 
 function mountEditor(steps: DraftStep[]) {
   vi.spyOn(api, 'library').mockResolvedValue([])
+  vi.spyOn(api, 'profiles').mockResolvedValue([])
+  vi.spyOn(api, 'githubAccounts').mockResolvedValue([])
   return mount(WorkflowEditor, {
     props: {
       adding: false,

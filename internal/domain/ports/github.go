@@ -10,8 +10,13 @@ import (
 // merges, closes or deletes. Errors meant for the
 // user wrap entity.ErrGitHubUnavailable when the CLI is missing or signed out.
 type GitHub interface {
-	// Account returns the signed-in user.
+	// Account returns the signed-in user: the account on ctx
+	// (WithGitHubAccount), or gh's active account.
 	Account(ctx context.Context) (entity.GitHubAccount, error)
+	// Accounts lists every account signed in to gh for github.com.
+	Accounts(ctx context.Context) ([]entity.GitHubAccount, error)
+	// Token returns the token gh keeps for login, for agents' gh and git.
+	Token(ctx context.Context, login string) (string, error)
 	// Owners returns the signed-in user, then the organizations they belong to.
 	Owners(ctx context.Context) ([]string, error)
 	// Repositories lists repositories of owner, most recently updated first.
@@ -37,4 +42,21 @@ type GitHub interface {
 	CloseIssue(ctx context.Context, repo string, issue entity.Created, reason string) (entity.Created, error)
 	// ClosePullRequest closes a pull request without merging it.
 	ClosePullRequest(ctx context.Context, repo string, pr entity.Created) (entity.Created, error)
+}
+
+type githubAccountKey struct{}
+
+// WithGitHubAccount returns ctx asking GitHub calls to act as login instead
+// of gh's active account. "" keeps the active account.
+func WithGitHubAccount(ctx context.Context, login string) context.Context {
+	if login == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, githubAccountKey{}, login)
+}
+
+// GitHubAccountOf returns the login set with WithGitHubAccount, or "".
+func GitHubAccountOf(ctx context.Context) string {
+	login, _ := ctx.Value(githubAccountKey{}).(string)
+	return login
 }

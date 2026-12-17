@@ -2,12 +2,14 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"runfoundry/internal/domain/entity"
+	"runfoundry/internal/domain/ports"
 )
 
 // The GitHub endpoints serve the workspace picker. They use the signed-in gh
@@ -20,7 +22,33 @@ const githubTimeout = 30 * time.Second
 const githubPageSize = 30
 
 type githubAccountJSON struct {
-	Login string `json:"login"`
+	Login  string `json:"login"`
+	Active bool   `json:"active,omitempty"`
+}
+
+// githubContext bounds a gh call and makes it act as ?account= when given.
+func githubContext(r *http.Request) (context.Context, context.CancelFunc, error) {
+	account := r.URL.Query().Get("account")
+	if account != "" && !entity.ValidGitHubOwner(account) {
+		return nil, nil, fmt.Errorf("%w: %q is not a GitHub login", entity.ErrInvalid, account)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), githubTimeout)
+	return ports.WithGitHubAccount(ctx, account), cancel, nil
+}
+
+func (h *handler) githubAccounts(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), githubTimeout)
+	defer cancel()
+	accounts, err := h.github.Accounts(ctx)
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	result := make([]githubAccountJSON, len(accounts))
+	for i, account := range accounts {
+		result[i] = githubAccountJSON{Login: account.Login, Active: account.Active}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 type repositoryJSON struct {
@@ -59,7 +87,11 @@ func (h *handler) githubAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) githubOwners(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), githubTimeout)
+	ctx, cancel, err := githubContext(r)
+	if err != nil {
+		actionError(w, err)
+		return
+	}
 	defer cancel()
 	owners, err := h.github.Owners(ctx)
 	if err != nil {
@@ -81,7 +113,11 @@ func (h *handler) githubRepositories(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "page must be a positive number")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), githubTimeout)
+	ctx, cancel, err := githubContext(r)
+	if err != nil {
+		actionError(w, err)
+		return
+	}
 	defer cancel()
 	repos, err := h.github.Repositories(ctx, query.Get("owner"))
 	if err != nil {

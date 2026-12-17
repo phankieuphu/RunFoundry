@@ -165,18 +165,20 @@ func toRunModel(run entity.Run) models.Run {
 		steps[i] = models.Step(step)
 	}
 	return models.Run{
-		ID:           run.ID,
-		Title:        run.Title,
-		Definition:   models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
-		Brief:        run.Brief,
-		Workspace:    run.Workspace,
-		GitHubRepo:   run.GitHubRepo,
-		PullRequests: run.PullRequests,
-		JiraProject:  run.JiraProject,
-		JiraIssues:   run.JiraIssues,
-		SignalGroups: run.SignalGroups,
-		State:        string(run.State),
-		Created:      run.Created,
+		ID:            run.ID,
+		Title:         run.Title,
+		Definition:    models.Definition{Version: run.Definition.Version, ID: run.Definition.ID, Retries: run.Definition.Retries, Steps: steps},
+		Brief:         run.Brief,
+		Workspace:     run.Workspace,
+		GitHubRepo:    run.GitHubRepo,
+		PullRequests:  run.PullRequests,
+		JiraProject:   run.JiraProject,
+		JiraIssues:    run.JiraIssues,
+		GitHubAccount: run.GitHubAccount,
+		Profiles:      run.Profiles,
+		SignalGroups:  run.SignalGroups,
+		State:         string(run.State),
+		Created:       run.Created,
 
 		SignalAllowWrites: run.SignalAllowWrites,
 	}
@@ -188,18 +190,20 @@ func toRunDomain(model models.Run) entity.Run {
 		steps[i] = entity.Step(step)
 	}
 	return entity.Run{
-		ID:           model.ID,
-		Title:        model.Title,
-		Definition:   entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
-		Brief:        model.Brief,
-		Workspace:    model.Workspace,
-		GitHubRepo:   model.GitHubRepo,
-		PullRequests: model.PullRequests,
-		JiraProject:  model.JiraProject,
-		JiraIssues:   model.JiraIssues,
-		SignalGroups: model.SignalGroups,
-		State:        entity.State(model.State),
-		Created:      model.Created,
+		ID:            model.ID,
+		Title:         model.Title,
+		Definition:    entity.Definition{Version: model.Definition.Version, ID: model.Definition.ID, Retries: model.Definition.Retries, Steps: steps},
+		Brief:         model.Brief,
+		Workspace:     model.Workspace,
+		GitHubRepo:    model.GitHubRepo,
+		PullRequests:  model.PullRequests,
+		JiraProject:   model.JiraProject,
+		JiraIssues:    model.JiraIssues,
+		GitHubAccount: model.GitHubAccount,
+		Profiles:      model.Profiles,
+		SignalGroups:  model.SignalGroups,
+		State:         entity.State(model.State),
+		Created:       model.Created,
 
 		SignalAllowWrites: model.SignalAllowWrites,
 	}
@@ -211,14 +215,16 @@ func toAttemptModel(attempt entity.Attempt) models.Attempt {
 		logs[i] = models.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
 	}
 	return models.Attempt{
-		Step:       attempt.Step,
-		State:      string(attempt.State),
-		Output:     attempt.Output,
-		Error:      attempt.Error,
-		StartedAt:  attempt.StartedAt,
-		FinishedAt: attempt.FinishedAt,
-		Logs:       logs,
-		SessionID:  attempt.SessionID,
+		Step:        attempt.Step,
+		State:       string(attempt.State),
+		Output:      attempt.Output,
+		Error:       attempt.Error,
+		StartedAt:   attempt.StartedAt,
+		FinishedAt:  attempt.FinishedAt,
+		Logs:        logs,
+		SessionID:   attempt.SessionID,
+		Instruction: attempt.Instruction,
+		Profile:     attempt.Profile,
 
 		DeliveryUnknown: attempt.DeliveryUnknown,
 	}
@@ -230,14 +236,16 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		logs[i] = entity.LogEntry{Time: entry.Time, Level: entry.Level, Message: entry.Message}
 	}
 	return entity.Attempt{
-		Step:       model.Step,
-		State:      entity.State(model.State),
-		Output:     model.Output,
-		Error:      model.Error,
-		StartedAt:  model.StartedAt,
-		FinishedAt: model.FinishedAt,
-		Logs:       logs,
-		SessionID:  model.SessionID,
+		Step:        model.Step,
+		State:       entity.State(model.State),
+		Output:      model.Output,
+		Error:       model.Error,
+		StartedAt:   model.StartedAt,
+		FinishedAt:  model.FinishedAt,
+		Logs:        logs,
+		SessionID:   model.SessionID,
+		Instruction: model.Instruction,
+		Profile:     model.Profile,
 
 		DeliveryUnknown: model.DeliveryUnknown,
 	}

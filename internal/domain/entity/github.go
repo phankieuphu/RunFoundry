@@ -19,6 +19,11 @@ type RunInput struct {
 	JiraProject string
 	// JiraIssues maps Jira step IDs to the issue keys they work on.
 	JiraIssues map[string]string
+	// GitHubAccount is the gh login the run uses; empty uses gh's active
+	// account.
+	GitHubAccount string
+	// Profiles maps a provider to the profile its steps run as.
+	Profiles map[string]string
 	// SignalGroups maps Signal step IDs to base64 group IDs.
 	SignalGroups map[string]string
 	// SignalAllowWrites confirms that Signal steps may really send; it
@@ -54,6 +59,8 @@ func ValidGitHubRepo(repo string) bool { return githubRepo.MatchString(repo) }
 // GitHubAccount is the signed-in GitHub CLI user.
 type GitHubAccount struct {
 	Login string
+	// Active is true for the account gh uses when none is chosen.
+	Active bool
 }
 
 // Repository is a GitHub repository the signed-in user can see.

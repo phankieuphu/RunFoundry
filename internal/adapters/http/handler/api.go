@@ -33,6 +33,11 @@ type stepJSON struct {
 	// Skills and Scripts name the library items an agent step uses.
 	Skills  []string `json:"skills,omitempty"`
 	Scripts []string `json:"scripts,omitempty"`
+	// Check is an agent step's check command; Profile the provider profile
+	// it runs as; GitHubAccount the gh login it uses.
+	Check         string `json:"check,omitempty"`
+	Profile       string `json:"profile,omitempty"`
+	GitHubAccount string `json:"githubAccount,omitempty"`
 	// The GitHub fields describe a GitHub step (provider "github") and are
 	// omitted for agent steps. read_pull_request with number 0 asks for one
 	// at run start.
@@ -102,6 +107,11 @@ type attemptJSON struct {
 	FinishedAt *time.Time     `json:"finishedAt,omitempty"`
 	DurationMs *int64         `json:"durationMs,omitempty"`
 	Logs       []logEntryJSON `json:"logs,omitempty"`
+	// Instruction is the change the user asked for when this attempt
+	// revised the step's output.
+	Instruction string `json:"instruction,omitempty"`
+	// Profile is the provider profile the attempt ran as.
+	Profile string `json:"profile,omitempty"`
 	// DeliveryUnknown marks a Signal send that may have been delivered.
 	DeliveryUnknown bool `json:"deliveryUnknown,omitempty"`
 }
@@ -117,8 +127,11 @@ type runJSON struct {
 	// JiraProject and JiraIssues are what Jira steps use in this run.
 	JiraProject string            `json:"jiraProject,omitempty"`
 	JiraIssues  map[string]string `json:"jiraIssues,omitempty"`
-	Steps       []stepJSON        `json:"steps"`
-	Attempts    []attemptJSON     `json:"attempts"`
+	// GitHubAccount and Profiles are the accounts the run uses.
+	GitHubAccount string            `json:"githubAccount,omitempty"`
+	Profiles      map[string]string `json:"profiles,omitempty"`
+	Steps         []stepJSON        `json:"steps"`
+	Attempts      []attemptJSON     `json:"attempts"`
 	// Blocked lists steps that cannot start because a step they need stopped
 	// without succeeding.
 	Blocked []string `json:"blocked"`
@@ -147,6 +160,10 @@ type startRequest struct {
 	// whose workflow leaves the issue to the run.
 	JiraProject string            `json:"jiraProject"`
 	JiraIssues  map[string]string `json:"jiraIssues"`
+	// GitHubAccount is the gh login the run uses; empty uses gh's active
+	// account. Profiles maps providers to the profile the run uses.
+	GitHubAccount string            `json:"githubAccount"`
+	Profiles      map[string]string `json:"profiles"`
 	// SignalGroups maps Signal step IDs to base64 group IDs, for steps whose
 	// workflow leaves the group to the run. SignalAllowWrites confirms live
 	// sends; it is ignored in demo mode.
@@ -202,6 +219,7 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		Brief: brief, Workspace: request.Workspace,
 		GitHubRepo: request.GitHubRepo, PullRequests: request.PullRequests,
 		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
+		GitHubAccount: request.GitHubAccount, Profiles: request.Profiles,
 		SignalGroups: request.SignalGroups, SignalAllowWrites: request.SignalAllowWrites,
 	})
 	if err != nil {
@@ -273,6 +291,25 @@ func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type reviseRequest struct {
+	Step    string `json:"step"`
+	Message string `json:"message"`
+}
+
+// reviseStep asks a succeeded agent step to change its output as the message
+// says; the steps that need it run again after it.
+func (h *handler) reviseStep(w http.ResponseWriter, r *http.Request) {
+	var request reviseRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if err := h.service.Revise(r.PathValue("id"), request.Step, request.Message); err != nil {
+		actionError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *handler) exportRun(w http.ResponseWriter, r *http.Request) {
 	run, err := h.service.Get(r.PathValue("id"))
 	if err != nil {
@@ -308,6 +345,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 		result[i] = stepJSON{
 			ID: step.ID, Provider: step.Provider, Timeout: step.Timeout, Needs: definition.Prerequisites(i),
 			Retries: step.Retries, Model: step.Model, Effort: step.Effort, Skills: step.Skills, Scripts: step.Scripts,
+			Check: step.Check, Profile: step.Profile, GitHubAccount: step.GitHubAccount,
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
@@ -326,10 +364,12 @@ func toRunJSON(run entity.Run) runJSON {
 	attempts := make([]attemptJSON, len(run.Attempts))
 	for i, attempt := range run.Attempts {
 		item := attemptJSON{
-			Step:   attempt.Step,
-			State:  string(attempt.State),
-			Output: attempt.Output,
-			Error:  attempt.Error,
+			Step:        attempt.Step,
+			State:       string(attempt.State),
+			Output:      attempt.Output,
+			Error:       attempt.Error,
+			Instruction: attempt.Instruction,
+			Profile:     attempt.Profile,
 
 			DeliveryUnknown: attempt.DeliveryUnknown,
 		}
@@ -383,6 +423,8 @@ func toRunJSON(run entity.Run) runJSON {
 		Brief:          run.Brief,
 		Workspace:      run.Workspace,
 		GitHubRepo:     run.GitHubRepo,
+		GitHubAccount:  run.GitHubAccount,
+		Profiles:       run.Profiles,
 		PullRequests:   run.PullRequests,
 		JiraProject:    run.JiraProject,
 		JiraIssues:     run.JiraIssues,
@@ -434,7 +476,7 @@ func writeError(w http.ResponseWriter, status int, message string) {
 func actionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, entity.ErrNotFound), errors.Is(err, entity.ErrChatNotFound), errors.Is(err, entity.ErrWorkflowNotFound),
-		errors.Is(err, entity.ErrLibraryNotFound):
+		errors.Is(err, entity.ErrLibraryNotFound), errors.Is(err, entity.ErrProfileNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, entity.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())

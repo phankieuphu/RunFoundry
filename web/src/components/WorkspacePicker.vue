@@ -12,6 +12,8 @@ defineProps<{
   disabled?: boolean
   /** Show the GitHub source: the workflow has GitHub steps that need a repository. */
   githubSteps?: boolean
+  /** The gh account the run uses, so the repository list matches it. */
+  githubAccount?: string
 }>()
 
 type Source = 'local' | 'github'
@@ -222,6 +224,7 @@ function onBackdropClick(event: MouseEvent) {
           v-show="tab === 'github'"
           :active="dialogOpen && tab === 'github'"
           :selected="github"
+          :account="githubAccount"
           @choose="chooseRepo"
         />
         <footer v-if="tab === 'github'" class="picker-foot">

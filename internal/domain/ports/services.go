@@ -40,6 +40,12 @@ type RunService interface {
 	// may have sent, its message is only sent again with resendSignal;
 	// otherwise it returns entity.ErrSignalResendUnconfirmed.
 	RetryStep(id, step string, resendSignal bool) error
+	// Revise asks an agent step that already succeeded to change its output
+	// as message says, then runs every step after it that needs it again.
+	// The step resumes its CLI session when it kept one; otherwise it gets
+	// its prompt, its previous output and message. The run must not be
+	// running.
+	Revise(id, step, message string) error
 	// Cancel stops every running step of the run.
 	Cancel(id string) error
 	// Pause stops every running step of the run like Cancel, but leaves the

@@ -50,6 +50,8 @@ const canResume = computed(() => run.value?.state === 'paused')
 const canRetryRun = computed(() => run.value?.state === 'failed' || run.value?.state === 'interrupted')
 // Retry step works on any run that can be picked up again.
 const canRetry = computed(() => canRetryRun.value || canResume.value)
+// A finished or stopped run lets succeeded agent steps be revised by chat.
+const canRevise = computed(() => run.value?.state === 'succeeded' || canRetry.value)
 // Continue needs a stopped step with partial output; the server lists them.
 const canContinue = computed(() => canRetryRun.value && (run.value?.continuable.length ?? 0) > 0)
 
@@ -1102,7 +1104,9 @@ onBeforeUnmount(() => {
           :retryable="canRetry || canCancel"
           :running="canCancel"
           :stale="run.stale ?? []"
+          :revisable="canRevise"
           @continue="(step) => act((id) => api.continueRun(id, step))"
+          @revise="(step, message) => act((id) => api.reviseStep(id, step, message))"
           @retry="(step) => retryStep(step)"
         />
       </section>

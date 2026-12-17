@@ -30,11 +30,25 @@ type fakeGitHub struct {
 	// lostReply makes this many CreateIssue calls create the issue and then
 	// fail, like a timeout after GitHub received the request.
 	lostReply int
+	// accounts records the gh account each call ran as ("" for the active one).
+	accounts []string
 }
 
-func (f *fakeGitHub) CreateIssue(_ context.Context, repo string, issue entity.NewIssue) (entity.Created, error) {
+func (f *fakeGitHub) Accounts(context.Context) ([]entity.GitHubAccount, error) {
+	return []entity.GitHubAccount{{Login: "octo", Active: true}, {Login: "work-bot"}}, nil
+}
+
+func (f *fakeGitHub) Token(_ context.Context, login string) (string, error) {
+	if login != "octo" && login != "work-bot" {
+		return "", fmt.Errorf("%w: no token for %s", entity.ErrGitHubUnavailable, login)
+	}
+	return "token-of-" + login, nil
+}
+
+func (f *fakeGitHub) CreateIssue(ctx context.Context, repo string, issue entity.NewIssue) (entity.Created, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.accounts = append(f.accounts, ports.GitHubAccountOf(ctx))
 	f.creates++
 	f.issues = append(f.issues, issue)
 	number := len(f.issues)

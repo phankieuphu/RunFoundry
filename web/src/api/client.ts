@@ -21,6 +21,15 @@ export interface Step {
   skills?: string[]
   scripts?: string[]
   /**
+   * Agent step: shell command run in the run's folder before the agent. When
+   * it passes, the step succeeds without calling the AI; it runs again after.
+   */
+  check?: string
+  /** Agent step: the provider profile (account) it runs as; empty uses the run's. */
+  profile?: string
+  /** Agent or GitHub step: the gh account it uses; empty uses the run's. */
+  githubAccount?: string
+  /**
    * IDs of the steps this one waits for. A step without explicit needs waits
    * for the step before it, and the server spells that out here.
    */
@@ -369,6 +378,8 @@ export interface Attempt {
   finishedAt?: string
   durationMs?: number
   logs?: LogEntry[]
+  /** The change the user asked for when this attempt revised the step's output. */
+  instruction?: string
   /** True when a Signal send failed ambiguously and delivery could not be confirmed. */
   deliveryUnknown?: boolean
 }
@@ -521,9 +532,19 @@ export interface LibraryItem {
 
 export type LibraryKind = 'skills' | 'scripts'
 
+export interface AgentSetupDetect {
+  os: string
+  arch: string
+  platform: 'macos' | 'windows' | 'linux'
+  live: boolean
+  checkedAt: string
+  providers: ProviderStatus[]
+}
+
 export const api = {
   info: () => request<Info>('GET', '/info'),
   providers: () => request<ProviderStatus[]>('GET', '/providers'),
+  detectAgentSetup: () => request<AgentSetupDetect>('GET', '/agent-setup/detect'),
   integrations: () => request<IntegrationStatus[]>('GET', '/integrations'),
   artifacts: () => request<ArtifactSummary[]>('GET', '/artifacts'),
   /** The user's skills or scripts, sorted by name. */
@@ -559,12 +580,15 @@ export const api = {
     github?: RunGitHub,
     jira?: RunJira,
     signal?: SignalRunInputs,
+    profiles?: Record<string, string>,
   ) =>
     request<{ id: string }>('POST', '/runs', {
       workflow,
       inputs,
       workspace: workspace || undefined,
       githubRepo: github?.repo || undefined,
+      githubAccount: github?.account || undefined,
+      profiles: profiles && Object.keys(profiles).length ? profiles : undefined,
       pullRequests: github?.pullRequests && Object.keys(github.pullRequests).length ? github.pullRequests : undefined,
       jiraProject: jira?.project || undefined,
       jiraIssues: jira?.issues && Object.keys(jira.issues).length ? jira.issues : undefined,
@@ -588,13 +612,30 @@ export const api = {
   jiraProjects: () => request<{ key: string; name: string }[]>('GET', '/jira/projects'),
   /** The signed-in GitHub CLI user. Fails with 503 when gh is missing or signed out. */
   githubAccount: () => request<{ login: string }>('GET', '/github/account'),
-  /** The signed-in user, then their organizations. */
-  githubOwners: () => request<string[]>('GET', '/github/owners'),
-  githubRepos: (owner: string, query: string, page: number) =>
+  /** Every gh account signed in on this machine for github.com; active is the one gh uses by default. */
+  githubAccounts: () => request<GitHubAccount[]>('GET', '/github/accounts'),
+  /** The signed-in user, then their organizations; with account, as that gh account. */
+  githubOwners: (account?: string) =>
+    request<string[]>('GET', `/github/owners${account ? `?account=${encodeURIComponent(account)}` : ''}`),
+  githubRepos: (owner: string, query: string, page: number, account?: string) =>
     request<RepositoryPage>(
       'GET',
-      `/github/repos?${new URLSearchParams({ owner, q: query, page: String(page) }).toString()}`,
+      `/github/repos?${new URLSearchParams({ owner, q: query, page: String(page), ...(account ? { account } : {}) }).toString()}`,
     ),
+  /** Provider profiles (accounts), sorted by provider and name. */
+  profiles: () => request<ProviderProfile[]>('GET', '/profiles'),
+  /** Create or replace a profile. */
+  saveProfile: (profile: ProviderProfile) =>
+    request<ProviderProfile>(
+      'PUT',
+      `/profiles/${encodeURIComponent(profile.provider)}/${encodeURIComponent(profile.name)}`,
+      profile,
+    ),
+  deleteProfile: (provider: string, name: string) =>
+    request<void>('DELETE', `/profiles/${encodeURIComponent(provider)}/${encodeURIComponent(name)}`),
+  /** Whether the provider's CLI is signed in under a profile. */
+  profileStatus: (provider: string, name: string) =>
+    request<ProfileStatus>('GET', `/profiles/${encodeURIComponent(provider)}/${encodeURIComponent(name)}/status`),
   /** Open pull requests of repo, to suggest a number. */
   githubPulls: (repo: string) =>
     request<PullRequestSummary[]>('GET', `/github/pulls?repo=${encodeURIComponent(repo)}`),
@@ -625,6 +666,12 @@ export const api = {
       'POST',
       `/runs/${encodeURIComponent(id)}/continue${step ? `?step=${encodeURIComponent(step)}` : ''}`,
     ),
+  /**
+   * Ask a succeeded agent step to change its output as message says; the
+   * steps that need it run again after it.
+   */
+  reviseStep: (id: string, step: string, message: string) =>
+    request<void>('POST', `/runs/${encodeURIComponent(id)}/revise`, { step, message }),
   watchRun: (id: string, handlers: WatchHandlers<Run>) => watch(`/runs/${encodeURIComponent(id)}/events`, handlers),
   exportUrl: (id: string) => `/api/runs/${encodeURIComponent(id)}/export`,
   chats: () => request<ChatSummary[]>('GET', '/chats'),
@@ -644,7 +691,32 @@ export interface RunJira {
   issues?: Record<string, string>
 }
 
+export interface GitHubAccount {
+  login: string
+  /** True for the account gh uses when none is chosen. */
+  active?: boolean
+}
+
+export interface ProviderProfile {
+  provider: string
+  name: string
+  /** The CLI's config folder for this account (CLAUDE_CONFIG_DIR, CODEX_HOME). */
+  configDir?: string
+  /** More variables for the CLI. */
+  env?: Record<string, string>
+}
+
+export interface ProfileStatus {
+  available: boolean
+  status?: string
+  error?: string
+  /** Command to run in a terminal to sign this profile in. */
+  signIn?: string
+}
+
 export interface RunGitHub {
+  /** The gh account (login) the run uses; empty uses gh's active account. */
+  account?: string
   /** "owner/name" for GitHub steps without a repository of their own. */
   repo?: string
   /** Pull request numbers by GitHub step ID. */

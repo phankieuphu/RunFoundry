@@ -213,9 +213,22 @@ func (p Provider) withModel(args []string, model ports.Model) []string {
 	return append(args, extra...)
 }
 
+// commandEnv is the environment a CLI runs with: the app's, plus the
+// variables on ctx (a profile's config folder, a GitHub token). nil, the
+// app's own environment, when ctx has none.
+func commandEnv(ctx context.Context) []string {
+	extra := ports.EnvList(ctx)
+	if len(extra) == 0 {
+		return nil
+	}
+	return append(os.Environ(), extra...)
+}
+
 // Check verifies the installed binary and login status where the CLI exposes it.
 func (p Provider) Check(ctx context.Context) (string, string, error) {
-	version, err := exec.CommandContext(ctx, p.binary, "--version").Output()
+	versionCmd := exec.CommandContext(ctx, p.binary, "--version")
+	versionCmd.Env = commandEnv(ctx)
+	version, err := versionCmd.Output()
 	if err != nil {
 		return "", "", fmt.Errorf("check %s version: %w", p.binary, err)
 	}
@@ -228,7 +241,9 @@ func (p Provider) Check(ctx context.Context) (string, string, error) {
 	default:
 		return strings.TrimSpace(string(version)), "sign in interactively using agy", nil
 	}
-	status, err := exec.CommandContext(ctx, p.binary, args...).CombinedOutput()
+	statusCmd := exec.CommandContext(ctx, p.binary, args...)
+	statusCmd.Env = commandEnv(ctx)
+	status, err := statusCmd.CombinedOutput()
 	detail := strings.TrimSpace(string(status))
 	if _, lastLine, ok := strings.CutLast(detail, "\n"); ok {
 		detail = lastLine
@@ -294,6 +309,7 @@ func (p Provider) GenerateStream(ctx context.Context, prompt string, onText func
 		return "", fmt.Errorf("find %s on PATH: %w", p.binary, cmd.Err)
 	}
 	cmd.Dir = workDir
+	cmd.Env = commandEnv(ctx)
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

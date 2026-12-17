@@ -31,6 +31,7 @@ function mountNewRun(id: string) {
         Teleport: true,
         RouterLink: { template: '<a><slot /></a>' },
         WorkspacePicker: { template: '<div data-testid="workspace-picker-stub" />' },
+        RunAccounts: { name: 'RunAccounts', template: '<div data-testid="run-accounts-stub" />' },
       },
     },
   })
@@ -157,6 +158,32 @@ describe('NewRunView Signal integration', () => {
       { repo: undefined, pullRequests: {} },
       { project: '', issues: {} },
       undefined,
+    )
+  })
+})
+
+describe('NewRunView accounts', () => {
+  it('sends the chosen GitHub account and provider profiles', async () => {
+    vi.spyOn(api, 'workflow').mockResolvedValueOnce(plainWorkflow)
+    const startRunSpy = vi.spyOn(api, 'startRun').mockResolvedValueOnce({ id: 'run-7' })
+
+    const wrapper = mountNewRun('code-review')
+    await flushPromises()
+    const accounts = wrapper.findComponent({ name: 'RunAccounts' })
+    accounts.vm.$emit('update:account', 'work-bot')
+    accounts.vm.$emit('update:profiles', { claude: 'work' })
+    await wrapper.get('[data-testid="new-run-brief"]').setValue('Review it')
+    await wrapper.get('[data-testid="new-run-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(startRunSpy).toHaveBeenCalledWith(
+      'code-review',
+      { brief: 'Review it' },
+      '',
+      { account: 'work-bot', repo: undefined, pullRequests: {} },
+      { project: '', issues: {} },
+      undefined,
+      { claude: 'work' },
     )
   })
 })

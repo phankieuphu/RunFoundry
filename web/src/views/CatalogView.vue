@@ -100,6 +100,11 @@ const editYaml = computed(() => {
       if (step.effort) lines.push(`    effort: ${JSON.stringify(step.effort)}`)
       if (step.skills?.length) lines.push(`    skills: ${JSON.stringify(step.skills)}`)
       if (step.scripts?.length) lines.push(`    scripts: ${JSON.stringify(step.scripts)}`)
+      if (step.check?.trim()) lines.push(`    check: ${JSON.stringify(step.check.trim())}`)
+      if (step.profile?.trim()) lines.push(`    profile: ${JSON.stringify(step.profile.trim())}`)
+    }
+    if ((step.provider === GITHUB || (step.provider !== JIRA && step.provider !== SIGNAL && step.uses === undefined)) && step.githubAccount?.trim()) {
+      lines.push(`    github_account: ${JSON.stringify(step.githubAccount.trim())}`)
     }
     if (typeof step.retries === 'number' && Number.isInteger(step.retries)) lines.push(`    retries: ${step.retries}`)
     if (step.uses === undefined && step.timeout?.trim()) lines.push(`    timeout: ${JSON.stringify(step.timeout.trim())}`)
