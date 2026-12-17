@@ -200,6 +200,101 @@ export function signalResendWarning(stepId: string, risk: 'sent' | 'unknown'): s
   return `Signal step "${stepId}" ${what}. Retrying it can deliver the message a second time. Check the group first. Send it again?`
 }
 
+export type SignalDeliveryState = 'preview' | 'accepted' | 'failed' | 'unknown' | 'unavailable'
+
+export interface SignalDeliverySummary {
+  state: SignalDeliveryState
+  label: string
+  detail: string
+  timestamp?: number
+  target?: string
+}
+
+/**
+ * Classifies the delivery outcome of a Signal step attempt so users can
+ * distinguish preview, daemon-accepted, failed, unconfirmed (unknown), and
+ * unavailable states without implying guaranteed recipient delivery.
+ */
+export function signalDeliveryOutcome(step: Pick<Step, 'provider'>, attempt: Attempt | undefined): SignalDeliverySummary | null {
+  if (!isSignalStep(step) || !attempt) return null
+  if (attempt.deliveryUnknown) {
+    return {
+      state: 'unknown',
+      label: 'Delivery not confirmed',
+      detail:
+        'Delivery could not be confirmed: this Signal message may already have been sent. Check the group before retrying; retrying could send a duplicate message.',
+    }
+  }
+  if (attempt.state === 'succeeded') {
+    try {
+      const out = JSON.parse(attempt.output) as {
+        dryRun?: unknown
+        timestamp?: unknown
+        target?: unknown
+        recipients?: unknown
+        failed?: unknown
+      }
+      const target = typeof out.target === 'string' && out.target ? out.target : undefined
+      const timestamp = typeof out.timestamp === 'number' && out.timestamp > 0 ? out.timestamp : undefined
+      if (out.dryRun === true) {
+        return {
+          state: 'preview',
+          label: 'Preview',
+          detail: 'No message was sent. Live delivery requires live mode and explicit run confirmation.',
+          target,
+        }
+      }
+      if (out.dryRun === false) {
+        const failed = typeof out.failed === 'number' && out.failed > 0 ? out.failed : 0
+        const recipients = typeof out.recipients === 'number' && out.recipients > 0 ? out.recipients : 0
+        if (failed > 0) {
+          return {
+            state: 'accepted',
+            label: 'Partially delivered',
+            detail: `Signal daemon accepted the message, but ${failed} of ${recipients || 'its'} recipients could not be sent to. It is not resent automatically; confirming a resend would send it to every recipient again.`,
+            timestamp,
+            target,
+          }
+        }
+        return {
+          state: 'accepted',
+          label: 'Accepted by daemon',
+          detail: 'Signal daemon accepted the message. Daemon acceptance does not guarantee receipt by every group member.',
+          timestamp,
+          target,
+        }
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+  if (attempt.state === 'failed') {
+    if (/not configured|unavailable|unreachable|SIGNAL_CLI_URL|cannot reach|connection refused|not available/i.test(attempt.error)) {
+      return {
+        state: 'unavailable',
+        label: 'Signal unavailable',
+        detail: 'Signal configuration or daemon connection requires attention. No message was sent.',
+      }
+    }
+    return {
+      state: 'failed',
+      label: 'Delivery failed',
+      detail: 'Delivery failed before the Signal daemon accepted the message.',
+    }
+  }
+  return null
+}
+
+/**
+ * True when an HTTP 409 Conflict response from retrying a single Signal step
+ * indicates that explicit resend confirmation (resendSignal=true) is required.
+ */
+export function isSignalResendConflict(error: unknown, step: Pick<Step, 'provider'> | undefined): boolean {
+  if (!(error instanceof ApiError) || error.status !== 409 || !step || !isSignalStep(step)) return false
+  return /confirm.*resend|already.*sent|deliver.*twice|resend/i.test(error.message)
+}
+
 /**
  * True when a groupId value is the run-start placeholder rather than a static group ID.
  * Matches the backend (entity.IsSignalGroupInput): only `{{ input.group_id }}` is accepted;

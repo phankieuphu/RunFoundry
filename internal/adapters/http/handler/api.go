@@ -248,10 +248,23 @@ func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	// ?step= retries that one step and the steps that need it; without it,
 	// every unfinished step. ?resendSignal=true confirms sending a Signal
 	// message again that was, or may have been, delivered already.
+	// The confirmation is strict: anything but "true" or "false" is
+	// refused rather than read as no, and it only applies to one step.
+	query := r.URL.Query()
+	resend := false
+	if values, ok := query["resendSignal"]; ok {
+		if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+			writeError(w, http.StatusBadRequest, "resendSignal must be true or false")
+			return
+		}
+		resend = values[0] == "true"
+	}
 	retry := h.service.Retry
-	if step := r.URL.Query().Get("step"); step != "" {
-		resend := r.URL.Query().Get("resendSignal") == "true"
+	if step := query.Get("step"); step != "" {
 		retry = func(id string) error { return h.service.RetryStep(id, step, resend) }
+	} else if resend {
+		writeError(w, http.StatusBadRequest, "resendSignal confirms one Signal step; retry it with ?step=")
+		return
 	}
 	if err := retry(r.PathValue("id")); err != nil {
 		actionError(w, err)

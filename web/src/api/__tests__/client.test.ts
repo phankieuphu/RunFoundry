@@ -4,8 +4,10 @@ import {
   ApiError,
   asksForSignalGroup,
   isSignalGroupTemplate,
+  isSignalResendConflict,
   isSignalStep,
   signalActionLabel,
+  signalDeliveryOutcome,
   signalResendRisk,
   signalResendWarning,
   writesToSignal,
@@ -210,5 +212,82 @@ describe('Signal resend safety', () => {
     await api.retryRun('r1', 'notify', true)
     expect(fetchMock.mock.calls[0]![0]).toBe('/api/runs/r1/retry?step=notify')
     expect(fetchMock.mock.calls[1]![0]).toBe('/api/runs/r1/retry?step=notify&resendSignal=true')
+  })
+
+  it('classifies preview, accepted, failed, unknown, and unavailable Signal delivery outcomes', () => {
+    const signalStep = steps[1]!
+    const aiStep = steps[0]!
+
+    expect(signalDeliveryOutcome(aiStep, attempt('succeeded', 'ok'))).toBeNull()
+    expect(signalDeliveryOutcome(signalStep, attempt('succeeded', '{"timestamp":0,"target":"group","dryRun":true}'))).toMatchObject({
+      state: 'preview',
+      label: 'Preview',
+    })
+    expect(
+      signalDeliveryOutcome(signalStep, attempt('succeeded', '{"timestamp":1781600000000,"target":"group","dryRun":false}')),
+    ).toMatchObject({
+      state: 'accepted',
+      label: 'Accepted by daemon',
+      timestamp: 1781600000000,
+    })
+    expect(signalDeliveryOutcome(signalStep, attempt('failed', '', true))).toMatchObject({
+      state: 'unknown',
+      label: 'Delivery not confirmed',
+    })
+    expect(
+      signalDeliveryOutcome(signalStep, { step: 1, state: 'failed', output: '', error: 'Signal daemon unreachable at SIGNAL_CLI_URL' }),
+    ).toMatchObject({
+      state: 'unavailable',
+      label: 'Signal unavailable',
+    })
+    expect(
+      signalDeliveryOutcome(signalStep, { step: 1, state: 'failed', output: '', error: 'Group rejected message' }),
+    ).toMatchObject({
+      state: 'failed',
+      label: 'Delivery failed',
+    })
+  })
+
+  it('matches the backend partial-delivery, unavailable and resend-conflict wording', () => {
+    const signalStep = steps[1]!
+    // signalOutput from internal/domain/services/signal_steps.go with Failed > 0.
+    expect(
+      signalDeliveryOutcome(
+        signalStep,
+        attempt('succeeded', '{"timestamp":1781600000000,"target":"group","dryRun":false,"recipients":5,"failed":2}'),
+      ),
+    ).toMatchObject({ state: 'accepted', label: 'Partially delivered', timestamp: 1781600000000 })
+    expect(
+      signalDeliveryOutcome(signalStep, attempt('succeeded', '{"timestamp":1781600000000,"target":"group","dryRun":false,"recipients":5,"failed":2}'))!
+        .detail,
+    ).toContain('2 of 5')
+    // entity.ErrSignalUnavailable as wrapped by the adapter.
+    expect(
+      signalDeliveryOutcome(signalStep, {
+        step: 1,
+        state: 'failed',
+        output: '',
+        error: 'signal unavailable: the signal-cli daemon cannot be reached; check that it is running and SIGNAL_CLI_URL',
+      }),
+    ).toMatchObject({ state: 'unavailable' })
+    // entity.ErrSignalResendUnconfirmed as returned with HTTP 409.
+    const backend409 = new ApiError(
+      409,
+      'action unavailable in this run state: confirm sending the Signal message again: Signal step "notify" may already have sent its message; retrying it could deliver the message twice. Check the group, then confirm the resend to send it again',
+    )
+    expect(isSignalResendConflict(backend409, signalStep)).toBe(true)
+  })
+
+  it('detects HTTP 409 Signal resend confirmation conflicts only for Signal steps', () => {
+    const signalStep = steps[1]!
+    const aiStep = steps[0]!
+    const resendConflict = new ApiError(
+      409,
+      'Signal step "notify" already sent its message; confirm the resend to send it again',
+    )
+    expect(isSignalResendConflict(resendConflict, signalStep)).toBe(true)
+    expect(isSignalResendConflict(resendConflict, aiStep)).toBe(false)
+    expect(isSignalResendConflict(new ApiError(409, 'run is already running'), signalStep)).toBe(false)
+    expect(isSignalResendConflict(new ApiError(503, 'Signal unavailable'), signalStep)).toBe(false)
   })
 })
