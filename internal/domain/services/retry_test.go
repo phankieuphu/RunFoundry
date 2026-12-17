@@ -234,17 +234,17 @@ func TestRetryStepRunsOnlyThatStepAndWhatNeedsIt(t *testing.T) {
 		t.Fatalf("first run state = %s", run.State)
 	}
 
-	if err := service.RetryStep(id, "c"); !errors.Is(err, entity.ErrState) {
+	if err := service.RetryStep(id, "c", false); !errors.Is(err, entity.ErrState) {
 		t.Fatalf("retrying a step whose need failed: %v", err)
 	}
-	if err := service.RetryStep(id, "nope"); !errors.Is(err, entity.ErrInvalid) {
+	if err := service.RetryStep(id, "nope", false); !errors.Is(err, entity.ErrInvalid) {
 		t.Fatalf("retrying an unknown step: %v", err)
 	}
 
 	mu.Lock()
 	broken["b"] = false
 	mu.Unlock()
-	if err := service.RetryStep(id, "b"); err != nil {
+	if err := service.RetryStep(id, "b", false); err != nil {
 		t.Fatal(err)
 	}
 	run := waitRun(t, service, id, func(run entity.Run) bool { return finished(run) && len(run.Attempts) > 4 })
@@ -285,7 +285,7 @@ func TestRetryStepRerunsASucceededStepAndEverythingAfterIt(t *testing.T) {
 	}
 	waitRun(t, service, id, finished)
 	// build "succeeded" but its work is wrong: rerun it and what follows.
-	if err := service.RetryStep(id, "build"); err != nil {
+	if err := service.RetryStep(id, "build", false); err != nil {
 		t.Fatal(err)
 	}
 	run := waitRun(t, service, id, func(r entity.Run) bool { return finished(r) && len(r.Attempts) == 5 })
@@ -387,10 +387,10 @@ func TestRetryStepWhileOtherStepsStillRun(t *testing.T) {
 	waitRun(t, service, id, func(run entity.Run) bool {
 		return len(run.Attempts) == 2 && run.Attempts[1].State == entity.Failed
 	})
-	if err := service.RetryStep(id, "slow"); !errors.Is(err, entity.ErrState) {
+	if err := service.RetryStep(id, "slow", false); !errors.Is(err, entity.ErrState) {
 		t.Fatalf("retrying a running step: %v", err)
 	}
-	if err := service.RetryStep(id, "fast"); err != nil {
+	if err := service.RetryStep(id, "fast", false); err != nil {
 		t.Fatalf("retry while running: %v", err)
 	}
 	// The retried step and the step that needs it finish before slow does.

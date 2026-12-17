@@ -59,6 +59,14 @@ export interface Step {
   issue?: string
   /** Jira step, create_issue: the issue type; empty is Task. */
   issueType?: string
+  /** Signal step (provider "signal"): static group ID or runtime expression (e.g. "{{ input.group_id }}"). */
+  groupId?: string
+  /** Signal step: direct recipient identifier. */
+  recipient?: string
+  /** Signal step: message template. */
+  message?: string
+  /** Signal step: files to attach, named relative to the server's SIGNAL_ATTACHMENTS_DIR folder. */
+  attachments?: string[]
   /** Run workflow step: the saved workflow it runs. */
   uses?: string
   /** Run workflow step: the brief it gives that workflow; empty passes the parent's brief. */
@@ -148,6 +156,173 @@ export function needsJiraProject(step: Step): boolean {
   return isJiraStep(step) && step.action === 'create_issue' && !step.project
 }
 
+/** Provider of steps that send Signal notifications through an external signal-cli daemon. */
+export const SIGNAL = 'signal'
+
+export type SignalAction = 'send'
+
+/** Signal actions in editor order. */
+export const SIGNAL_ACTIONS: { id: SignalAction; label: string; short: string; writes: boolean }[] = [
+  { id: 'send', label: 'Send message', short: 'Send message', writes: true },
+]
+
+export function isSignalStep(step: Pick<Step, 'provider'>): boolean {
+  return step.provider === SIGNAL
+}
+
+/** Short label of a Signal step's action, e.g. "Send message". */
+export function signalActionLabel(step: Pick<Step, 'action'>): string {
+  return SIGNAL_ACTIONS.find((action) => action.id === step.action)?.short ?? step.action ?? 'Signal'
+}
+
+/** True for Signal steps that send a message. */
+export function writesToSignal(step: Step): boolean {
+  return isSignalStep(step) && !!SIGNAL_ACTIONS.find((action) => action.id === step.action)?.writes
+}
+
+/** The group_id placeholder that asks for the group when the run starts (same as leaving it empty). */
+export const SIGNAL_GROUP_INPUT = '{{ input.group_id }}'
+
+/**
+ * Whether running a Signal step again could deliver its message twice: its
+ * latest attempt sent it ("sent") or may have ("unknown"). Null otherwise,
+ * including for previews, which send nothing.
+ */
+export function signalResendRisk(run: Pick<Run, 'steps' | 'attempts'>, stepId: string): 'sent' | 'unknown' | null {
+  const index = run.steps.findIndex((step) => step.id === stepId)
+  if (index < 0 || !isSignalStep(run.steps[index]!)) return null
+  const latest = [...run.attempts].reverse().find((attempt) => attempt.step === index)
+  if (!latest) return null
+  if (latest.deliveryUnknown) return 'unknown'
+  if (latest.state !== 'succeeded') return null
+  try {
+    const out = JSON.parse(latest.output) as { dryRun?: unknown }
+    return out.dryRun === false ? 'sent' : null
+  } catch {
+    return null
+  }
+}
+
+/** The confirmation shown before a Signal message may be sent a second time. */
+export function signalResendWarning(stepId: string, risk: 'sent' | 'unknown'): string {
+  const what = risk === 'sent' ? 'already sent its message' : 'may already have sent its message (delivery was not confirmed)'
+  return `Signal step "${stepId}" ${what}. Retrying it can deliver the message a second time. Check the group first. Send it again?`
+}
+
+export type SignalDeliveryState = 'preview' | 'accepted' | 'failed' | 'unknown' | 'unavailable'
+
+export interface SignalDeliverySummary {
+  state: SignalDeliveryState
+  label: string
+  detail: string
+  timestamp?: number
+  target?: string
+}
+
+/**
+ * Classifies the delivery outcome of a Signal step attempt so users can
+ * distinguish preview, daemon-accepted, failed, unconfirmed (unknown), and
+ * unavailable states without implying guaranteed recipient delivery.
+ */
+export function signalDeliveryOutcome(step: Pick<Step, 'provider'>, attempt: Attempt | undefined): SignalDeliverySummary | null {
+  if (!isSignalStep(step) || !attempt) return null
+  if (attempt.deliveryUnknown) {
+    return {
+      state: 'unknown',
+      label: 'Delivery not confirmed',
+      detail:
+        'Delivery could not be confirmed: this Signal message may already have been sent. Check the group before retrying; retrying could send a duplicate message.',
+    }
+  }
+  if (attempt.state === 'succeeded') {
+    try {
+      const out = JSON.parse(attempt.output) as {
+        dryRun?: unknown
+        timestamp?: unknown
+        target?: unknown
+        recipients?: unknown
+        failed?: unknown
+      }
+      const target = typeof out.target === 'string' && out.target ? out.target : undefined
+      const timestamp = typeof out.timestamp === 'number' && out.timestamp > 0 ? out.timestamp : undefined
+      if (out.dryRun === true) {
+        return {
+          state: 'preview',
+          label: 'Preview',
+          detail: 'No message was sent. Live delivery requires live mode and explicit run confirmation.',
+          target,
+        }
+      }
+      if (out.dryRun === false) {
+        const failed = typeof out.failed === 'number' && out.failed > 0 ? out.failed : 0
+        const recipients = typeof out.recipients === 'number' && out.recipients > 0 ? out.recipients : 0
+        if (failed > 0) {
+          return {
+            state: 'accepted',
+            label: 'Partially delivered',
+            detail: `Signal daemon accepted the message, but ${failed} of ${recipients || 'its'} recipients could not be sent to. It is not resent automatically; confirming a resend would send it to every recipient again.`,
+            timestamp,
+            target,
+          }
+        }
+        return {
+          state: 'accepted',
+          label: 'Accepted by daemon',
+          detail: 'Signal daemon accepted the message. Daemon acceptance does not guarantee receipt by every group member.',
+          timestamp,
+          target,
+        }
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+  if (attempt.state === 'failed') {
+    if (/not configured|unavailable|unreachable|SIGNAL_CLI_URL|cannot reach|connection refused|not available/i.test(attempt.error)) {
+      return {
+        state: 'unavailable',
+        label: 'Signal unavailable',
+        detail: 'Signal configuration or daemon connection requires attention. No message was sent.',
+      }
+    }
+    return {
+      state: 'failed',
+      label: 'Delivery failed',
+      detail: 'Delivery failed before the Signal daemon accepted the message.',
+    }
+  }
+  return null
+}
+
+/**
+ * True when an HTTP 409 Conflict response from retrying a single Signal step
+ * indicates that explicit resend confirmation (resendSignal=true) is required.
+ */
+export function isSignalResendConflict(error: unknown, step: Pick<Step, 'provider'> | undefined): boolean {
+  if (!(error instanceof ApiError) || error.status !== 409 || !step || !isSignalStep(step)) return false
+  return /confirm.*resend|already.*sent|deliver.*twice|resend/i.test(error.message)
+}
+
+/**
+ * True when a groupId value is the run-start placeholder rather than a static group ID.
+ * Matches the backend (entity.IsSignalGroupInput): only `{{ input.group_id }}` is accepted;
+ * any other template is rejected when the workflow is saved.
+ */
+export function isSignalGroupTemplate(value: string | undefined): boolean {
+  if (!value) return false
+  return /^\{\{\s*input\.group_id\s*\}\}$/.test(value)
+}
+
+/** True for a Signal step whose target group must be selected when the run starts. */
+export function asksForSignalGroup(step: Step): boolean {
+  if (!isSignalStep(step)) return false
+  if (step.action && step.action !== 'send') return false
+  if (step.recipient?.trim()) return false
+  const groupId = step.groupId?.trim() ?? ''
+  return groupId === '' || isSignalGroupTemplate(groupId)
+}
+
 export interface EditableStep extends Step {
   prompt: string
   responseStructure?: string
@@ -205,6 +380,8 @@ export interface Attempt {
   logs?: LogEntry[]
   /** The change the user asked for when this attempt revised the step's output. */
   instruction?: string
+  /** True when a Signal send failed ambiguously and delivery could not be confirmed. */
+  deliveryUnknown?: boolean
 }
 
 /** How long a step usually takes: the median of its recent succeeded attempts. */
@@ -226,6 +403,10 @@ export interface Run extends RunSummary {
   jiraProject?: string
   /** Jira issue keys given at start, by Jira step ID. */
   jiraIssues?: Record<string, string>
+  /** Signal group IDs given at start, by Signal step ID. */
+  signalGroups?: Record<string, string>
+  /** True when the run was started with explicit authorization for live Signal notifications. */
+  signalAllowWrites?: boolean
   steps: Step[]
   attempts: Attempt[]
   /** Step IDs that cannot start because a step they need stopped without succeeding. */
@@ -398,6 +579,7 @@ export const api = {
     workspace?: string,
     github?: RunGitHub,
     jira?: RunJira,
+    signal?: SignalRunInputs,
     profiles?: Record<string, string>,
   ) =>
     request<{ id: string }>('POST', '/runs', {
@@ -410,6 +592,19 @@ export const api = {
       pullRequests: github?.pullRequests && Object.keys(github.pullRequests).length ? github.pullRequests : undefined,
       jiraProject: jira?.project || undefined,
       jiraIssues: jira?.issues && Object.keys(jira.issues).length ? jira.issues : undefined,
+      signalGroups:
+        signal?.signalGroups && Object.keys(signal.signalGroups).length ? signal.signalGroups : undefined,
+      signalAllowWrites: signal?.signalAllowWrites !== undefined ? signal.signalAllowWrites : undefined,
+    }),
+  /** Signal daemon configuration and reachability status. */
+  signalStatus: () => request<SignalStatus>('GET', '/integrations/signal/status'),
+  /** Eligible Signal groups for the configured daemon account, sorted by name. */
+  signalGroups: () => request<SignalGroup[]>('GET', '/integrations/signal/groups'),
+  /** Preview or send a predefined Signal test message to an eligible group. */
+  signalTest: (body: SignalTestRequest) =>
+    request<SignalTestResult>('POST', '/integrations/signal/test', {
+      groupId: body.groupId,
+      allowWrites: body.allowWrites ?? false,
     }),
   /** The Jira user the app's credentials belong to. Fails with 503 when Jira is not connected. */
   jiraAccount: () => request<{ name: string; site: string }>('GET', '/jira/account'),
@@ -453,8 +648,15 @@ export const api = {
   /** Pick a paused run up again: stopped steps resume their sessions, the rest run as usual. */
   resumeRun: (id: string) => request<void>('POST', `/runs/${encodeURIComponent(id)}/resume`),
   /** Retry every unfinished step, or with step, only that step and the steps that need it. */
-  retryRun: (id: string, step?: string) =>
-    request<void>('POST', `/runs/${encodeURIComponent(id)}/retry${step ? `?step=${encodeURIComponent(step)}` : ''}`),
+  /**
+   * Retry the run, or one step and what needs it. resendSignal confirms
+   * sending a Signal message again that was, or may have been, delivered.
+   */
+  retryRun: (id: string, step?: string, resendSignal = false) =>
+    request<void>(
+      'POST',
+      `/runs/${encodeURIComponent(id)}/retry${step ? `?step=${encodeURIComponent(step)}${resendSignal ? '&resendSignal=true' : ''}` : ''}`,
+    ),
   /**
    * Finish a stopped step from its partial output instead of starting it over.
    * Without step, every step with partial output continues.
@@ -519,6 +721,34 @@ export interface RunGitHub {
   repo?: string
   /** Pull request numbers by GitHub step ID. */
   pullRequests?: Record<string, number>
+}
+
+export interface SignalStatus {
+  configured: boolean
+  reachable: boolean
+  account: string
+  liveWritesEnabled: boolean
+}
+
+export interface SignalGroup {
+  id: string
+  name: string
+}
+
+export interface SignalTestRequest {
+  groupId: string
+  allowWrites?: boolean
+}
+
+export interface SignalTestResult {
+  timestamp: number
+  target: string
+  dryRun: boolean
+}
+
+export interface SignalRunInputs {
+  signalGroups?: Record<string, string>
+  signalAllowWrites?: boolean
 }
 
 export interface Repository {

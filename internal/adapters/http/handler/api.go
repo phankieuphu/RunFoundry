@@ -56,6 +56,13 @@ type stepJSON struct {
 	Project   string `json:"project,omitempty"`
 	Issue     string `json:"issue,omitempty"`
 	IssueType string `json:"issueType,omitempty"`
+	// The Signal fields describe a Signal step (provider "signal"). An
+	// empty groupId with no recipient asks for a group at run start.
+	GroupID   string `json:"groupId,omitempty"`
+	Recipient string `json:"recipient,omitempty"`
+	Message   string `json:"message,omitempty"`
+	// Attachments are file names relative to SIGNAL_ATTACHMENTS_DIR.
+	Attachments []string `json:"attachments,omitempty"`
 	// Uses names the workflow a Run workflow step runs, and Brief is its
 	// brief template (empty: the parent's brief). In a run, Group is the Run
 	// workflow step a step belongs to.
@@ -105,6 +112,8 @@ type attemptJSON struct {
 	Instruction string `json:"instruction,omitempty"`
 	// Profile is the provider profile the attempt ran as.
 	Profile string `json:"profile,omitempty"`
+	// DeliveryUnknown marks a Signal send that may have been delivered.
+	DeliveryUnknown bool `json:"deliveryUnknown,omitempty"`
 }
 
 type runJSON struct {
@@ -131,6 +140,9 @@ type runJSON struct {
 	// Stale lists steps that succeeded on work that has since run again;
 	// they run again on Retry or Continue.
 	Stale []string `json:"stale"`
+	// SignalGroups and SignalAllowWrites are what Signal steps use.
+	SignalGroups      map[string]string `json:"signalGroups,omitempty"`
+	SignalAllowWrites bool              `json:"signalAllowWrites,omitempty"`
 }
 
 type startRequest struct {
@@ -152,6 +164,11 @@ type startRequest struct {
 	// account. Profiles maps providers to the profile the run uses.
 	GitHubAccount string            `json:"githubAccount"`
 	Profiles      map[string]string `json:"profiles"`
+	// SignalGroups maps Signal step IDs to base64 group IDs, for steps whose
+	// workflow leaves the group to the run. SignalAllowWrites confirms live
+	// sends; it is ignored in demo mode.
+	SignalGroups      map[string]string `json:"signalGroups"`
+	SignalAllowWrites bool              `json:"signalAllowWrites"`
 }
 
 type startResponse struct {
@@ -203,6 +220,7 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		GitHubRepo: request.GitHubRepo, PullRequests: request.PullRequests,
 		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
 		GitHubAccount: request.GitHubAccount, Profiles: request.Profiles,
+		SignalGroups: request.SignalGroups, SignalAllowWrites: request.SignalAllowWrites,
 	})
 	if err != nil {
 		actionError(w, err)
@@ -246,10 +264,25 @@ func (h *handler) resumeRun(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
 	// ?step= retries that one step and the steps that need it; without it,
-	// every unfinished step.
+	// every unfinished step. ?resendSignal=true confirms sending a Signal
+	// message again that was, or may have been, delivered already.
+	// The confirmation is strict: anything but "true" or "false" is
+	// refused rather than read as no, and it only applies to one step.
+	query := r.URL.Query()
+	resend := false
+	if values, ok := query["resendSignal"]; ok {
+		if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+			writeError(w, http.StatusBadRequest, "resendSignal must be true or false")
+			return
+		}
+		resend = values[0] == "true"
+	}
 	retry := h.service.Retry
-	if step := r.URL.Query().Get("step"); step != "" {
-		retry = func(id string) error { return h.service.RetryStep(id, step) }
+	if step := query.Get("step"); step != "" {
+		retry = func(id string) error { return h.service.RetryStep(id, step, resend) }
+	} else if resend {
+		writeError(w, http.StatusBadRequest, "resendSignal confirms one Signal step; retry it with ?step=")
+		return
 	}
 	if err := retry(r.PathValue("id")); err != nil {
 		actionError(w, err)
@@ -316,6 +349,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,
+			GroupID: step.GroupID, Recipient: step.Recipient, Message: step.Message, Attachments: step.Attachments,
 			Uses: step.Uses, Brief: step.With["brief"], Group: step.Group,
 		}
 	}
@@ -336,6 +370,8 @@ func toRunJSON(run entity.Run) runJSON {
 			Error:       attempt.Error,
 			Instruction: attempt.Instruction,
 			Profile:     attempt.Profile,
+
+			DeliveryUnknown: attempt.DeliveryUnknown,
 		}
 		if !attempt.StartedAt.IsZero() {
 			t := attempt.StartedAt
@@ -397,6 +433,9 @@ func toRunJSON(run entity.Run) runJSON {
 		Blocked:        blocked,
 		Continuable:    continuable,
 		Stale:          stale,
+
+		SignalGroups:      run.SignalGroups,
+		SignalAllowWrites: run.SignalAllowWrites,
 	}
 }
 
@@ -444,7 +483,7 @@ func actionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, entity.ErrBusy), errors.Is(err, entity.ErrChatBusy), errors.Is(err, entity.ErrState),
 		errors.Is(err, entity.ErrWorkflowExists), errors.Is(err, entity.ErrWorkflowReadOnly):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, entity.ErrGitHubUnavailable), errors.Is(err, entity.ErrJiraUnavailable):
+	case errors.Is(err, entity.ErrGitHubUnavailable), errors.Is(err, entity.ErrJiraUnavailable), errors.Is(err, entity.ErrSignalUnavailable):
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		log.Print(err)

@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, githubActionLabel, isGitHubStep, isJiraStep, jiraActionLabel, runStepsOf, type Workflow } from '@/api/client'
+import {
+  api,
+  asksForSignalGroup,
+  errorMessage,
+  githubActionLabel,
+  isGitHubStep,
+  isJiraStep,
+  isSignalStep,
+  jiraActionLabel,
+  runStepsOf,
+  signalActionLabel,
+  type SignalRunInputs,
+  type Workflow,
+} from '@/api/client'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
 import RunAccounts from '@/components/RunAccounts.vue'
+import SignalFields from '@/components/SignalFields.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { parallelGroups } from '@/lib/parallel'
 import {
@@ -33,18 +47,32 @@ const profiles = ref<Record<string, string>>({})
 const pullRequests = ref<Record<string, number | undefined>>({})
 const jiraProject = ref('')
 const jiraIssues = ref<Record<string, string>>({})
+const signalGroups = ref<Record<string, string>>({})
+const signalAllowWrites = ref(false)
+const runSteps = computed(() => (workflow.value ? runStepsOf(workflow.value) : []))
 // The repository source only matters when a GitHub step has no repo of its own.
 const needsRepo = computed(
-  () => (workflow.value ? runStepsOf(workflow.value) : []).some((step) => isGitHubStep(step) && !step.repo),
+  () => runSteps.value.some((step) => isGitHubStep(step) && !step.repo),
+)
+const signalSteps = computed(() => runSteps.value.filter(isSignalStep))
+const requiredSignalGroupSteps = computed(() => signalSteps.value.filter(asksForSignalGroup))
+const hasRequiredSignalGroups = computed(() =>
+  requiredSignalGroupSteps.value.every((step) => Boolean(signalGroups.value[step.id])),
 )
 // Steps that wait for the same steps start together; the preview stacks them.
 const stepGroups = computed(() => (workflow.value ? parallelGroups(workflow.value.steps, (step) => step.needs) : []))
 const submitting = ref(false)
-const canStart = computed(() => !submitting.value && (brief.value.trim() !== '' || attachedFiles.value.length > 0))
+const canStart = computed(
+  () =>
+    !submitting.value &&
+    (brief.value.trim() !== '' || attachedFiles.value.length > 0) &&
+    hasRequiredSignalGroups.value,
+)
 
 function stepKind(step: Workflow['steps'][number]): string {
   if (step.uses) return `runs ${step.uses}`
   if (isJiraStep(step)) return `jira ${jiraActionLabel(step)}`
+  if (isSignalStep(step)) return `signal ${signalActionLabel(step)}`
   return isGitHubStep(step) ? `github ${githubActionLabel(step)}` : step.provider
 }
 const submitError = ref('')
@@ -135,11 +163,26 @@ async function start() {
     const composedBrief = composePromptWithFiles(brief.value, attachedFiles.value)
     const numbers: Record<string, number> = {}
     for (const [step, n] of Object.entries(pullRequests.value)) if (n) numbers[step] = n
-    const { id } = await api.startRun(props.id, { brief: composedBrief }, workspace.value, {
-      account: githubAccount.value,
-      repo: needsRepo.value ? githubRepo.value : undefined,
-      pullRequests: numbers,
-    }, { project: jiraProject.value, issues: jiraIssues.value }, profiles.value)
+    const signalPayload: SignalRunInputs | undefined = signalSteps.value.length
+      ? {
+          signalGroups: Object.keys(signalGroups.value).length ? signalGroups.value : undefined,
+          signalAllowWrites: signalAllowWrites.value,
+        }
+      : undefined
+    const { id } = await api.startRun(
+      props.id,
+      { brief: composedBrief },
+      workspace.value,
+      {
+        ...(githubAccount.value ? { account: githubAccount.value } : {}),
+        repo: needsRepo.value ? githubRepo.value : undefined,
+        pullRequests: numbers,
+      },
+      { project: jiraProject.value, issues: jiraIssues.value },
+      signalPayload,
+      // Only chosen profiles are sent: none keeps every provider's default sign-in.
+      ...(Object.keys(profiles.value).length ? [profiles.value] : []),
+    )
     await router.push({ name: 'run', params: { id } })
   } catch (e) {
     submitError.value = errorMessage(e)
@@ -239,7 +282,15 @@ function onKeydown(event: KeyboardEvent) {
         <JiraFields
           v-model:project="jiraProject"
           v-model:issues="jiraIssues"
-          :steps="runStepsOf(workflow)"
+          :steps="runSteps"
+          :disabled="submitting"
+          class="field"
+        />
+        <SignalFields
+          v-if="signalSteps.length"
+          v-model:groups="signalGroups"
+          v-model:allow-writes="signalAllowWrites"
+          :steps="runSteps"
           :disabled="submitting"
           class="field"
         />

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { nextTick, ref, useId, watch } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -18,21 +18,78 @@ const props = withDefaults(
 const emit = defineEmits<{ confirm: []; cancel: [] }>()
 
 const dialog = ref<HTMLDialogElement>()
+const cancelButton = ref<HTMLButtonElement>()
+const titleId = `confirm-title-${useId()}`
+const messageId = `confirm-message-${useId()}`
+
+let previousFocus: HTMLElement | null = null
+
+function openDialog() {
+  const el = dialog.value
+  if (!el) return
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (!el.open) {
+    if (typeof el.showModal === 'function') el.showModal()
+    else el.setAttribute('open', '')
+  }
+  void nextTick(() => {
+    cancelButton.value?.focus()
+  })
+}
+
+function closeDialog() {
+  const el = dialog.value
+  if (el?.open) {
+    if (typeof el.close === 'function') el.close()
+    else el.removeAttribute('open')
+  }
+  const target = previousFocus
+  previousFocus = null
+  if (target && target.isConnected && !target.hasAttribute('disabled')) {
+    void nextTick(() => {
+      target.focus()
+    })
+  }
+}
 
 watch(
   () => props.open,
   (open) => {
-    if (!dialog.value) return
-    if (open && !dialog.value.open) dialog.value.showModal()
-    if (!open && dialog.value.open) dialog.value.close()
+    if (open) openDialog()
+    else closeDialog()
   },
-  { flush: 'post' },
+  { flush: 'post', immediate: true },
 )
 
 // Escape fires "cancel" on the native dialog; keep it open while busy.
 function onCancel(event: Event) {
   event.preventDefault()
   if (!props.busy) emit('cancel')
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (!props.busy) emit('cancel')
+    return
+  }
+  if (event.key !== 'Tab' || !dialog.value) return
+  const focusable = Array.from(
+    dialog.value.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+  )
+  if (focusable.length === 0) return
+  const first = focusable[0]!
+  const last = focusable[focusable.length - 1]!
+  const active = document.activeElement as HTMLElement | null
+  if (event.shiftKey) {
+    if (!active || active === first || !dialog.value.contains(active)) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (!active || active === last || !dialog.value.contains(active)) {
+    event.preventDefault()
+    first.focus()
+  }
 }
 
 // A click on the backdrop targets the dialog element itself.
@@ -42,7 +99,17 @@ function onBackdropClick(event: MouseEvent) {
 </script>
 
 <template>
-  <dialog ref="dialog" class="confirm-dialog" data-testid="confirm-dialog" aria-labelledby="confirm-title" @cancel="onCancel" @click="onBackdropClick">
+  <dialog
+    ref="dialog"
+    class="confirm-dialog"
+    data-testid="confirm-dialog"
+    aria-modal="true"
+    :aria-labelledby="titleId"
+    :aria-describedby="messageId"
+    @cancel="onCancel"
+    @keydown="onKeydown"
+    @click="onBackdropClick"
+  >
     <article class="confirm-card">
       <div class="confirm-body">
         <div v-if="danger" class="danger-icon" aria-hidden="true">
@@ -53,13 +120,20 @@ function onBackdropClick(event: MouseEvent) {
           </svg>
         </div>
         <div class="confirm-text">
-          <h3 id="confirm-title">{{ title }}</h3>
-          <p class="confirm-message">{{ message }}</p>
+          <h3 :id="titleId">{{ title }}</h3>
+          <p :id="messageId" class="confirm-message">{{ message }}</p>
           <p v-if="error" role="alert" class="confirm-error" data-testid="confirm-dialog-error">{{ error }}</p>
         </div>
       </div>
       <footer class="confirm-footer">
-        <button type="button" class="btn-cancel" :disabled="busy" data-testid="confirm-dialog-cancel" @click="emit('cancel')">
+        <button
+          ref="cancelButton"
+          type="button"
+          class="btn-cancel"
+          :disabled="busy"
+          data-testid="confirm-dialog-cancel"
+          @click="emit('cancel')"
+        >
           {{ cancelLabel }}
         </button>
         <button
@@ -138,6 +212,7 @@ h3 {
 }
 .confirm-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
   margin: 0;
@@ -155,6 +230,16 @@ h3 {
   font-weight: 500;
   cursor: pointer;
   box-shadow: none;
+}
+.btn-cancel:focus-visible,
+.btn-confirm:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
+.btn-cancel:disabled,
+.btn-confirm:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .btn-cancel {
   border: 1px solid var(--app-border);

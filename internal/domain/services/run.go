@@ -60,6 +60,14 @@ type RunService struct {
 	github ports.GitHub
 	// jira reads and writes Jira for Jira steps; nil rejects them.
 	jira ports.Jira
+	// signal sends messages for Signal steps; nil rejects them. signalLive
+	// is true when this process may really send (live mode); runs must
+	// also confirm it.
+	signal     ports.Signal
+	signalLive bool
+	// signalAttachments is the only folder Signal steps attach files from;
+	// empty refuses attachments.
+	signalAttachments string
 	// workflows finds the workflows Run workflow steps run; nil rejects them.
 	workflows entity.WorkflowLookup
 	// commands runs step checks; nil skips them and always calls the agent.
@@ -133,6 +141,11 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 	if err != nil {
 		return nil, err
 	}
+	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
+		titles: make(map[string]string)}
+	for _, option := range options {
+		option(service)
+	}
 	for _, run := range runs {
 		if run.State == entity.Running {
 			run, err = repository.Get(run.ID)
@@ -142,18 +155,22 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 			run.State = entity.Interrupted
 			// Keep the partial output saved before the stop; Continue can use it.
 			for i, attempt := range run.Attempts {
+				if attempt.State != entity.Running {
+					continue
+				}
 				run.FinishAttempt(i, entity.Interrupted, attempt.Output, "application stopped")
+				// A live Signal send cut off by the stop may have been
+				// delivered. A preview sent nothing, so it may run again.
+				if step := attempt.Step; step >= 0 && step < len(run.Definition.Steps) &&
+					run.Definition.Steps[step].IsSignal() && entity.SignalWritesAllowed(service.signalLive, run.SignalAllowWrites) {
+					run.Attempts[i].DeliveryUnknown = true
+				}
 			}
 			if err := repository.Save(run); err != nil {
 				return nil, err
 			}
 			logger.Warn("run interrupted by previous shutdown", "run", run.ID, "workflow", run.Definition.ID)
 		}
-	}
-	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
-		titles: make(map[string]string)}
-	for _, option := range options {
-		option(service)
 	}
 	return service, nil
 }
@@ -281,8 +298,14 @@ func (s *RunService) validateKind(step entity.Step, expanded bool) error {
 	if step.IsGitHub() {
 		return s.validateGitHub(step)
 	}
+	if !step.IsSignal() && (step.GroupID != "" || step.Recipient != "" || step.Message != "" || len(step.Attachments) != 0) {
+		return fmt.Errorf("step %q: group_id, recipient and message are only for provider %q", step.ID, entity.ProviderSignal)
+	}
 	if step.IsJira() {
 		return s.validateJira(step)
+	}
+	if step.IsSignal() {
+		return s.validateSignal(step)
 	}
 	if strings.TrimSpace(step.Prompt) == "" {
 		return fmt.Errorf("invalid or duplicate step %q", step.ID)
@@ -307,7 +330,7 @@ const maxCheckBytes = 4 << 10
 // validateStepExtras checks check, profile and github_account: check and
 // profile are only for agent steps, github_account for agent and GitHub steps.
 func validateStepExtras(step entity.Step) error {
-	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
 	if step.Check != "" {
 		if !agent {
 			return fmt.Errorf("step %q: check is only for agent steps", step.ID)
@@ -343,7 +366,7 @@ func validateModel(step entity.Step) error {
 	if step.Model == "" && step.Effort == "" {
 		return nil
 	}
-	if step.Uses != "" || step.IsGitHub() || step.IsJira() {
+	if step.Uses != "" || step.IsGitHub() || step.IsJira() || step.IsSignal() {
 		return fmt.Errorf("step %q: model and effort are only for agent steps", step.ID)
 	}
 	if step.Model != "" && !modelName.MatchString(step.Model) {
@@ -425,6 +448,10 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	if err != nil {
 		return "", err
 	}
+	signalGroups, err := s.signalInputs(def, input.SignalGroups)
+	if err != nil {
+		return "", err
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return "", err
@@ -440,9 +467,10 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		ID: hex.EncodeToString(id[:]), Title: entity.ChatTitle(brief), Definition: def, Brief: brief, Workspace: workspace,
 		GitHubRepo: repo, PullRequests: pulls, JiraProject: project, JiraIssues: issues, Created: time.Now().UTC(),
 		GitHubAccount: account, Profiles: profiles,
+		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	if err := s.launch(run, nil, nil, nil); err != nil {
+	if err := s.launch(run, nil, nil, nil, nil); err != nil {
 		return "", err
 	}
 	if s.titler != nil {
@@ -495,7 +523,7 @@ func (s *RunService) profileInputs(def entity.Definition, chosen map[string]stri
 // hasAgentSteps reports whether def calls an AI, which is what needs a folder.
 func hasAgentSteps(def entity.Definition) bool {
 	return slices.ContainsFunc(def.Steps, func(step entity.Step) bool {
-		return step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+		return step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
 	})
 }
 
@@ -615,10 +643,13 @@ func (s *RunService) Retry(id string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, nil, nil)
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
+		return err
+	}
+	return s.launch(run, nil, nil, nil, sentSignals(run, -1))
 }
 
-func (s *RunService) RetryStep(id, step string) error {
+func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run, err := s.repository.Get(id)
@@ -628,7 +659,7 @@ func (s *RunService) RetryStep(id, step string) error {
 	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
 	if run.State == entity.Running && s.active == id && index >= 0 {
 		// Parallel steps are still running: the failed step joins them.
-		request := retryRequest{index: index, reply: make(chan error, 1)}
+		request := retryRequest{index: index, resendSignal: resendSignal, reply: make(chan error, 1)}
 		retryNow, done := s.retryNow, s.done
 		s.mu.Unlock()
 		defer s.mu.Lock()
@@ -656,7 +687,18 @@ func (s *RunService) RetryStep(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, downstream(run.Definition, index), nil)
+	// Retrying a Signal step that sent, or may have sent, its message sends
+	// it again only when the user confirms that on purpose. Signal steps
+	// after it that already sent are kept, not repeated; ones that may have
+	// sent stop the retry.
+	if err := s.confirmResend(run, index, resendSignal); err != nil {
+		return err
+	}
+	only := downstream(run.Definition, index)
+	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
+		return err
+	}
+	return s.launch(run, nil, only, nil, sentSignals(run, index))
 }
 
 // Revise runs succeeded agent step again with the user's message, so the
@@ -681,7 +723,7 @@ func (s *RunService) Revise(id, step, message string) error {
 		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
 	}
 	target := run.Definition.Steps[index]
-	if target.Uses != "" || target.IsGitHub() || target.IsJira() {
+	if target.Uses != "" || target.IsGitHub() || target.IsJira() || target.IsSignal() {
 		return fmt.Errorf("%w: only agent steps can be revised", entity.ErrInvalid)
 	}
 	output, done := run.Outputs()[step]
@@ -691,7 +733,13 @@ func (s *RunService) Revise(id, step, message string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, nil, downstream(run.Definition, index), map[int]revision{index: {instruction: message, output: output}})
+	// Signal steps after it that already sent keep their result; ones that
+	// may have sent stop the revision, as for Retry step.
+	only := downstream(run.Definition, index)
+	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
+		return err
+	}
+	return s.launch(run, nil, only, map[int]revision{index: {instruction: message, output: output}}, sentSignals(run, index))
 }
 
 // downstream returns step index and every step that needs it, directly or
@@ -745,15 +793,20 @@ func (s *RunService) Continue(id, step string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
-	return s.launch(run, partials, nil, nil)
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
+		return err
+	}
+	return s.launch(run, partials, nil, nil, sentSignals(run, -1))
 }
 
 // launch starts executing run. resume maps step indexes to partial output
 // that the provider is asked to continue instead of starting over.
 // launch executes run's unfinished steps. only, when not nil, limits which
 // steps may start. revise maps step indexes to the change the user asked
-// for in their succeeded output.
-func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision) error {
+// for in their succeeded output. sent holds the Signal steps that already
+// sent their message: they keep their result instead of sending again.
+func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
+	sent map[int]bool) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
 	}
@@ -796,7 +849,7 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
 	s.retryNow = make(chan retryRequest)
-	go s.execute(ctx, run, resume, only, revise, s.retryNow)
+	go s.execute(ctx, run, resume, only, revise, sent, s.retryNow)
 	return nil
 }
 
@@ -842,9 +895,13 @@ func (s *RunService) Resume(id string) error {
 	if err := s.validateSteps(run.Definition, true); err != nil {
 		return err
 	}
+	// A Signal send stopped by the pause may have been delivered.
+	if err := uncertainError(signalUncertain(run, nil, -1)); err != nil {
+		return err
+	}
 	// Steps stopped with a session or partial output pick up from there;
 	// the rest of the unfinished steps start as usual.
-	return s.launch(run, run.ContinuablePartials(), nil, nil)
+	return s.launch(run, run.ContinuablePartials(), nil, nil, sentSignals(run, -1))
 }
 
 func (s *RunService) Close() error {
@@ -946,7 +1003,7 @@ const (
 // retryWhileRunning puts failed step i back in line, with the steps that
 // need it, while the run's other steps keep running. Like Retry step, it
 // starts the step over.
-func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prerequisites [][]int, only map[int]bool, resume map[int]string) error {
+func (s *RunService) retryWhileRunning(run entity.Run, i int, resendSignal bool, status []int, prerequisites [][]int, only map[int]bool, resume map[int]string) error {
 	step := run.Definition.Steps[i]
 	switch {
 	case step.Uses != "":
@@ -962,6 +1019,9 @@ func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prer
 		}
 	}
 	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	if err := s.confirmResend(run, i, resendSignal); err != nil {
 		return err
 	}
 	delete(resume, i)
@@ -984,11 +1044,14 @@ func (s *RunService) retryWhileRunning(run entity.Run, i int, status []int, prer
 // retryRequest asks a running execution to retry its failed step index.
 type retryRequest struct {
 	index int
-	reply chan error
+	// resendSignal confirms sending a Signal message again that may
+	// already have been delivered.
+	resendSignal bool
+	reply        chan error
 }
 
 func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
-	retryNow <-chan retryRequest) {
+	sent map[int]bool, retryNow <-chan retryRequest) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -1061,6 +1124,16 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			if !ready(i) {
 				continue
 			}
+			if sent[i] {
+				// The message went out before: keep that result. Steps
+				// after it may start now, in this same pass.
+				if last := lastAttemptOf(run, i); last != nil {
+					outputs[steps[i].ID] = last.Output
+				}
+				status[i] = stepDone
+				runLog.Info("Signal step already sent its message; keeping its result", "step", steps[i].ID)
+				continue
+			}
 			prefix, continuing := resume[i]
 			// An automatic retry of a revision resumes its session when it
 			// kept one, or asks for the revision again.
@@ -1095,7 +1168,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			continue
 		case request := <-retryNow:
 			s.mu.Lock()
-			request.reply <- s.retryWhileRunning(run, request.index, status, prerequisites, only, resume)
+			request.reply <- s.retryWhileRunning(run, request.index, request.resendSignal, status, prerequisites, only, resume)
 			s.mu.Unlock()
 			continue
 		}
@@ -1105,11 +1178,18 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		s.mu.Lock()
 		stepLog := runLog.With("step", step.ID, "index", result.step, "provider", step.Provider,
 			"attempt", stepAttempts(run, result.step))
+		// A Signal message the daemon accepted counts as sent even when the
+		// run was stopped right after, so it is not sent again.
+		sentSignal := step.IsSignal() && result.err == nil && result.output != ""
 		switch {
-		case stepCtx.Err() != nil:
+		case stepCtx.Err() != nil && !sentSignal:
 			stopped := s.cancellationState()
 			run.AppendLog(result.attempt, "warn", fmt.Sprintf("Step stopped (%s) after %s%s", stopped, elapsed, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, stopped, result.partial, stepCtx.Err().Error())
+			if deliveryUnknown(step, result.err) {
+				run.Attempts[result.attempt].DeliveryUnknown = true
+				run.AppendLog(result.attempt, "warn", entity.ErrSignalDeliveryUnknown.Error())
+			}
 			status[result.step] = stepStopped
 			stepLog.Warn("step stopped", "state", stopped, "duration", elapsed)
 		case result.err != nil:
@@ -1121,7 +1201,16 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			run.AppendLog(result.attempt, "error", fmt.Sprintf("Step failed after %s: %s%s", elapsed, detail, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, entity.Failed, result.partial, detail)
 			stepLog.Error("step failed", "duration", elapsed, "error", detail, "partial_bytes", len(result.partial))
-			if allowed := run.Definition.RetriesOf(result.step); retried[result.step] < allowed && !broken {
+			allowed := run.Definition.RetriesOf(result.step)
+			if deliveryUnknown(step, result.err) {
+				run.Attempts[result.attempt].DeliveryUnknown = true
+			}
+			if step.IsSignal() && allowed > 0 {
+				// A repeated send could deliver the message twice.
+				run.AppendLog(result.attempt, "warn", "Signal steps are not retried automatically; retry the step yourself if the message should be sent")
+				allowed = 0
+			}
+			if retried[result.step] < allowed && !broken {
 				retried[result.step]++
 				delay := s.retryDelay(retried[result.step])
 				run.AppendLog(result.attempt, "warn", fmt.Sprintf("Retrying automatically in %s (retry %d of %d)", delay, retried[result.step], allowed))
@@ -1152,6 +1241,10 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			outputs[step.ID] = result.output
 			run.AppendLog(result.attempt, "info", fmt.Sprintf("Step succeeded in %s (%d bytes output)", elapsed, len(result.output)))
 			run.FinishAttempt(result.attempt, entity.Succeeded, result.output, "")
+			if note := partialDeliveryNote(step, result.output); note != "" {
+				run.AppendLog(result.attempt, "warn", note)
+				stepLog.Warn("Signal message reached only some recipients")
+			}
 			status[result.step] = stepDone
 			stepLog.Info("step succeeded", "duration", elapsed, "output_bytes", len(result.output))
 		}
@@ -1195,6 +1288,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 type stepCall struct {
 	github githubCall
 	jira   jiraCall
+	signal signalCall
 	// session is the CLI session an agent step resumes on Continue.
 	session string
 	// precheck runs the step's check before the agent: only for a fresh
@@ -1231,6 +1325,8 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 		started = fmt.Sprintf("Step %q started (github %s, timeout=%s)", step.ID, step.Action, timeout)
 	case step.IsJira():
 		started = fmt.Sprintf("Step %q started (jira %s, timeout=%s)", step.ID, step.Action, timeout)
+	case step.IsSignal():
+		started = fmt.Sprintf("Step %q started (signal %s, timeout=%s)", step.ID, step.Action, timeout)
 	}
 	// An earlier attempt of a GitHub write may have created the item already.
 	retried := slices.ContainsFunc(run.Attempts, func(a entity.Attempt) bool { return a.Step == i })
@@ -1241,7 +1337,7 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 			break
 		}
 	}
-	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira()
+	agent := step.Uses == "" && !step.IsGitHub() && !step.IsJira() && !step.IsSignal()
 	instruction := ""
 	if agent {
 		instruction = change.instruction
@@ -1293,6 +1389,13 @@ func (s *RunService) startAttempt(run *entity.Run, i int, prefix string, continu
 			run.AppendLog(attempt, "info", call.describe())
 		}
 		return attempt, "", stepCall{jira: call}, err
+	}
+	if step.IsSignal() {
+		call, err := s.prepareSignal(*run, step, outputs)
+		if err == nil {
+			run.AppendLog(attempt, "info", call.describe())
+		}
+		return attempt, "", stepCall{signal: call}, err
 	}
 	if run.Workspace != "" {
 		run.AppendLog(attempt, "info", "Working directory: "+run.Workspace)
@@ -1380,6 +1483,19 @@ func (s *RunService) runStep(ctx context.Context, runLog *slog.Logger, run *enti
 			if err == nil {
 				err = stepCtx.Err()
 			}
+			cancel()
+		}
+		results <- stepResult{step: i, attempt: attempt, output: output, err: err, elapsed: time.Since(started)}
+		return
+	}
+	if step.IsSignal() {
+		if err == nil {
+			timeout, _ := stepTimeout(step)
+			// The destination and message are never logged.
+			runLog.Info("step started", "step", step.ID, "index", i, "provider", step.Provider, "action", step.Action,
+				"target", call.signal.target(), "live", call.signal.live)
+			stepCtx, cancel := context.WithTimeout(ctx, timeout)
+			output, err = s.runSignal(stepCtx, call.signal)
 			cancel()
 		}
 		results <- stepResult{step: i, attempt: attempt, output: output, err: err, elapsed: time.Since(started)}

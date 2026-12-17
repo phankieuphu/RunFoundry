@@ -24,6 +24,11 @@ type RunInput struct {
 	GitHubAccount string
 	// Profiles maps a provider to the profile its steps run as.
 	Profiles map[string]string
+	// SignalGroups maps Signal step IDs to base64 group IDs.
+	SignalGroups map[string]string
+	// SignalAllowWrites confirms that Signal steps may really send; it
+	// counts only while the app runs live.
+	SignalAllowWrites bool
 }
 
 // GitHubTarget returns the repository a GitHub step uses in this run and, for

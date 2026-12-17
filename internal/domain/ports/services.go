@@ -36,8 +36,10 @@ type RunService interface {
 	// RetryStep runs one step of a failed or interrupted run again from
 	// scratch, then every step after it that needs it, even steps that
 	// succeeded before. Other unfinished steps stay as they are. The step's
-	// own prerequisites must have succeeded.
-	RetryStep(id, step string) error
+	// own prerequisites must have succeeded. A Signal step that sent, or
+	// may have sent, its message is only sent again with resendSignal;
+	// otherwise it returns entity.ErrSignalResendUnconfirmed.
+	RetryStep(id, step string, resendSignal bool) error
 	// Revise asks an agent step that already succeeded to change its output
 	// as message says, then runs every step after it that needs it again.
 	// The step resumes its CLI session when it kept one; otherwise it gets

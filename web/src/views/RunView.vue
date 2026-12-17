@@ -1,7 +1,20 @@
 <script setup lang="ts">
 import { refreshRuns } from '@/stores/runs'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { api, errorMessage, type Attempt, type Run, type RunState, type StepEstimate } from '@/api/client'
+import {
+  api,
+  errorMessage,
+  isSignalResendConflict,
+  isSignalStep,
+  signalActionLabel,
+  signalDeliveryOutcome,
+  signalResendRisk,
+  type Attempt,
+  type Run,
+  type RunState,
+  type StepEstimate,
+} from '@/api/client'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import PipelineGraph from '@/components/PipelineGraph.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import RichMessage from '@/components/RichMessage.vue'
@@ -66,6 +79,7 @@ const progressPct = computed(() => {
 })
 
 const hasResults = computed(() => run.value?.attempts.some((a) => Boolean(a.output)) ?? false)
+const hasSignalSteps = computed(() => run.value?.steps.some(isSignalStep) ?? false)
 
 interface FlattenedLog {
   time: string
@@ -306,7 +320,97 @@ async function load() {
   }
 }
 
+function formatDeliveryTime(ms: number): string {
+  try {
+    return new Date(ms).toLocaleString()
+  } catch {
+    return String(ms)
+  }
+}
+
+const resendDialogStep = ref<string | null>(null)
+const resendDialogRisk = ref<'sent' | 'unknown'>('sent')
+const resendDialogNotice = ref('')
+const resendDialogError = ref('')
+
+const resendDialogMessage = computed(() => {
+  if (resendDialogNotice.value) return resendDialogNotice.value
+  const step = resendDialogStep.value
+  if (!step) return ''
+  if (resendDialogRisk.value === 'unknown') {
+    return `Signal step "${step}" may already have been delivered (delivery could not be confirmed). Retrying could send a duplicate message. Check the group before confirming.`
+  }
+  return `Signal step "${step}" was already sent. Retrying could send a duplicate message. Check the group before confirming.`
+})
+
+function openSignalResendDialog(stepId: string, risk: 'sent' | 'unknown', notice = '') {
+  resendDialogStep.value = stepId
+  resendDialogRisk.value = risk
+  resendDialogNotice.value = notice
+  resendDialogError.value = ''
+}
+
+function cancelSignalResend() {
+  if (acting.value) return
+  resendDialogStep.value = null
+  resendDialogNotice.value = ''
+  resendDialogError.value = ''
+}
+
+async function confirmSignalResend() {
+  const stepId = resendDialogStep.value
+  if (!stepId || acting.value) return
+  acting.value = true
+  resendDialogError.value = ''
+  actionError.value = ''
+  try {
+    await api.retryRun(props.id, stepId, true)
+    resendDialogStep.value = null
+    resendDialogNotice.value = ''
+    resendDialogError.value = ''
+  } catch (e) {
+    resendDialogError.value = errorMessage(e)
+  } finally {
+    acting.value = false
+  }
+  if (!stopWatching && resendDialogStep.value === null) await load()
+}
+
+/**
+ * Retry one step. A Signal step that sent, or may have sent, its message in
+ * a run allowed to send live asks first via an accessible confirmation dialog:
+ * the server refuses a resend that is not confirmed with HTTP 409.
+ */
+async function retryStep(stepId: string) {
+  if (acting.value) return
+  const risk = run.value?.signalAllowWrites ? signalResendRisk(run.value, stepId) : null
+  if (risk) {
+    openSignalResendDialog(stepId, risk)
+    return
+  }
+  acting.value = true
+  actionError.value = ''
+  let needsConfirm = false
+  try {
+    await api.retryRun(props.id, stepId)
+  } catch (e) {
+    const stepIndex = run.value?.steps.findIndex((s) => s.id === stepId) ?? -1
+    const step = stepIndex >= 0 ? run.value?.steps[stepIndex] : undefined
+    if (isSignalResendConflict(e, step)) {
+      needsConfirm = true
+      const latest = stepIndex >= 0 ? latestAttemptFor(stepIndex) : undefined
+      openSignalResendDialog(stepId, latest?.deliveryUnknown ? 'unknown' : 'sent', errorMessage(e))
+    } else {
+      actionError.value = errorMessage(e)
+    }
+  } finally {
+    acting.value = false
+  }
+  if (!needsConfirm && !stopWatching) await load()
+}
+
 async function act(action: (id: string) => Promise<void>) {
+  if (acting.value) return
   acting.value = true
   actionError.value = ''
   try {
@@ -354,10 +458,16 @@ function stepStateFor(stepIndex: number): InspectorStepState {
   if (!run.value) return 'pending'
   const step = run.value.steps[stepIndex]
   if (!step) return 'pending'
+  if (run.value.stale?.includes(step.id)) return 'pending'
   const latest = latestAttemptFor(stepIndex)
   if (latest) return latest.state
   if (run.value.blocked.includes(step.id)) return 'blocked'
   return 'pending'
+}
+
+function retryingAutomaticallyFor(stepIndex: number): boolean {
+  const latest = latestAttemptFor(stepIndex)
+  return Boolean(latest?.logs?.some((log) => log.message.startsWith('Retrying automatically')))
 }
 
 function stepDurationMs(stepIndex: number): number | null {
@@ -390,13 +500,29 @@ const activeStepIndex = computed<number>(() => {
 const selectedStep = computed(() => run.value?.steps[activeStepIndex.value] ?? null)
 const selectedAttempt = computed(() => latestAttemptFor(activeStepIndex.value) ?? null)
 const selectedStepState = computed<InspectorStepState>(() => stepStateFor(activeStepIndex.value))
+const selectedSignalDelivery = computed(() =>
+  selectedStep.value ? signalDeliveryOutcome(selectedStep.value, selectedAttempt.value ?? undefined) : null,
+)
 const selectedStepCanContinue = computed(
   () => !!selectedStep.value && canRetry.value && (run.value?.continuable.includes(selectedStep.value.id) ?? false),
 )
 const selectedStepCanRetry = computed(() => {
-  if (!selectedStep.value || selectedStep.value.uses) return false
-  if (canRetry.value) return true
-  return canCancel.value && selectedStepState.value === 'failed'
+  const step = selectedStep.value
+  if (!run.value || !step || step.uses) return false
+  const state = selectedStepState.value
+  if (canCancel.value) {
+    if (state !== 'failed' || retryingAutomaticallyFor(activeStepIndex.value)) return false
+  } else if (canRetry.value) {
+    if (state !== 'failed' && state !== 'canceled' && state !== 'interrupted' && state !== 'paused' && state !== 'succeeded') {
+      return false
+    }
+  } else {
+    return false
+  }
+  return step.needs.every((id) => {
+    const need = run.value!.steps.findIndex((candidate) => candidate.id === id)
+    return need >= 0 && stepStateFor(need) === 'succeeded'
+  })
 })
 
 function selectStep(index: number) {
@@ -426,6 +552,9 @@ watch(
     userPickedStep.value = false
     pickedStepIndex.value = null
     inspectorTab.value = 'output'
+    resendDialogStep.value = null
+    resendDialogNotice.value = ''
+    resendDialogError.value = ''
     clearTimeout(timer)
     startWatching()
   },
@@ -465,7 +594,7 @@ onBeforeUnmount(() => {
     <div v-if="!run && loadError" role="alert" class="alert-box" data-testid="run-load-error">
       Could not load run: {{ loadError }}
     </div>
-    <p v-else-if="!run" aria-busy="true" class="muted loading-note" data-testid="run-loading">Loading run…</p>
+    <p v-else-if="!run" aria-busy="true" aria-live="polite" class="muted loading-note" data-testid="run-loading">Loading run…</p>
 
     <template v-else>
       <header class="run-header-card">
@@ -517,6 +646,19 @@ onBeforeUnmount(() => {
                 <span class="meta-text workspace-meta" title="Jira project for created issues" data-testid="run-jira-project">
                   <ProviderIcon provider="jira" size="sm" />
                   <code>{{ run.jiraProject }}</code>
+                </span>
+              </template>
+              <template v-if="hasSignalSteps">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span
+                  class="meta-text workspace-meta"
+                  :title="run.signalAllowWrites
+                    ? 'Live Signal notifications were authorized for this run (subject to server live mode)'
+                    : 'Signal steps run as previews and send no messages'"
+                  data-testid="run-signal-mode"
+                >
+                  <ProviderIcon provider="signal" size="sm" />
+                  <span>Signal · {{ run.signalAllowWrites ? 'live writes authorized' : 'preview only' }}</span>
                 </span>
               </template>
               <template v-if="totalDurationMs !== null">
@@ -791,6 +933,7 @@ onBeforeUnmount(() => {
               :key="step.id"
               type="button"
               :class="['rail-item', stepStateFor(idx), { active: activeStepIndex === idx }]"
+              :aria-current="activeStepIndex === idx ? 'step' : undefined"
               :data-testid="`rail-step-${step.id}`"
               @click="selectStep(idx)"
             >
@@ -798,11 +941,16 @@ onBeforeUnmount(() => {
               <ProviderIcon :provider="step.uses ? 'workflow' : step.provider" size="sm" />
               <span class="rail-main">
                 <span class="rail-name">{{ step.id }}</span>
-                <span class="rail-sub">{{ step.uses ? `uses ${step.uses}` : step.provider }}<template v-if="step.model"> · {{ step.model }}</template></span>
+                <span class="rail-sub">
+                  {{ step.uses ? `uses ${step.uses}` : isSignalStep(step) ? `signal · ${signalActionLabel(step)}` : step.provider }}<template v-if="step.model"> · {{ step.model }}</template>
+                </span>
               </span>
               <span class="rail-right">
                 <span v-if="stepDurationMs(idx) !== null" class="rail-dur">{{ formatDuration(stepDurationMs(idx)) }}</span>
-                <span :class="['rail-dot', stepStateFor(idx)]" :title="stepStateFor(idx)"></span>
+                <span
+                  :class="['rail-dot', latestAttemptFor(idx)?.deliveryUnknown ? 'unknown' : stepStateFor(idx)]"
+                  :title="latestAttemptFor(idx)?.deliveryUnknown ? 'Delivery not confirmed' : stepStateFor(idx)"
+                ></span>
               </span>
             </button>
           </aside>
@@ -850,10 +998,12 @@ onBeforeUnmount(() => {
                   v-if="selectedStepCanRetry"
                   type="button"
                   class="brief-copy-btn"
+                  data-testid="inspector-step-retry"
+                  :aria-busy="acting"
                   :disabled="acting"
-                  @click="act((id) => api.retryRun(id, selectedStep!.id))"
+                  @click="retryStep(selectedStep!.id)"
                 >
-                  Retry step
+                  {{ selectedStepState === 'succeeded' ? 'Rerun from here' : 'Retry step' }}
                 </button>
               </div>
             </header>
@@ -885,6 +1035,28 @@ onBeforeUnmount(() => {
 
             <div class="inspector-body">
               <template v-if="inspectorTab === 'output'">
+                <div
+                  v-if="selectedSignalDelivery?.state === 'unknown'"
+                  role="alert"
+                  class="signal-delivery-banner unknown"
+                  data-delivery-state="unknown"
+                  data-testid="inspector-delivery-unknown"
+                >
+                  <strong>{{ selectedSignalDelivery.label }}.</strong> {{ selectedSignalDelivery.detail }}
+                </div>
+                <div
+                  v-else-if="selectedSignalDelivery"
+                  :role="selectedSignalDelivery.state === 'failed' || selectedSignalDelivery.state === 'unavailable' ? 'alert' : 'status'"
+                  :class="['signal-delivery-banner', selectedSignalDelivery.state]"
+                  :data-delivery-state="selectedSignalDelivery.state"
+                  data-testid="inspector-signal-status"
+                >
+                  <strong>{{ selectedSignalDelivery.label }}.</strong>
+                  {{ selectedSignalDelivery.detail }}
+                  <span v-if="selectedSignalDelivery.timestamp">
+                    Timestamp: {{ formatDeliveryTime(selectedSignalDelivery.timestamp) }}.
+                  </span>
+                </div>
                 <div v-if="selectedAttempt?.error" role="alert" class="inspector-error">
                   {{ selectedAttempt.error }}
                 </div>
@@ -935,11 +1107,24 @@ onBeforeUnmount(() => {
           :revisable="canRevise"
           @continue="(step) => act((id) => api.continueRun(id, step))"
           @revise="(step, message) => act((id) => api.reviseStep(id, step, message))"
-          @retry="(step) => act((id) => api.retryRun(id, step))"
+          @retry="(step) => retryStep(step)"
         />
       </section>
     </template>
   </div>
+
+  <ConfirmDialog
+    :open="resendDialogStep !== null"
+    title="Retry Signal notification?"
+    :message="resendDialogMessage"
+    confirm-label="Confirm resend"
+    cancel-label="Cancel"
+    danger
+    :busy="acting"
+    :error="resendDialogError"
+    @confirm="confirmSignalResend"
+    @cancel="cancelSignalResend"
+  />
 </template>
 
 <style scoped>
@@ -1610,7 +1795,8 @@ onBeforeUnmount(() => {
 .rail-dot.failed {
   background: var(--app-danger);
 }
-.rail-dot.paused {
+.rail-dot.paused,
+.rail-dot.unknown {
   background: var(--app-warning);
 }
 
@@ -1728,6 +1914,37 @@ onBeforeUnmount(() => {
   background: var(--app-danger-bg);
   color: var(--app-danger);
   font-size: 0.82rem;
+}
+.signal-delivery-banner {
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--app-border);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+.signal-delivery-banner.preview {
+  border-color: color-mix(in srgb, var(--app-info) 40%, var(--app-border));
+  background: var(--app-info-bg);
+  color: var(--app-info);
+}
+.signal-delivery-banner.accepted {
+  border-color: color-mix(in srgb, var(--app-success) 40%, var(--app-border));
+  background: var(--app-success-bg);
+  color: var(--app-success);
+}
+.signal-delivery-banner.unknown {
+  border-color: color-mix(in srgb, var(--app-warning) 50%, var(--app-border));
+  border-left: 3px solid var(--app-warning);
+  background: var(--app-warning-bg);
+  color: var(--app-warning);
+}
+.signal-delivery-banner.failed,
+.signal-delivery-banner.unavailable {
+  border-color: color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  border-left: 3px solid var(--app-danger);
+  background: var(--app-danger-bg);
+  color: var(--app-danger);
 }
 .inspector-markdown {
   font-size: 0.9rem;
