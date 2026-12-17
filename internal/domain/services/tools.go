@@ -31,7 +31,7 @@ func (s *RunService) validateLibrary(step entity.Step) error {
 	if len(step.Skills) == 0 && len(step.Scripts) == 0 {
 		return nil
 	}
-	if step.IsGitHub() || step.IsJira() || step.Uses != "" {
+	if step.IsGitHub() || step.IsJira() || step.IsSignal() || step.Uses != "" {
 		return fmt.Errorf("step %q: only agent steps take skills and scripts", step.ID)
 	}
 	if s.library == nil {

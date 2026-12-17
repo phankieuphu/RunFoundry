@@ -119,14 +119,15 @@ Workflow description:
 	writeWorkflowDefinition(w, definition, chatID)
 }
 
-// toolStepsPrompt tells the drafting agent about GitHub and Jira steps,
+// toolStepsPrompt tells the drafting agent about GitHub, Jira and Signal steps,
 // which call a tool instead of an AI and have no prompt.
 const toolStepsPrompt = `
 
-Only when the user asks to read from or write to GitHub or Jira, a step may call that tool instead of an AI. Such a step has no prompt; its output is used like an agent's.
+Only when the user asks to read from or write to GitHub or Jira, or to send a Signal message, a step may call that tool instead of an AI. Such a step has no prompt; its output is used like an agent's.
 - GitHub (provider: github) with action read_pull_request (optional number; empty asks when the run starts), create_issue (title, optional body and labels), create_pull_request (title, head branch, optional base, body, labels, draft), close_issue (number; optional reason: completed or not planned), or close_pull_request (number; closes without merging). Optional repo: owner/name; empty uses the run's repository.
 - Jira (provider: jira) with action read_issue (optional issue such as ABC-123; empty asks when the run starts), create_issue (title as the summary, optional body as the description, labels, issue_type such as Bug, and project key; empty project uses the run's), or add_comment (body; optional issue, empty asks when the run starts).
-title and body may use {{ input.brief }} and {{ steps.step-id.output }} like a prompt.`
+- Signal (provider: signal) with action send (message; optional group_id, a base64 group ID, or recipient, a phone number such as +15551234567, never both; with neither, the group is chosen when the run starts).
+title, body and message may use {{ input.brief }} and {{ steps.step-id.output }} like a prompt.`
 
 // savedWorkflowsPrompt tells the drafting agent which saved workflows a step
 // may run, so a request to reuse one becomes a Run workflow step.

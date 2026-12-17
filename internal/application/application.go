@@ -23,6 +23,7 @@ import (
 	"runfoundry/internal/adapters/jira"
 	"runfoundry/internal/adapters/library"
 	"runfoundry/internal/adapters/repository"
+	"runfoundry/internal/adapters/signal"
 	"runfoundry/internal/adapters/yaml"
 	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
@@ -103,9 +104,11 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if !cfg.Live {
 		jiraClient = jira.DryRun{Jira: jiraClient}
 	}
+	signalClient := signalPort(cfg)
 	var workflowService *services.WorkflowService
 	runOptions := []services.RunOption{
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
+		services.WithSignal(signalClient), services.WithSignalLiveWrites(cfg.Live), services.WithSignalAttachments(cfg.SignalAttachmentsDir),
 		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
 		services.WithLibrary(skillsAndScripts),
 	}
@@ -157,7 +160,7 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 
 	// HTTP server
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
-		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
+		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
 	})
 	if err != nil {
 		return err
@@ -181,6 +184,23 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		defer cancel()
 		return httpServer.Shutdown(shutdownCtx)
 	}
+}
+
+// signalPort returns the Signal client for Signal steps and the
+// Integrations page. It never contacts the daemon, so an unreachable or
+// misconfigured daemon affects only Signal. Demo mode reads groups but sends
+// nothing.
+func signalPort(cfg config.Config) ports.Signal {
+	var client ports.Signal = signal.New(cfg.SignalURL, cfg.SignalAccount)
+	if cfg.SignalURL != "" {
+		if err := client.Configured(); err != nil {
+			slog.Warn("Signal is configured but unusable; Signal steps will fail until it is fixed", "error", err)
+		}
+	}
+	if !cfg.Live {
+		client = signal.DryRun{Signal: client}
+	}
+	return client
 }
 
 // workflowBase returns the read-only workflows: the -workflows directory when

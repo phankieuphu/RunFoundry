@@ -174,8 +174,11 @@ func toRunModel(run entity.Run) models.Run {
 		PullRequests: run.PullRequests,
 		JiraProject:  run.JiraProject,
 		JiraIssues:   run.JiraIssues,
+		SignalGroups: run.SignalGroups,
 		State:        string(run.State),
 		Created:      run.Created,
+
+		SignalAllowWrites: run.SignalAllowWrites,
 	}
 }
 
@@ -194,8 +197,11 @@ func toRunDomain(model models.Run) entity.Run {
 		PullRequests: model.PullRequests,
 		JiraProject:  model.JiraProject,
 		JiraIssues:   model.JiraIssues,
+		SignalGroups: model.SignalGroups,
 		State:        entity.State(model.State),
 		Created:      model.Created,
+
+		SignalAllowWrites: model.SignalAllowWrites,
 	}
 }
 
@@ -213,6 +219,8 @@ func toAttemptModel(attempt entity.Attempt) models.Attempt {
 		FinishedAt: attempt.FinishedAt,
 		Logs:       logs,
 		SessionID:  attempt.SessionID,
+
+		DeliveryUnknown: attempt.DeliveryUnknown,
 	}
 }
 
@@ -230,5 +238,7 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		FinishedAt: model.FinishedAt,
 		Logs:       logs,
 		SessionID:  model.SessionID,
+
+		DeliveryUnknown: model.DeliveryUnknown,
 	}
 }

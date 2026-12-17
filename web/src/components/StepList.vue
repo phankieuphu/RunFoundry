@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { githubActionLabel, isGitHubStep, isJiraStep, jiraActionLabel, type Attempt, type RunState, type Step, type StepEstimate } from '@/api/client'
+import {
+  githubActionLabel,
+  isGitHubStep,
+  isJiraStep,
+  isSignalStep,
+  jiraActionLabel,
+  signalActionLabel,
+  type Attempt,
+  type RunState,
+  type Step,
+  type StepEstimate,
+} from '@/api/client'
 import { listNames, parallelGroups } from '@/lib/parallel'
 import ProviderIcon from './ProviderIcon.vue'
 import RichMessage from './RichMessage.vue'
@@ -407,6 +418,9 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               <span class="provider-pill" :data-testid="`step-action-${step.id}`">{{ jiraActionLabel(step) }}</span>
               <code v-if="jiraTarget(step)" class="provider-pill" :data-testid="`step-target-${step.id}`">{{ jiraTarget(step) }}</code>
             </template>
+            <template v-else-if="isSignalStep(step)">
+              <span class="provider-pill" :data-testid="`step-action-${step.id}`">{{ signalActionLabel(step) }}</span>
+            </template>
             <span v-if="step.timeout" class="timeout-pill">timeout {{ step.timeout }}</span>
           </div>
           <div class="step-head-right">
@@ -651,6 +665,15 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
               </button>
             </template>
             <pre v-if="attempt.error" class="error-pre" data-testid="step-error">{{ attempt.error }}</pre>
+            <p
+              v-if="attempt.deliveryUnknown"
+              class="delivery-unknown"
+              role="alert"
+              :data-testid="`step-delivery-unknown-${step.id}`"
+            >
+              Delivery not confirmed: this Signal message may already have been sent. Check the group before retrying;
+              a retry asks you to confirm and could deliver it twice.
+            </p>
           </section>
         </div>
         </template>
@@ -1100,6 +1123,14 @@ onBeforeUnmount(() => clearTimeout(copiedTimer))
 .result-collapsed-cta {
   color: var(--app-accent);
   font-weight: 500;
+}
+.delivery-unknown {
+  margin: 0.5rem 0 0;
+  padding: 0.6rem 0.95rem;
+  border-radius: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--app-danger) 40%, var(--app-border));
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 .error-pre {
   margin: 0.5rem 0 0;

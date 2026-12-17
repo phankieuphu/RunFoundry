@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { refreshRuns } from '@/stores/runs'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { api, errorMessage, type Attempt, type Run, type RunState, type StepEstimate } from '@/api/client'
+import { api, errorMessage, signalResendRisk, signalResendWarning, type Attempt, type Run, type RunState, type StepEstimate } from '@/api/client'
 import PipelineGraph from '@/components/PipelineGraph.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import RichMessage from '@/components/RichMessage.vue'
@@ -302,6 +302,21 @@ async function load() {
   if (!run.value || run.value.state === 'running') {
     timer = setTimeout(load, POLL_MS)
   }
+}
+
+/**
+ * Retry one step. A Signal step that sent, or may have sent, its message in
+ * a run allowed to send live asks first: the server refuses a resend that
+ * is not confirmed.
+ */
+async function retryStep(stepId: string) {
+  const risk = run.value?.signalAllowWrites ? signalResendRisk(run.value, stepId) : null
+  if (risk) {
+    if (!window.confirm(signalResendWarning(stepId, risk))) return
+    await act((id) => api.retryRun(id, stepId, true))
+    return
+  }
+  await act((id) => api.retryRun(id, stepId))
 }
 
 async function act(action: (id: string) => Promise<void>) {
@@ -849,7 +864,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="brief-copy-btn"
                   :disabled="acting"
-                  @click="act((id) => api.retryRun(id, selectedStep!.id))"
+                  @click="retryStep(selectedStep!.id)"
                 >
                   Retry step
                 </button>
@@ -931,7 +946,7 @@ onBeforeUnmount(() => {
           :running="canCancel"
           :stale="run.stale ?? []"
           @continue="(step) => act((id) => api.continueRun(id, step))"
-          @retry="(step) => act((id) => api.retryRun(id, step))"
+          @retry="(step) => retryStep(step)"
         />
       </section>
     </template>

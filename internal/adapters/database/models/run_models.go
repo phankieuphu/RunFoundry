@@ -18,8 +18,13 @@ type Run struct {
 	// (by Jira step ID) given when the run started.
 	JiraProject string            `json:",omitempty"`
 	JiraIssues  map[string]string `json:",omitempty"`
-	State       string
-	Created     time.Time
+	// SignalGroups maps Signal step IDs to the base64 group IDs chosen when
+	// the run started, and SignalAllowWrites is whether the user confirmed
+	// live sends. The confirmation alone never sends: the app must run live.
+	SignalGroups      map[string]string `json:",omitempty"`
+	SignalAllowWrites bool              `json:",omitempty"`
+	State             string
+	Created           time.Time
 }
 
 type Definition struct {
@@ -62,6 +67,12 @@ type Step struct {
 	Project   string `json:",omitempty"`
 	Issue     string `json:",omitempty"`
 	IssueType string `json:",omitempty"`
+	// The Signal fields are omitted for other steps.
+	GroupID   string `json:",omitempty"`
+	Recipient string `json:",omitempty"`
+	Message   string `json:",omitempty"`
+	// Attachments are file names relative to the attachments folder.
+	Attachments []string `json:",omitempty"`
 	// Uses, With and Group are set for Run workflow steps and the steps they
 	// ran; With is empty once a run has started.
 	Uses  string            `json:",omitempty"`
@@ -84,4 +95,6 @@ type Attempt struct {
 	FinishedAt time.Time  `json:",omitempty"`
 	Logs       []LogEntry `json:",omitempty"`
 	SessionID  string     `json:",omitempty"`
+	// DeliveryUnknown marks a Signal send that may have been delivered.
+	DeliveryUnknown bool `json:",omitempty"`
 }

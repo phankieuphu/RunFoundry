@@ -1,6 +1,7 @@
 package entity
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -50,9 +51,15 @@ type Run struct {
 	// JiraIssues maps Jira step IDs to the issue key given when the run
 	// started, for steps without an issue of their own.
 	JiraIssues map[string]string
-	State      State
-	Created    time.Time
-	Attempts   []Attempt
+	// SignalGroups maps Signal step IDs to the base64 group ID chosen when
+	// the run started, for steps without a group or recipient of their own.
+	SignalGroups map[string]string
+	// SignalAllowWrites is true when the user confirmed that Signal steps
+	// may really send. It only counts while the app runs live.
+	SignalAllowWrites bool
+	State             State
+	Created           time.Time
+	Attempts          []Attempt
 }
 
 type LogEntry struct {
@@ -72,6 +79,10 @@ type Attempt struct {
 	// SessionID is the CLI session the attempt ran in, when the provider
 	// keeps sessions (Claude). Continue resumes it.
 	SessionID string
+	// DeliveryUnknown is true for a Signal send that failed in a way that
+	// may have delivered the message, so it is not repeated without the
+	// user retrying that step on purpose.
+	DeliveryUnknown bool
 }
 
 // AppendLog adds a timestamped log line to attempt i.
@@ -181,22 +192,61 @@ func (r Run) Outputs() map[string]string {
 		if attempt.State != Succeeded {
 			continue
 		}
+		// A Signal message that was really sent cannot be unsent, so it
+		// stays done when a step it needs runs again: it is never repeated
+		// without the user asking. It still waits for those steps, and
+		// counts as finished after them, so steps after it wait too.
+		sent := r.SignalSent(i)
 		fresh := true
+		last := attempt.FinishedAt
 		for _, need := range r.Definition.Prerequisites(i) {
 			j, ok := index[need]
 			if !ok || !done[j] ||
-				(!attempt.StartedAt.IsZero() && !finished[j].IsZero() && attempt.StartedAt.Before(finished[j])) {
+				(!sent && !attempt.StartedAt.IsZero() && !finished[j].IsZero() && attempt.StartedAt.Before(finished[j])) {
 				fresh = false
 				break
+			}
+			if sent && finished[j].After(last) {
+				last = finished[j]
 			}
 		}
 		if fresh {
 			done[i] = true
-			finished[i] = attempt.FinishedAt
+			finished[i] = last
 			outputs[step.ID] = attempt.Output
 		}
 	}
 	return outputs
+}
+
+// SignalSent reports whether step i is a Signal step whose latest attempt
+// really sent its message (not a preview). Such a step is never sent again
+// unless the user retries it on purpose.
+func (r Run) SignalSent(i int) bool {
+	if i < 0 || i >= len(r.Definition.Steps) || !r.Definition.Steps[i].IsSignal() {
+		return false
+	}
+	latest := r.latest()[i]
+	if latest < 0 || r.Attempts[latest].State != Succeeded {
+		return false
+	}
+	var out struct {
+		DryRun *bool `json:"dryRun"`
+	}
+	return json.Unmarshal([]byte(r.Attempts[latest].Output), &out) == nil && out.DryRun != nil && !*out.DryRun
+}
+
+// SignalResendRisk reports whether running step i again could deliver a
+// Signal message a second time: its latest attempt sent it, or may have.
+func (r Run) SignalResendRisk(i int) bool {
+	if r.SignalSent(i) {
+		return true
+	}
+	if i < 0 || i >= len(r.Definition.Steps) || !r.Definition.Steps[i].IsSignal() {
+		return false
+	}
+	latest := r.latest()[i]
+	return latest >= 0 && r.Attempts[latest].DeliveryUnknown
 }
 
 // Stale reports the steps whose latest attempt succeeded but whose result is

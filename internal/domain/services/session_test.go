@@ -144,7 +144,7 @@ func TestContinueAfterRerunRunsStaleStepsAgain(t *testing.T) {
 	}
 	waitRun(t, service, id, finished)
 	// Rerun from plan: build times out this time, so push never reruns.
-	if err := service.RetryStep(id, "plan"); err != nil {
+	if err := service.RetryStep(id, "plan", false); err != nil {
 		t.Fatal(err)
 	}
 	run := waitRun(t, service, id, func(r entity.Run) bool { return finished(r) && len(r.Attempts) == 6 })

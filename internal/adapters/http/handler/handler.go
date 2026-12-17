@@ -35,6 +35,9 @@ type Options struct {
 	AuthToken string
 	// ProviderStatus optionally overrides live provider health checks (used in tests).
 	ProviderStatus func(context.Context) []ports.ProviderStatus
+	// Signal is optional; nil leaves out the /api/integrations/signal
+	// endpoints. In demo mode it must not send (signal.DryRun).
+	Signal ports.Signal
 	// UI holds the built Vue app (index.html and assets/); nil serves only /api.
 	UI fs.FS
 }
@@ -47,6 +50,7 @@ type handler struct {
 	library        ports.Library
 	github         ports.GitHub
 	jira           ports.Jira
+	signal         ports.Signal
 	live           bool
 	providerStatus func(context.Context) []ports.ProviderStatus
 }
@@ -61,6 +65,7 @@ func New(host string, options Options) http.Handler {
 		library:        options.Library,
 		github:         options.GitHub,
 		jira:           options.Jira,
+		signal:         options.Signal,
 		live:           options.Live,
 		providerStatus: options.ProviderStatus,
 	}
@@ -90,6 +95,11 @@ func New(host string, options Options) http.Handler {
 	if h.jira != nil {
 		mux.HandleFunc("GET /api/jira/account", h.jiraAccount)
 		mux.HandleFunc("GET /api/jira/projects", h.jiraProjects)
+	}
+	if h.signal != nil {
+		mux.HandleFunc("GET /api/integrations/signal/status", h.signalStatus)
+		mux.HandleFunc("GET /api/integrations/signal/groups", h.signalGroups)
+		mux.HandleFunc("POST /api/integrations/signal/test", h.signalTest)
 	}
 	if options.Library != nil {
 		mux.HandleFunc("GET /api/skills", h.listSkills)

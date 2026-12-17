@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, errorMessage, GITHUB, JIRA, type EditableStep, type RunState, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
+import { api, errorMessage, GITHUB, JIRA, SIGNAL, type EditableStep, type RunState, type RunSummary, type Workflow, type WorkflowDraft } from '@/api/client'
 import {
   groupOf,
   insertAfterGroup,
@@ -82,6 +82,15 @@ const editYaml = computed(() => {
         lines.push(`    issue: ${JSON.stringify(step.issue.trim())}`)
       }
       if (step.action !== 'read_issue' && step.body?.trim()) lines.push(`    body: ${JSON.stringify(step.body)}`)
+    } else if (step.provider === SIGNAL) {
+      lines.push(`    provider: ${JSON.stringify(step.provider)}`)
+      lines.push(`    action: ${JSON.stringify(step.action || 'send')}`)
+      // Group IDs are opaque base64; write them exactly as given.
+      if (step.groupId) lines.push(`    group_id: ${JSON.stringify(step.groupId)}`)
+      if (step.recipient?.trim()) lines.push(`    recipient: ${JSON.stringify(step.recipient.trim())}`)
+      lines.push(`    message: ${JSON.stringify(step.message ?? '')}`)
+      const attachments = (step.attachments ?? []).map((name) => name.trim()).filter(Boolean)
+      if (attachments.length) lines.push(`    attachments: ${JSON.stringify(attachments)}`)
     } else {
       lines.push(`    provider: ${JSON.stringify(step.provider)}`, `    prompt: ${JSON.stringify(step.prompt)}`)
       if (step.responseStructure?.trim()) {

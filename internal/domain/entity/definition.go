@@ -144,6 +144,23 @@ type Step struct {
 	// IssueType is the type of a created issue; empty is "Task".
 	IssueType string `yaml:"issue_type,omitempty"`
 
+	// The fields below are for Signal steps (Provider "signal") only.
+
+	// GroupID is the base64 ID of the group a send goes to. Empty, or
+	// "{{ input.group_id }}", with no Recipient asks for the group when the
+	// run starts.
+	GroupID string `yaml:"group_id,omitempty"`
+	// Recipient is a phone number ("+15551234567") or account UUID that a
+	// send goes to directly instead of a group.
+	Recipient string `yaml:"recipient,omitempty"`
+	// Message is the text sent. Like a prompt, it may use
+	// {{ input.brief }} and {{ steps.<id>.output }}.
+	Message string `yaml:"message,omitempty"`
+	// Attachments are files sent with the message, named relative to the
+	// folder SIGNAL_ATTACHMENTS_DIR sets ("reports/summary.pdf"). Without
+	// that folder, steps with attachments are refused.
+	Attachments []string `yaml:"attachments,omitempty"`
+
 	// Uses names a saved workflow that this step runs as a whole (a "Run
 	// workflow" step). Its output is that workflow's combined result.
 	Uses string `yaml:"uses,omitempty"`
@@ -199,7 +216,7 @@ func (s Step) AsksForPullRequest() bool {
 
 // Templates returns the step's fields that may hold placeholders.
 func (s Step) Templates() []string {
-	return []string{s.Prompt, s.Title, s.Body, s.Head, s.Base, s.With["brief"]}
+	return []string{s.Prompt, s.Title, s.Body, s.Head, s.Base, s.Message, s.With["brief"]}
 }
 
 // Prerequisites returns the IDs of the steps that step i waits for.
