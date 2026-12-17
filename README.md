@@ -306,7 +306,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
 | `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `version` added with versioned workflows |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
 | `GET` | `/api/github/owners` | The signed-in user and their organizations |
@@ -314,6 +314,9 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `GET` | `/api/github/pulls?repo=` | Open pull requests of `owner/repo`, for the number suggestions |
 | `GET` | `/api/jira/account` | The Jira user the credentials belong to, and the site; `503` when Jira is not connected |
 | `GET` | `/api/jira/projects` | Projects that user can see, sorted by key |
+| `GET` | `/api/integrations/signal/status` | `{configured, reachable, account, liveWritesEnabled}`; always `200`. `account` is masked (`+••••4567`) |
+| `GET` | `/api/integrations/signal/groups` | `[{id, name}]`: groups the account is a member of and has not blocked, sorted by name; `503` when Signal is not set up or the daemon is down, `504` on timeout |
+| `POST` | `/api/integrations/signal/test` | `{groupId, allowWrites?}` → `{timestamp, target, dryRun}`. Sends a fixed test message to an eligible group only with `-live` and `allowWrites: true`; otherwise a preview (`timestamp: 0`, `dryRun: true`) |
 | `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
 | `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)) |
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
@@ -645,6 +648,57 @@ steps:
 - Without the variables, the form shows what to set, and starting a run with Jira steps fails with `503`.
 - In the workflow editor, choose **jira** under **Runs with**, then an **Action**.
 
+### Signal steps
+
+A step with `provider: signal` sends a Signal message through a [signal-cli](https://github.com/AsamK/signal-cli) daemon that you install, register and run yourself. RunFoundry talks to it over its HTTP JSON-RPC API (`/api/v1/rpc`, `/api/v1/check`); it never starts, installs or ships signal-cli.
+
+**Connect Signal once.** Start the daemon, set these variables, then restart the app:
+
+```bash
+signal-cli -a +15551234567 daemon --http=127.0.0.1:8080
+export SIGNAL_CLI_URL=http://127.0.0.1:8080
+export SIGNAL_CLI_ACCOUNT=+15551234567   # optional with a single-account daemon
+```
+
+| Variable | Value |
+| --- | --- |
+| `SIGNAL_CLI_URL` | The daemon's `http` or `https` address. Empty leaves Signal off |
+| `SIGNAL_CLI_ACCOUNT` | Optional account in international form; sent as `account` with every request |
+
+A missing or malformed value never stops the app: it is reported on the Integrations page and when a Signal step is used. Nothing contacts the daemon at startup.
+
+| Action | Fields | Output |
+| --- | --- | --- |
+| `send` | `message`, and `group_id` or `recipient` (not both) | `{"timestamp": 1781600000000, "target": "group", "dryRun": false}` |
+
+```yaml
+steps:
+  - id: report
+    provider: claude
+    prompt: "Summarize: {{ input.brief }}"
+  - id: notify
+    provider: signal
+    action: send
+    needs: [report]
+    group_id: "{{ input.group_id }}"   # or omit: the group is chosen when the run starts
+    message: |
+      Workflow completed.
+
+      {{ steps.report.output }}
+  - id: page
+    provider: signal
+    action: send
+    recipient: "+15559876543"           # a phone number or Signal account UUID
+    message: "Done: {{ input.brief }}"
+```
+
+- `message` may use `{{ input.brief }}` and `{{ steps.<id>.output }}`; it is cut at 2,000 characters. `group_id` is a base64 group ID, kept exactly (`+`, `/` and `=` included).
+- **Previews by default.** A message is really sent only when the app runs with `-live` *and* the run was started with `signalAllowWrites: true`. Otherwise the step checks the message and outputs `"dryRun": true` without contacting the daemon. Demo mode also wraps the client so it cannot send.
+- **No duplicates.** Signal steps are never retried automatically, whatever `retries` says. When a send may have gone through (a timeout or a broken reply after the daemon got it) the attempt is marked `deliveryUnknown`, and **Retry**, **Continue** and retrying an earlier step refuse to run it again: retry that Signal step on its own if it should be sent again. Retrying an earlier step does not resend a Signal step that already sent.
+- Outputs, logs and errors never contain the message, the recipient or raw daemon replies.
+- Attachments are not supported yet; the field is rejected.
+- Workflows with Signal steps need this version of RunFoundry; older versions reject the unknown fields.
+
 ### Running a workflow inside another
 
 A step can run a whole saved workflow, like a reusable GitHub Actions workflow. In the editor, use **Add step → Run workflow**, pick a workflow, and optionally give it a brief.
@@ -770,18 +824,19 @@ erDiagram
 
 ```
 cmd/server/                 entry point, flags → config → application
-config/                     command-line flags
+config/                     command-line flags and Signal environment
 internal/application/       composition root: wires adapters to services
 internal/domain/
-  entity/                   Definition, Step, Run, Attempt, Chat, Estimate, GitHub and Jira inputs; Workflow, Pipeline (orchestrator stubs)
-  ports/                    Provider (+ workspace and model context), repositories, RunService, ChatService, WorkflowService, GitHub, Jira, StateryService (stub)
-  services/                 RunService (runs, retries, estimates, titles), compose (Run workflow steps), GitHub and
-                            Jira steps, ChatService, WorkflowService, Runner, Titler, workspace checks; strategy (orchestrator stub)
+  entity/                   Definition, Step, Run, Attempt, Chat, Estimate, GitHub, Jira and Signal inputs; Workflow, Pipeline (orchestrator stubs)
+  ports/                    Provider (+ workspace and model context), repositories, RunService, ChatService, WorkflowService, GitHub, Jira, Signal, StateryService (stub)
+  services/                 RunService (runs, retries, estimates, titles), compose (Run workflow steps), GitHub,
+                            Jira and Signal steps, ChatService, WorkflowService, Runner, Titler, workspace checks; strategy (orchestrator stub)
 internal/adapters/
-  http/                     server; handler/: JSON API, SSE, folders, GitHub, Jira, workflow drafting, static files
+  http/                     server; handler/: JSON API, SSE, folders, GitHub, Jira, Signal, workflow drafting, static files
   aiprovider/               CLI providers (sandbox, full access, model flags), demo provider, availability checks
   github/                   gh CLI client and its dry-run wrapper
   jira/                     Jira REST client and its dry-run wrapper
+  signal/                   signal-cli HTTP JSON-RPC client and its dry-run wrapper
   library/                  file-backed skills and scripts library
   database/                 models (stored JSON format), provider (connection, schema, migrations, single-instance lock)
   repository/               Postgres repositories for runs and chats
