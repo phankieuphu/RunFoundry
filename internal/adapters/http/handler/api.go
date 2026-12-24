@@ -17,6 +17,9 @@ const maxRequestBytes = entity.MaxPromptBytes + 64<<10
 
 type infoResponse struct {
 	Live bool `json:"live"`
+	// FullAccess is true when provider CLIs run without sandbox or
+	// permission checks.
+	FullAccess bool `json:"fullAccess"`
 	// Providers a chat can use; empty when chats are not served.
 	Providers []string `json:"providers"`
 }
@@ -151,6 +154,11 @@ type runJSON struct {
 	// SignalGroups and SignalAllowWrites are what Signal steps use.
 	SignalGroups      map[string]string `json:"signalGroups,omitempty"`
 	SignalAllowWrites bool              `json:"signalAllowWrites,omitempty"`
+	// SelectedModelID and EffectiveModels are the model snapshot taken when
+	// the run started; Supervision is the run's supervision session.
+	SelectedModelID string            `json:"selectedModelId,omitempty"`
+	EffectiveModels map[string]string `json:"effectiveModels,omitempty"`
+	Supervision     *supervisionJSON  `json:"supervision,omitempty"`
 }
 
 type startRequest struct {
@@ -180,14 +188,23 @@ type startRequest struct {
 	// Supervise turns the supervisor on (true) or off (false) for the run;
 	// absent uses the default, which is on.
 	Supervise *bool `json:"supervise"`
+	// ModelID is an optional public model ID from /api/models; absent uses
+	// the caller's saved preference.
+	ModelID string `json:"modelId"`
 }
 
+// startResponse keeps the original {"id"} envelope and adds the run's
+// model snapshot and supervision.
 type startResponse struct {
-	ID string `json:"id"`
+	ID              string            `json:"id"`
+	Status          string            `json:"status,omitempty"`
+	SelectedModelID string            `json:"selectedModelId,omitempty"`
+	EffectiveModels map[string]string `json:"effectiveModels,omitempty"`
+	Supervision     *supervisionJSON  `json:"supervision,omitempty"`
 }
 
 func (h *handler) info(w http.ResponseWriter, r *http.Request) {
-	info := infoResponse{Live: h.live, Providers: []string{}}
+	info := infoResponse{Live: h.live, FullAccess: h.fullAccess, Providers: []string{}}
 	if h.chats != nil {
 		info.Providers = h.chats.Providers()
 	}
@@ -226,7 +243,19 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "brief must be non-empty and at most 1 MiB")
 		return
 	}
+	var model *entity.ModelSelection
+	if h.preferences != nil {
+		model, err = h.preferences.Resolve(r.Context(), principalOf(r), request.ModelID)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+	} else if request.ModelID != "" {
+		writeAPIError(w, http.StatusUnprocessableEntity, codeInvalidModel, "model selection is not available")
+		return
+	}
 	id, err := h.service.StartWith(definition, entity.RunInput{
+		Model: model,
 		Brief: brief, Workspace: request.Workspace,
 		GitHubRepo: request.GitHubRepo, PullRequests: request.PullRequests,
 		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
@@ -236,10 +265,24 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		Unsupervised: request.Supervise != nil && !*request.Supervise,
 	})
 	if err != nil {
-		actionError(w, err)
+		if isModelError(err) {
+			apiError(w, err)
+		} else {
+			actionError(w, err)
+		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, startResponse{ID: id})
+	response := startResponse{ID: id}
+	if h.preferences == nil && h.supervision == nil {
+		writeJSON(w, http.StatusCreated, response)
+		return
+	}
+	if run, err := h.service.Get(id); err == nil {
+		response.Status = string(run.State)
+		response.SelectedModelID, response.EffectiveModels = run.SelectedModelID, run.EffectiveModels
+		response.Supervision = h.supervisionOf(r, id)
+	}
+	writeJSON(w, http.StatusCreated, response)
 }
 
 func (h *handler) getRun(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +291,9 @@ func (h *handler) getRun(w http.ResponseWriter, r *http.Request) {
 		actionError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toRunJSON(run))
+	result := toRunJSON(run)
+	result.Supervision = h.supervisionOf(r, run.ID)
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (h *handler) cancelRun(w http.ResponseWriter, r *http.Request) {
@@ -451,6 +496,8 @@ func toRunJSON(run entity.Run) runJSON {
 
 		SignalGroups:      run.SignalGroups,
 		SignalAllowWrites: run.SignalAllowWrites,
+		SelectedModelID:   run.SelectedModelID,
+		EffectiveModels:   run.EffectiveModels,
 	}
 }
 

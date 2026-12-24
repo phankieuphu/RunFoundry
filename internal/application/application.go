@@ -164,6 +164,11 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, chatService.Close()) }()
+	features, err := newModelFeatures(ctx, database.DB, configDir, cfg.Live, runService)
+	if err != nil {
+		return err
+	}
+	defer features.supervision.Close()
 
 	authToken := cfg.AuthToken
 	if authToken == "" {
@@ -177,6 +182,8 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
 		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
 		Profiles: profileService,
+		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision,
+		FullAccess: cfg.Live && cfg.FullAccess,
 		ProfileStatus: func(ctx context.Context, profile entity.ProviderProfile) ports.ProfileStatus {
 			return aiprovider.CheckProfile(ctx, profile, cfg.Live)
 		},
