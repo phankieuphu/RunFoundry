@@ -10,6 +10,9 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	// down reverses sql, for RollbackMigration; empty when the migration
+	// cannot be reversed without losing data that older versions need.
+	down string
 }
 
 // migrations are strictly additive and idempotent so existing ai-workflow-runner
@@ -92,6 +95,48 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS audit_logs_created_idx ON audit_logs (created_at DESC);
 `,
 	},
+	{
+		// Run model snapshots live in the run's JSONB data (SelectedModelID,
+		// EffectiveModels), which older runs simply lack: no backfill.
+		version: 3,
+		name:    "model_preferences_and_run_supervision",
+		sql: `
+CREATE TABLE IF NOT EXISTS user_model_preferences (
+    principal_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT model_id_not_empty CHECK (length(trim(model_id)) > 0),
+    CONSTRAINT principal_id_not_empty CHECK (length(trim(principal_id)) > 0)
+);
+
+CREATE TABLE IF NOT EXISTS run_supervisions (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    session_id UUID NOT NULL UNIQUE,
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    revision BIGINT NOT NULL DEFAULT 1,
+    CONSTRAINT valid_supervision_status CHECK (
+        status IN ('starting', 'active', 'waiting_for_user', 'completed', 'failed')
+    ),
+    CONSTRAINT valid_supervision_revision CHECK (revision > 0)
+);
+
+CREATE INDEX IF NOT EXISTS run_supervisions_recovery_idx
+    ON run_supervisions (status, updated_at)
+    WHERE status IN ('starting', 'active', 'waiting_for_user');
+`,
+		down: `
+DROP INDEX IF EXISTS run_supervisions_recovery_idx;
+DROP TABLE IF EXISTS run_supervisions;
+DROP TABLE IF EXISTS user_model_preferences;
+`,
+	},
 }
 
 // runMigrations applies any pending versioned SQL migrations inside transactions.
@@ -131,4 +176,42 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// RollbackMigration reverses migration version in the schema db uses, when
+// it is the newest applied one and can be reversed. It is for operators
+// downgrading the binary: the application never calls it, and the normal
+// rollback path is to keep the data and disable the features.
+func RollbackMigration(ctx context.Context, db *sql.DB, version int) error {
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == version {
+			target = &migrations[i]
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("unknown migration %d", version)
+	}
+	if target.down == "" {
+		return fmt.Errorf("migration %d (%s) cannot be reversed", target.version, target.name)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var newest sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&newest); err != nil {
+		return fmt.Errorf("read applied migrations: %w", err)
+	}
+	if !newest.Valid || int(newest.Int64) != version {
+		return fmt.Errorf("migration %d is not the newest applied migration", version)
+	}
+	if _, err := tx.ExecContext(ctx, target.down); err != nil {
+		return fmt.Errorf("reverse migration %d (%s): %w", target.version, target.name, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = $1`, version); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

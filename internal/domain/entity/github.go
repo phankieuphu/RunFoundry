@@ -33,6 +33,9 @@ type RunInput struct {
 	// off, even when the workflow has one or it is on by default.
 	Supervise    bool
 	Unsupervised bool
+	// Model is the validated model chosen for the run; nil keeps each
+	// step's own model or its provider's default.
+	Model *ModelSelection
 }
 
 // GitHubTarget returns the repository a GitHub step uses in this run and, for

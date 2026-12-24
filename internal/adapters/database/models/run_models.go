@@ -31,8 +31,12 @@ type Run struct {
 	// Unsupervised when it was turned off.
 	Supervise    bool `json:",omitempty"`
 	Unsupervised bool `json:",omitempty"`
-	State     string
-	Created   time.Time
+	// SelectedModelID and EffectiveModels are the model snapshot taken
+	// when the run started; absent for older runs.
+	SelectedModelID string            `json:",omitempty"`
+	EffectiveModels map[string]string `json:",omitempty"`
+	State           string
+	Created         time.Time
 }
 
 type Definition struct {
