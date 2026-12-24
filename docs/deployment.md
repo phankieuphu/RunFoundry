@@ -32,7 +32,32 @@ make build
 The service keeps its state (lock, `service.json`, control socket, logs) in a private
 directory: `~/Library/Application Support/RunFoundry` on macOS, `$XDG_STATE_HOME/runfoundry`
 (or `~/.local/state/runfoundry`) on Linux, or `$RUNFOUNDRY_STATE_DIR`. Only one service runs
-per directory. It does not start again after a reboot; run `runfoundry` again.
+per directory. A standalone service does not start again after a reboot; run `runfoundry` again,
+or install it natively.
+
+## Native service (systemd user unit / macOS LaunchAgent)
+
+```bash
+# Credentials of the managed service (never read from the environment)
+cat > "$STATE_DIR/managed-secrets.json" <<'JSON'
+{"schemaVersion": 1, "databaseUrl": "postgres://localhost:5432/runfoundry?sslmode=disable"}
+JSON
+chmod 600 "$STATE_DIR/managed-secrets.json"
+
+./bin/runfoundry service install --at-login     # restricted access unless --full-access is given
+./bin/runfoundry service status
+```
+
+`$STATE_DIR` is the state directory above. Install from a desktop or login session of the user
+(no root needed). The service restarts after a crash, at most 5 times in a row before it stops
+recovering (`runfoundry start` resumes it); `runfoundry stop` keeps it stopped. Change settings with
+`runfoundry service install <flags>`, which verifies the new instance and restores the previous one
+if it fails.
+
+**Rollback / downgrade:** run `runfoundry service uninstall` before installing an older binary.
+It stops the service and removes only the unit or plist RunFoundry wrote, `native-service.json` and
+`recovery.json`; settings, `managed-secrets.json`, logs and the database stay, and `runfoundry start`
+runs it standalone again (pass `-auth-token`/`-db` again if the service used them).
 
 ## Security & Network Configuration
 By default, RunFoundry binds strictly to `127.0.0.1:7340`.

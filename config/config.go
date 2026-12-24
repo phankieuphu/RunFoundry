@@ -25,6 +25,19 @@ const (
 	CommandOpen           = "open"            // print a sign-in link for this OS user's browser
 	CommandProvider       = "provider"        // -provider: one stdin prompt, in the foreground
 	CommandCheckProviders = "check-providers" // -check-providers, in the foreground
+	CommandService        = "service"         // native systemd / launchd management; see ServiceAction
+)
+
+// Actions of the service command (runfoundry service <action>).
+const (
+	ServiceInstall   = "install"
+	ServiceUninstall = "uninstall"
+	ServiceEnable    = "enable"
+	ServiceDisable   = "disable"
+	ServiceStatus    = "status"
+	// ServiceRun is the internal entry point the native service manager
+	// executes. It is not listed in the usage text.
+	ServiceRun = "run"
 )
 
 // Defaults of the service lifecycle commands.
@@ -85,6 +98,16 @@ type Config struct {
 	// to read it at the same path. Empty refuses every attachment.
 	SignalAttachmentsDir string `json:"signalAttachmentsDir"`
 
+	// ServiceAction is the action of CommandService.
+	ServiceAction string `json:"serviceAction,omitempty"`
+	// AtLogin asks service install to start RunFoundry at login. It only
+	// counts when Explicit("at-login") is true.
+	AtLogin bool `json:"atLogin,omitempty"`
+	// Managed marks configuration of the natively managed service: its
+	// credentials come only from the managed secrets file, never from the
+	// environment, so EffectiveAuthToken and EffectiveDatabase ignore it.
+	Managed bool `json:"managed,omitempty"`
+
 	// Ready, when set, is called with the server's address once it listens
 	// and before it serves. It is set by the service manager, never parsed.
 	Ready func(address string) `json:"-"`
@@ -99,6 +122,10 @@ const (
 	EnvSignalAccount        = "SIGNAL_CLI_ACCOUNT"
 	EnvSignalAttachmentsDir = "SIGNAL_ATTACHMENTS_DIR"
 )
+
+// ManagedSecretsFile is the owner-only file in the state directory that
+// holds the credentials of the natively managed service.
+const ManagedSecretsFile = "managed-secrets.json"
 
 // ErrUsage means the arguments were invalid; usage has already been printed.
 var ErrUsage = errors.New("invalid arguments")
@@ -142,6 +169,9 @@ func (c Config) EffectiveDatabase() string {
 	if c.Database != "" {
 		return c.Database
 	}
+	if c.Managed {
+		return DefaultDatabaseURL
+	}
 	if env := os.Getenv("RUNFOUNDRY_DATABASE_URL"); env != "" {
 		return env
 	}
@@ -167,6 +197,13 @@ const usageText = `Usage:
                                     print the service's recent (redacted) log; --follow streams it
   runfoundry open [-url URL]        print a sign-in link for this OS user's browser (valid 10 minutes);
                                     model preferences and Supervise Run need it
+  runfoundry service install [--at-login] [--no-full-access | --full-access] [flags]
+                                    run RunFoundry under systemd (Linux) or launchd (macOS) for this
+                                    user: restarted after a crash, optionally started at login
+  runfoundry service enable | disable
+                                    turn starting at login on or off for the installed service
+  runfoundry service status         report the registration, the service state and its health
+  runfoundry service uninstall      stop and remove the native registration (keeps data and settings)
   runfoundry -provider codex < prompt.txt
                                     run one prompt with a provider CLI, in the foreground
   runfoundry -check-providers       report installed provider CLIs and their sign-in status
@@ -176,6 +213,13 @@ commands without sandbox or permission checks. Use --no-full-access (or
 -full-access=false, or RUNFOUNDRY_FULL_ACCESS=false) to keep them read-only;
 -live=false starts demo mode. Settings not given again are reused from the
 previous start, so restart keeps a restricted configuration.
+
+A new native service installation defaults to --no-full-access: full access
+for an unattended service needs an explicit --full-access. Its auth token,
+database URL and Signal settings come only from the owner-only file
+managed-secrets.json in the state directory, never from the environment or
+flags. Once installed, start, stop and restart act through the native
+service manager; stop keeps it stopped until the next start (or login).
 
 Flags:
 `
@@ -191,6 +235,26 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		switch command {
 		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs, CommandOpen:
 			cfg.Command = command
+		case CommandService:
+			cfg.Command = command
+			if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+				if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help") {
+					fmt.Fprint(output, usageText)
+					return cfg, flag.ErrHelp
+				}
+				fmt.Fprintf(output, "error: runfoundry service needs an action: install, uninstall, enable, disable or status\n\n")
+				fmt.Fprint(output, usageText)
+				return cfg, ErrUsage
+			}
+			switch args[0] {
+			case ServiceInstall, ServiceUninstall, ServiceEnable, ServiceDisable, ServiceStatus, ServiceRun:
+				cfg.ServiceAction = args[0]
+				args = args[1:]
+			default:
+				fmt.Fprintf(output, "error: unknown service action %q (want install, uninstall, enable, disable or status)\n\n", args[0])
+				fmt.Fprint(output, usageText)
+				return cfg, ErrUsage
+			}
 		case "help":
 			fmt.Fprint(output, usageText)
 			return cfg, flag.ErrHelp
@@ -200,7 +264,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 			return cfg, ErrUsage
 		}
 	}
-	flags := flag.NewFlagSet(strings.TrimSpace(name+" "+command), flag.ContinueOnError)
+	flags := flag.NewFlagSet(strings.TrimSpace(name+" "+command+" "+cfg.ServiceAction), flag.ContinueOnError)
 	flags.SetOutput(output)
 	usage := func() {
 		fmt.Fprint(output, usageText)
@@ -213,10 +277,29 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		return cfg, ErrUsage
 	}
 
-	serverFlags := cfg.Command == CommandStart || cfg.Command == CommandRestart
-	var noFullAccess bool
-	switch cfg.Command {
-	case CommandStart, CommandRestart:
+	install := cfg.Command == CommandService && cfg.ServiceAction == ServiceInstall
+	serverFlags := cfg.Command == CommandStart || cfg.Command == CommandRestart || install
+	var noFullAccess, noAtLogin bool
+	switch {
+	case install:
+		// Credentials are deliberately not flags here: they would end up
+		// in shell history. The managed service reads them from
+		// managed-secrets.json.
+		flags.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "maximum time for the provider step")
+		flags.StringVar(&cfg.Bind, "bind", "127.0.0.1", "network interface to bind to")
+		flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
+		flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
+		flags.BoolVar(&cfg.Live, "live", true, "use signed-in provider CLIs; -live=false runs demo providers")
+		flags.BoolVar(&cfg.FullAccess, "full-access", false, "let provider CLIs edit files and run any command unattended (dangerous; a new installation defaults to off)")
+		flags.BoolVar(&noFullAccess, "no-full-access", false, "keep provider CLIs sandboxed")
+		flags.IntVar(&cfg.MaxParallel, "max-parallel", 4, "maximum steps of one run that call providers at the same time")
+		flags.BoolVar(&cfg.AtLogin, "at-login", false, "also start RunFoundry when this user logs in")
+		flags.BoolVar(&noAtLogin, "no-at-login", false, "do not start RunFoundry at login (same as -at-login=false)")
+		flags.DurationVar(&cfg.ReadyTimeout, "ready-timeout", DefaultReadyTimeout, "how long to wait for the service to become ready")
+		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a running service to shut down")
+	case cfg.Command == CommandService && cfg.ServiceAction == ServiceUninstall:
+		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for the service to shut down")
+	case cfg.Command == CommandStart || cfg.Command == CommandRestart:
 		flags.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "maximum time for the provider step")
 		flags.StringVar(&cfg.Bind, "bind", "127.0.0.1", "network interface to bind to (defaults to localhost; set explicitly for LAN access)")
 		flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
@@ -236,11 +319,11 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 			flags.StringVar(&cfg.Provider, "provider", "", "run one stdin prompt with codex, claude, or antigravity, in the foreground")
 			flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
 		}
-	case CommandStop:
+	case cfg.Command == CommandStop:
 		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a graceful shutdown")
-	case CommandOpen:
+	case cfg.Command == CommandOpen:
 		flags.StringVar(&cfg.URL, "url", "", "address of the RunFoundry web app (defaults to the running service's)")
-	case CommandLogs:
+	case cfg.Command == CommandLogs:
 		flags.IntVar(&cfg.LogLines, "n", DefaultLogLines, "number of recent lines to print")
 		flags.BoolVar(&cfg.Follow, "follow", false, "keep printing new lines until interrupted")
 		flags.BoolVar(&cfg.Follow, "f", false, "short for -follow")
@@ -293,6 +376,31 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		if set[name] {
 			cfg.sources[name] = "flag"
 		}
+	}
+	if install {
+		// The managed service ignores the environment, so only flags
+		// count; its credentials come from managed-secrets.json.
+		cfg.Managed = true
+		if noAtLogin {
+			if set["at-login"] && cfg.AtLogin {
+				return fail("-at-login and --no-at-login conflict; choose one")
+			}
+			cfg.AtLogin = false
+		}
+		if set["at-login"] || noAtLogin {
+			cfg.sources["at-login"] = "flag"
+		}
+		if noFullAccess {
+			if set["full-access"] && cfg.FullAccess {
+				return fail("-full-access and --no-full-access conflict; choose one")
+			}
+			cfg.FullAccess = false
+			cfg.sources["full-access"] = "flag"
+		}
+		if err := cfg.reconcileAccess(); err != nil {
+			return fail("%v", err)
+		}
+		return cfg, nil
 	}
 	if noFullAccess {
 		if set["full-access"] && cfg.FullAccess {
@@ -348,7 +456,7 @@ func (c *Config) reconcileAccess() error {
 // service was last started with. It does nothing for other commands or
 // when previous is nil.
 func (c *Config) ApplySettings(previous *ServiceSettings) error {
-	if previous == nil || (c.Command != CommandStart && c.Command != CommandRestart) {
+	if previous == nil || (c.Command != CommandStart && c.Command != CommandRestart && c.Command != CommandService) {
 		return nil
 	}
 	if c.sources == nil {
@@ -378,6 +486,17 @@ func (c *Config) ApplySettings(previous *ServiceSettings) error {
 	}
 	// Credentials are never saved, so a restart cannot reuse them; refuse
 	// to quietly drop the token or switch databases instead.
+	if c.Managed {
+		if previous.AuthRequired && c.EffectiveAuthToken() == "" {
+			return errors.New("the previous service required an auth token; add \"authToken\" to " + ManagedSecretsFile +
+				" (or remove the previous settings file to deliberately run without one)")
+		}
+		if previous.DatabaseFingerprint != "" && DatabaseFingerprint(c.EffectiveDatabase()) != previous.DatabaseFingerprint {
+			return errors.New("the previous service used a different database than the managed service would use; " +
+				"set \"databaseUrl\" in " + ManagedSecretsFile + " to the same database")
+		}
+		return c.reconcileAccess()
+	}
 	if previous.AuthRequired && c.EffectiveAuthToken() == "" && unset("auth-token") {
 		return fmt.Errorf("the previous service required an auth token; supply it again with -auth-token or %s "+
 			"(or pass -auth-token \"\" to deliberately start without one)", EnvAuthToken)
@@ -400,7 +519,7 @@ func (c Config) Explicit(setting string) bool { return c.sources[setting] != "" 
 
 // EffectiveAuthToken is -auth-token, or RUNFOUNDRY_AUTH_TOKEN when unset.
 func (c Config) EffectiveAuthToken() string {
-	if c.AuthToken != "" {
+	if c.AuthToken != "" || c.Managed {
 		return c.AuthToken
 	}
 	return os.Getenv(EnvAuthToken)

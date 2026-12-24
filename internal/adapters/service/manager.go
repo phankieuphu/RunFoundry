@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"runfoundry/config"
@@ -28,6 +29,11 @@ type Manager struct {
 	Dir string
 	Out io.Writer
 	Err io.Writer
+	// Native drives the native service manager; nil uses this system's
+	// (systemd on Linux, launchd on macOS).
+	Native NativeAdapter
+	// Executable is the binary a native service runs; empty uses this one.
+	Executable string
 }
 
 // NewManager manages the profile in StateDir().
@@ -47,8 +53,17 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 		return ExitFailed
 	}
 	switch cfg.Command {
+	case config.CommandService:
+		return m.Service(ctx, cfg, run)
 	case config.CommandStart:
 		if cfg.Foreground {
+			if reg, ok := m.registration(); !ok {
+				return ExitFailed
+			} else if reg != nil {
+				fmt.Fprintf(m.Err, "error: RunFoundry is installed as a %s service, so start --foreground would compete with it.\n"+
+					"Use runfoundry start (it starts the managed service), or runfoundry service uninstall first.\n", reg.Manager)
+				return ExitFailed
+			}
 			return m.Foreground(ctx, cfg, run)
 		}
 		// Hold the lifecycle lock before reading the previous settings, so
@@ -58,6 +73,9 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 			return ExitFailed
 		}
 		defer lock.Unlock()
+		if code, managed := m.delegate(ctx, cfg); managed {
+			return code
+		}
 		if !m.applySettings(&cfg) {
 			return ExitUsage
 		}
@@ -68,6 +86,9 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 			return ExitFailed
 		}
 		defer lock.Unlock()
+		if code, managed := m.delegate(ctx, cfg); managed {
+			return code
+		}
 		if !m.applySettings(&cfg) {
 			return ExitUsage
 		}
@@ -78,6 +99,9 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 			return ExitFailed
 		}
 		defer lock.Unlock()
+		if code, managed := m.delegate(ctx, cfg); managed {
+			return code
+		}
 		return m.stop(ctx, cfg.StopTimeout, false)
 	case config.CommandStatus:
 		return m.Status(ctx)
@@ -88,6 +112,36 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 	}
 	fmt.Fprintf(m.Err, "unsupported command %q\n", cfg.Command)
 	return ExitUsage
+}
+
+// delegate runs start, stop or restart through the native service manager
+// when RunFoundry is installed there. managed is false for a standalone
+// profile. The caller holds the lifecycle lock.
+func (m *Manager) delegate(ctx context.Context, cfg config.Config) (code int, managed bool) {
+	reg, ok := m.registration()
+	if !ok {
+		return ExitFailed, true
+	}
+	if reg == nil {
+		return 0, false
+	}
+	adapter, err := m.native()
+	if err != nil {
+		fmt.Fprintf(m.Err, "error: %v\n", err)
+		return ExitFailed, true
+	}
+	if adapter.Name() != reg.Manager {
+		fmt.Fprintf(m.Err, "error: RunFoundry is registered with %s, which this system does not use; run runfoundry service uninstall.\n", reg.Manager)
+		return ExitFailed, true
+	}
+	switch cfg.Command {
+	case config.CommandStart:
+		return m.managedStart(ctx, adapter, reg, cfg), true
+	case config.CommandRestart:
+		return m.managedRestart(ctx, adapter, reg, cfg), true
+	default:
+		return m.managedStop(ctx, adapter, cfg.StopTimeout, false), true
+	}
 }
 
 // applySettings merges the settings of the previous background start. It
@@ -101,7 +155,7 @@ func (m *Manager) applySettings(cfg *config.Config) bool {
 			fmt.Fprintf(m.Err, "error: the previous service settings cannot be read (%v).\n"+
 				"RunFoundry will not guess its access mode. Start again with the access mode given explicitly,\n"+
 				"for example: runfoundry %s -live --no-full-access   (or -live -full-access)\n"+
-				"Nothing was stopped or started.\n", err, cfg.Command)
+				"Nothing was stopped or started.\n", err, strings.TrimSpace(cfg.Command+" "+cfg.ServiceAction))
 			return false
 		}
 		fmt.Fprintf(m.Err, "warning: ignoring unreadable previous service settings (%v); using the access mode given explicitly\n", err)
@@ -354,6 +408,9 @@ func (m *Manager) Status(ctx context.Context) int {
 		m.printDetails(*meta, true)
 	}
 	fmt.Fprintf(m.Out, "State dir    %s\n", m.Dir)
+	if reg, _ := loadRegistration(m.Dir); reg != nil {
+		fmt.Fprintf(m.Out, "Managed by   %s (details: runfoundry service status)\n", reg.Manager)
+	}
 	if state == StateRunning || state == StateStarting || state == StateStopping {
 		return ExitOK
 	}

@@ -255,3 +255,96 @@ func TestApplySettingsKeepsCredentialRequirements(t *testing.T) {
 		t.Fatalf("explicit opt-out = %v", err)
 	}
 }
+
+func TestServiceCommands(t *testing.T) {
+	clearServiceEnv(t)
+	for _, action := range []string{ServiceInstall, ServiceUninstall, ServiceEnable, ServiceDisable, ServiceStatus, ServiceRun} {
+		cfg, err := load(t, "service", action)
+		if err != nil {
+			t.Fatalf("service %s: %v", action, err)
+		}
+		if cfg.Command != CommandService || cfg.ServiceAction != action {
+			t.Fatalf("service %s = %s %s", action, cfg.Command, cfg.ServiceAction)
+		}
+	}
+	for _, args := range [][]string{
+		{"service"},
+		{"service", "bogus"},
+		{"service", "status", "-live"},
+		{"service", "enable", "extra"},
+		{"service", "install", "--at-login", "--no-at-login"},
+		{"service", "install", "-full-access", "--no-full-access"},
+		{"service", "install", "-live=false", "-full-access"},
+		// Credentials are never flags of install.
+		{"service", "install", "-auth-token", "secret-value"},
+		{"service", "install", "-db", "postgres://u:p@h/db"},
+		{"service", "install", "-port", "70000"},
+	} {
+		if _, err := load(t, args...); !errors.Is(err, ErrUsage) {
+			t.Errorf("%v: err = %v, want ErrUsage", args, err)
+		}
+	}
+	var out strings.Builder
+	if _, err := Load("runfoundry", []string{"service", "--help"}, &out); !errors.Is(err, flag.ErrHelp) || !strings.Contains(out.String(), "service install") {
+		t.Fatalf("service --help = %v:\n%s", err, out.String())
+	}
+	if strings.Contains(usageText, "runfoundry service run") {
+		t.Fatal("the internal worker action is listed in the usage text")
+	}
+}
+
+// A managed installation never takes access or credentials from the
+// environment, and defaults to restricted access.
+func TestServiceInstallIgnoresEnvironment(t *testing.T) {
+	t.Setenv(EnvLive, "false")
+	t.Setenv(EnvFullAccess, "true")
+	t.Setenv(EnvAuthToken, "ambient-token")
+	t.Setenv("DATABASE_URL", "postgres://u:ambient@h/db")
+	cfg, err := load(t, "service", "install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Managed || !cfg.Live || cfg.FullAccess || cfg.Explicit("full-access") || cfg.Explicit("at-login") || cfg.AtLogin {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if cfg.EffectiveAuthToken() != "" || cfg.EffectiveDatabase() != DefaultDatabaseURL {
+		t.Fatalf("managed config read ambient secrets: %q %q", cfg.EffectiveAuthToken(), cfg.EffectiveDatabase())
+	}
+	cfg, err = load(t, "service", "install", "--at-login", "--full-access", "-port", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AtLogin || !cfg.Explicit("at-login") || !cfg.FullAccess || !cfg.Explicit("full-access") || cfg.Port != 0 {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	cfg, err = load(t, "service", "install", "--no-at-login", "--no-full-access")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AtLogin || !cfg.Explicit("at-login") || cfg.FullAccess || !cfg.Explicit("full-access") {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+}
+
+func TestManagedApplySettings(t *testing.T) {
+	clearServiceEnv(t)
+	cfg, err := load(t, "service", "install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := &ServiceSettings{Live: true, FullAccess: true, Port: 9000, MaxParallel: 2, Timeout: time.Minute, AuthRequired: true}
+	if err := cfg.ApplySettings(previous); err == nil || !strings.Contains(err.Error(), ManagedSecretsFile) {
+		t.Fatalf("missing managed token: %v", err)
+	}
+	cfg.AuthToken = "from-secrets-file"
+	if err := cfg.ApplySettings(previous); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 9000 || cfg.MaxParallel != 2 || !cfg.FullAccess {
+		t.Fatalf("settings not reused: %+v", cfg)
+	}
+	previous.DatabaseFingerprint = DatabaseFingerprint("postgres://elsewhere/db")
+	if err := cfg.ApplySettings(previous); err == nil || !strings.Contains(err.Error(), "databaseUrl") {
+		t.Fatalf("changed database: %v", err)
+	}
+}

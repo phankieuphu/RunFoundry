@@ -171,10 +171,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	}
 	defer features.supervision.Close()
 
-	authToken := cfg.AuthToken
-	if authToken == "" {
-		authToken = os.Getenv("RUNFOUNDRY_AUTH_TOKEN")
-	}
+	// The natively managed service takes its token only from its secrets
+	// file; otherwise -auth-token, then RUNFOUNDRY_AUTH_TOKEN.
+	authToken := cfg.EffectiveAuthToken()
 	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, authToken); err != nil {
 		return err
 	}
