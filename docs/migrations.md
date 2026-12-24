@@ -14,7 +14,9 @@ RunFoundry uses PostgreSQL with schema isolation (`demo` vs. `live`), a schema-s
 
 Version 3 is additive, so the usual rollback is to run the previous binary and keep the tables: older versions ignore them and the extra JSONB fields. Note that an older binary rewrites a run's JSONB without `SelectedModelID`/`EffectiveModels` when it saves that run again (for example on Retry), so those snapshots are lost for runs touched after a downgrade.
 
-To remove the schema changes entirely, call `provider.RollbackMigration(ctx, db, 3)` from a maintenance program (or run its `down` SQL by hand and delete version 3 from `schema_migrations`). It only reverses the newest applied migration and deletes all saved model preferences and supervision sessions.
+`provider.RollbackMigration(ctx, db, 3)` (from a maintenance program) only unrecords version 3, when it is the newest applied migration: it never deletes data. The tables and their rows stay, and upgrading again re-applies version 3 idempotently and finds the saved preferences and supervision sessions in place.
+
+Deleting the data is a separate, explicit administrative operation: `provider.PurgeMigrationData(ctx, db, 3, "model_preferences_and_run_supervision")` drops `user_model_preferences` and `run_supervisions`. It refuses unless version 3 is rolled back first and the migration's name is passed as confirmation, and it cannot be undone (take a backup first).
 
 ## Upgrading from `ai-workflow-runner`
 1. **Existing Database Compatibility**: Point `RUNFOUNDRY_DATABASE_URL` (or `DATABASE_URL`) at your existing `ai_workflow_runner` database, or create a new `runfoundry` database (`make db-create`).

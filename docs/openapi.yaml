@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RunFoundry model selection and supervision API
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Contract for the model catalog, model preferences, run model snapshots,
     run supervision and runtime info endpoints. Other RunFoundry endpoints are
@@ -59,7 +59,9 @@ paths:
               additionalProperties: false
               required: [modelId]
               properties:
-                modelId: { type: string }
+                modelId:
+                  type: [string, "null"]
+                  description: A model ID, or null to clear the preference ("Use workflow defaults").
       responses:
         "200":
           description: Saved preference
@@ -69,6 +71,15 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Clear the caller's model preference ("Use workflow defaults")
+      responses:
+        "200":
+          description: Cleared; both fields null
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModelPreference" }
+        "401": { $ref: "#/components/responses/Error" }
   /api/runs:
     post:
       summary: Start a run (model fields only; see docs/api.md for the rest)
@@ -249,13 +260,16 @@ components:
         errorCode: { type: string }
     RuntimeInfo:
       type: object
-      required: [live, fullAccess, providers]
+      required: [live, fullAccess, providers, signedIn]
       properties:
         live: { type: boolean }
         fullAccess: { type: boolean }
         providers:
           type: array
           items: { type: string }
+        signedIn:
+          type: boolean
+          description: True when the request has a principal (local session cookie from runfoundry open, or the bearer token).
     APIError:
       type: object
       required: [error, code]

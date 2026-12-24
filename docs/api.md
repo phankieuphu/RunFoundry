@@ -51,13 +51,16 @@ The full contract is in [openapi.yaml](openapi.yaml).
 |---|---|---|
 | `GET` | `/api/models` | `{models: [{id, name, provider, available, isDefault, capabilities, unavailableReason?}]}`. IDs such as `claude:opus` are opaque; the provider's own model name never leaves the server |
 | `GET` | `/api/preferences/model` | `{modelId, updatedAt}`, both `null` when nothing is saved |
-| `PUT` | `/api/preferences/model` | `{modelId}` → `200 {modelId, updatedAt}`; `422 INVALID_MODEL` / `MODEL_UNAVAILABLE` / `MODEL_INCOMPATIBLE` |
+| `PUT` | `/api/preferences/model` | `{modelId}` → `200 {modelId, updatedAt}`; `422 INVALID_MODEL` / `MODEL_UNAVAILABLE` / `MODEL_INCOMPATIBLE`. `{modelId: null}` clears it |
+| `DELETE` | `/api/preferences/model` | "Use workflow defaults": clears the saved model → `200 {modelId: null, updatedAt: null}` |
+
+**Who you are.** Preferences belong to a principal, and supervising a run needs one. Without `-auth-token` the principal is the local OS user's browser after it signed in with a `runfoundry open` link (`GET /auth/local?code=` sets an HttpOnly, SameSite=Strict cookie); any other request has no principal and gets `401 UNAUTHORIZED` from these endpoints, while `GET /api/info` reports `signedIn: false`. With `-auth-token`, everyone holding the token is one principal. Runs have no owner, so every authenticated principal may supervise every run (`services.AuthenticatedRunManagers`); supervision status is readable without signing in. Without a principal, `POST /api/runs` uses no saved preference.
 
 `POST /api/runs` accepts an optional `modelId`. Which model a step runs with:
 
 1. the step's own `model` in the workflow;
 2. `modelId` from the request (`422 MODEL_INCOMPATIBLE` when it fits no step);
-3. the principal's saved preference (silently not used when it fits no step; an error when it became unavailable — it is never replaced by another model);
+3. the principal's saved preference (silently not used when it fits no step; an error when it became unavailable — it is never replaced by another model; choose another model or "Use workflow defaults");
 4. the provider CLI's default.
 
 A model applies only to steps of its provider. The run records `selectedModelId` and `effectiveModels` (step ID → model ID, `<provider>:default` for the CLI default) when it starts; later preference changes affect only new runs.
@@ -73,7 +76,7 @@ Supervision object: `{runId, sessionId, status, eligible, reason, revision, upda
 
 - **Eligible runs** are running, failed, interrupted or paused, with at least one unfinished agent step, and the supervisor's provider (Claude unless the workflow's supervisor names another) is configured. Completed and canceled runs are not.
 - **What activation does:** a running run adopts the supervisor at once, and it decides about agent steps that already failed; a failed or interrupted run executes again, but only after the supervisor decides about each stopped agent step (nothing else is rerun unless it needs one of them); a paused run keeps the supervisor for when it resumes. The supervisor's existing safeguards (no force pushes, admin merges, skipped checks or deleted protected branches) still apply, with or without full access.
-- **Status** follows the run: `starting` while the engine adopts it, `active` while the run executes, `waiting_for_user` once it stops without succeeding (retry, continue or answer the supervisor's question), `completed` when it succeeds or is canceled. `failed` means activation could not start; `errorCode` says why (`ENGINE_BUSY` when another run is executing, `PROVIDER_UNAVAILABLE`, `ENGINE_REJECTED`, `INTERRUPTED` when the app stopped mid-activation).
+- **Status** follows the run: `starting` while the engine adopts it, `active` while the run executes, `waiting_for_user` once it stops without succeeding (retry, continue or answer the supervisor's question), `completed` when it succeeds or is canceled. `failed` means activation could not start; `errorCode` says why (`ENGINE_BUSY` when another run is executing, `PROVIDER_UNAVAILABLE`, `ENGINE_REJECTED`, `INTERRUPTED` when the app stopped mid-activation or the activation was abandoned). A session never stays `starting`: once its request is canceled or a database write fails, the next status read or activation settles it (to the run's status when the supervisor did turn on, else `failed` with `INTERRUPTED`, which Retry accepts), without restarting the app. A session another process is starting is given 2 minutes.
 - **Reasons:** `ALREADY_REQUESTED`, `ALREADY_ACTIVE`, `WAITING_FOR_USER`, `SUPERVISION_COMPLETED`, `ACTIVATION_FAILED`, `SUPERVISED_BY_CONFIGURATION` (the workflow or run start turned it on; no session), `RUN_FINISHED`, `NO_SUPERVISABLE_STEPS`, `PROVIDER_UNAVAILABLE`.
 - **Duplicates:** one session per run is enforced by the database (`run_supervisions.run_id` primary key) and activation is serialized per run in the process, so concurrent requests from any number of clients get the same `sessionId` and start one supervisor.
 - **Live updates:** `GET /api/runs/{id}/events` snapshots carry `supervision`; after each snapshot whose supervision changed a `supervision.updated` event carries the supervision object. Ignore events with a lower `revision` than you have, and refetch after reconnecting.
@@ -87,6 +90,7 @@ The endpoints above answer errors as `{"error": "<message>", "code": "<CODE>"}`.
 | 401 | `UNAUTHORIZED` | Authentication required |
 | 403 | `FORBIDDEN` | Insufficient privileges |
 | 404 | `RUN_NOT_FOUND` | Run does not exist or is inaccessible |
+| 404 | `CHAT_NOT_FOUND` | Chat does not exist (`/api/chats/{id}/run`) |
 | 409 | `RUN_NOT_ELIGIBLE` | Invalid supervision state |
 | 409 | `STALE_REVISION` | Concurrent state change |
 | 422 | `INVALID_MODEL` | Unknown model |
@@ -104,6 +108,8 @@ The endpoints above answer errors as `{"error": "<message>", "code": "<CODE>"}`.
 | `GET` | `/api/chats/{id}/events` | SSE stream for live reply updates |
 | `POST` | `/api/chats/{id}/messages` | Send a follow-up message |
 | `POST` | `/api/chats/{id}/cancel` | Stop an in-flight reply |
+| `PUT` | `/api/chats/{id}/run` | Link the chat to a run: `{runId}` (`null` unlinks) → `200` chat with `runId`. The chat page then shows the run and **Supervise Run** |
+| `DELETE` | `/api/chats/{id}/run` | Unlink the chat's run → `200` chat |
 | `GET` | `/api/folders` | Browse local filesystem folders for workspace selection |
 | `GET` | `/api/github/account`, `/owners`, `/repos`, `/pulls` | GitHub CLI integration helpers |
 | `GET` | `/api/jira/account`, `/projects` | Jira Cloud integration helpers |
