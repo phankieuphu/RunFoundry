@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
-import type { AIModel, Step } from '@/api/client'
+import { SIGN_IN_HINT, type AIModel, type Step } from '@/api/client'
 import { useModelPreferences } from '@/composables/useModelPreferences'
 
 const props = withDefaults(
@@ -31,12 +31,12 @@ const emit = defineEmits<{
 
 const {
   state,
-  defaultModel,
   selectedModel,
   selectedUnavailable,
   isEmpty,
   loadModelPreferences,
   selectModel,
+  clearModel,
   retryModelAction,
 } = useModelPreferences()
 
@@ -56,12 +56,11 @@ const isLoading = computed(
   () => state.loading || (props.autoLoad && !state.loaded && !state.error && !state.unauthorized),
 )
 
+/** Value of the "Use workflow defaults" option: no saved model. */
+const WORKFLOW_DEFAULTS = ''
+
 /** Current value bound to the native <select> element. */
-const currentValue = computed(() => {
-  if (isLoading.value && !state.loaded) return ''
-  if (state.selectedModelId) return state.selectedModelId
-  return defaultModel.value?.id ?? ''
-})
+const currentValue = computed(() => state.selectedModelId ?? WORKFLOW_DEFAULTS)
 
 /** True when the saved preference ID does not exist in the catalog at all. */
 const savedMissingFromCatalog = computed(() => {
@@ -112,19 +111,16 @@ function optionLabel(model: AIModel): string {
   if (!model.available) {
     return model.unavailableReason ? `${base} — Unavailable (${model.unavailableReason})` : `${base} — Unavailable`
   }
-  if (model.isDefault && !state.selectedModelId) {
-    return `${base} · Default`
-  }
   return base
 }
 
 async function onChange(event: Event) {
   const target = event.target as HTMLSelectElement
   const nextId = target.value
-  if (!nextId || nextId === state.selectedModelId) return
+  if (nextId === (state.selectedModelId ?? WORKFLOW_DEFAULTS)) return
 
   const hadFocus = document.activeElement === selectEl.value
-  const ok = await selectModel(nextId)
+  const ok = nextId === WORKFLOW_DEFAULTS ? await clearModel() : await selectModel(nextId)
   if (!ok && selectEl.value) {
     // Sync native DOM value back to preserved valid preference after rejection.
     selectEl.value.value = currentValue.value
@@ -173,8 +169,8 @@ async function onRetry() {
             <option v-if="savedMissingFromCatalog && state.selectedModelId" :value="state.selectedModelId" disabled>
               {{ state.selectedModelId }} — Unavailable
             </option>
-            <option v-if="!state.selectedModelId && !defaultModel" value="" disabled>
-              Select a model…
+            <option :value="WORKFLOW_DEFAULTS" data-testid="model-selector-workflow-defaults">
+              Use workflow defaults
             </option>
             <option
               v-for="model in state.models"
@@ -210,7 +206,7 @@ async function onRetry() {
       class="selector-alert"
       data-testid="model-selector-unauthorized"
     >
-      <span>Authentication is required to view or save model preferences.</span>
+      <span>{{ SIGN_IN_HINT }}</span>
     </div>
 
     <div

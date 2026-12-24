@@ -6,6 +6,8 @@ import "time"
 // existing databases stay readable when domain entities change.
 type Chat struct {
 	Messages []Message
+	// RunID is the linked run; absent in older chats.
+	RunID string `json:",omitempty"`
 }
 
 type Message struct {

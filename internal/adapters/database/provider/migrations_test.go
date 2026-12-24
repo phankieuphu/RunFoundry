@@ -130,19 +130,45 @@ func TestMigrationV3Rollback(t *testing.T) {
 	if err := runMigrations(ctx, db); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO user_model_preferences (principal_id, model_id) VALUES ('local', 'claude:opus')`); err != nil {
+		t.Fatal(err)
+	}
 	if err := RollbackMigration(ctx, db, 2); err == nil {
 		t.Fatal("rolled back a migration that is not the newest")
+	}
+	if err := PurgeMigrationData(ctx, db, 3, "model_preferences_and_run_supervision"); err == nil {
+		t.Fatal("purged the data of an applied migration")
 	}
 	if err := RollbackMigration(ctx, db, 3); err != nil {
 		t.Fatal(err)
 	}
-	if tableExists(t, db, "run_supervisions") || tableExists(t, db, "user_model_preferences") || !tableExists(t, db, "runs") {
-		t.Fatal("rollback left the wrong tables")
+	// Rollback keeps the data for a later upgrade.
+	if !tableExists(t, db, "run_supervisions") || !tableExists(t, db, "user_model_preferences") || !tableExists(t, db, "runs") {
+		t.Fatal("rollback dropped tables")
+	}
+	var applied bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 3)`).Scan(&applied); err != nil || applied {
+		t.Fatalf("version 3 still recorded: %v %v", applied, err)
 	}
 	if err := runMigrations(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	if !tableExists(t, db, "run_supervisions") {
-		t.Fatal("re-applying version 3 failed")
+	var model string
+	if err := db.QueryRowContext(ctx, `SELECT model_id FROM user_model_preferences WHERE principal_id = 'local'`).Scan(&model); err != nil || model != "claude:opus" {
+		t.Fatalf("preference lost across rollback and re-apply: %q %v", model, err)
+	}
+
+	// Purging is separate, needs the migration rolled back and its name.
+	if err := RollbackMigration(ctx, db, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeMigrationData(ctx, db, 3, "yes"); err == nil {
+		t.Fatal("purged without the migration's name")
+	}
+	if err := PurgeMigrationData(ctx, db, 3, "model_preferences_and_run_supervision"); err != nil {
+		t.Fatal(err)
+	}
+	if tableExists(t, db, "run_supervisions") || tableExists(t, db, "user_model_preferences") || !tableExists(t, db, "runs") {
+		t.Fatal("purge left the wrong tables")
 	}
 }

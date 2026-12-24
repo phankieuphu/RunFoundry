@@ -51,20 +51,27 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 		if cfg.Foreground {
 			return m.Foreground(ctx, cfg, run)
 		}
-		if !m.applySettings(&cfg) {
-			return ExitUsage
-		}
+		// Hold the lifecycle lock before reading the previous settings, so
+		// a concurrent restart cannot make this start apply stale ones.
 		lock, ok := m.lifecycle(ctx)
 		if !ok {
 			return ExitFailed
 		}
 		defer lock.Unlock()
-		return m.start(ctx, cfg)
-	case config.CommandRestart:
 		if !m.applySettings(&cfg) {
 			return ExitUsage
 		}
-		return m.Restart(ctx, cfg)
+		return m.start(ctx, cfg)
+	case config.CommandRestart:
+		lock, ok := m.lifecycle(ctx)
+		if !ok {
+			return ExitFailed
+		}
+		defer lock.Unlock()
+		if !m.applySettings(&cfg) {
+			return ExitUsage
+		}
+		return m.restart(ctx, cfg)
 	case config.CommandStop:
 		lock, ok := m.lifecycle(ctx)
 		if !ok {
@@ -76,20 +83,32 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 		return m.Status(ctx)
 	case config.CommandLogs:
 		return m.Logs(ctx, cfg.LogLines, cfg.Follow)
+	case config.CommandOpen:
+		return m.Open(ctx, cfg.URL)
 	}
 	fmt.Fprintf(m.Err, "unsupported command %q\n", cfg.Command)
 	return ExitUsage
 }
 
-// applySettings merges the settings of the previous background start.
+// applySettings merges the settings of the previous background start. It
+// refuses to go on when they cannot be read, unless the access mode was
+// given explicitly: falling back to the defaults could turn a restricted
+// service into one with full access.
 func (m *Manager) applySettings(cfg *config.Config) bool {
 	previous, err := LoadSettings(m.Dir)
 	if err != nil {
-		fmt.Fprintf(m.Err, "warning: ignoring previous service settings: %v\n", err)
+		if !cfg.HasExplicitAccess() {
+			fmt.Fprintf(m.Err, "error: the previous service settings cannot be read (%v).\n"+
+				"RunFoundry will not guess its access mode. Start again with the access mode given explicitly,\n"+
+				"for example: runfoundry %s -live --no-full-access   (or -live -full-access)\n"+
+				"Nothing was stopped or started.\n", err, cfg.Command)
+			return false
+		}
+		fmt.Fprintf(m.Err, "warning: ignoring unreadable previous service settings (%v); using the access mode given explicitly\n", err)
 		previous = nil
 	}
 	if err := cfg.ApplySettings(previous); err != nil {
-		fmt.Fprintf(m.Err, "error: %v\n", err)
+		fmt.Fprintf(m.Err, "error: %v\nNothing was stopped or started.\n", err)
 		return false
 	}
 	return true
@@ -108,9 +127,14 @@ func (m *Manager) lifecycle(ctx context.Context) (*fileLock, bool) {
 }
 
 // Foreground serves RunFoundry attached to the terminal until ctx ends,
-// still as the profile's single instance.
+// still as the profile's single instance. Once it listens, it prints a
+// sign-in link to the terminal (never to a log file).
 func (m *Manager) Foreground(ctx context.Context, cfg config.Config, run RunFunc) int {
-	err := runInstance(ctx, m.Dir, cfg, run, m.Out, nil)
+	err := runInstance(ctx, m.Dir, cfg, run, m.Out, func(message readyMessage) {
+		if message.OK && message.Metadata != nil {
+			printSignIn(m.Out, message.Metadata.URL(), cfg.EffectiveAuthToken() != "")
+		}
+	})
 	if errors.Is(err, errAlreadyRunning) {
 		meta, _ := readMetadata(m.Dir)
 		m.printAlreadyRunning(meta, cfg)
@@ -157,6 +181,7 @@ func (m *Manager) start(ctx context.Context, cfg config.Config) int {
 	meta := message.Metadata
 	fmt.Fprintf(m.Out, "RunFoundry started successfully.\n\n")
 	m.printDetails(*meta, false)
+	printSignIn(m.Out, meta.URL(), cfg.EffectiveAuthToken() != "")
 	if meta.FullAccess {
 		fmt.Fprint(m.Out, "\nWarning: AI providers can edit files and execute commands\nwithout sandbox or permission checks.\n\n"+
 			"Disable with runfoundry restart --no-full-access\n")
@@ -281,17 +306,24 @@ func (m *Manager) stop(ctx context.Context, timeout time.Duration, quiet bool) i
 	return ExitOK
 }
 
-// Restart stops the running instance, then starts one with cfg.
+// Restart stops the running instance, then starts one with cfg; it takes
+// the lifecycle lock itself.
 func (m *Manager) Restart(ctx context.Context, cfg config.Config) int {
-	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, cfg.EffectiveAuthToken()); err != nil {
-		fmt.Fprintf(m.Err, "error: %v\n", err)
-		return ExitUsage
-	}
 	lock, ok := m.lifecycle(ctx)
 	if !ok {
 		return ExitFailed
 	}
 	defer lock.Unlock()
+	return m.restart(ctx, cfg)
+}
+
+// restart validates cfg before stopping anything. The caller holds the
+// lifecycle lock.
+func (m *Manager) restart(ctx context.Context, cfg config.Config) int {
+	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, cfg.EffectiveAuthToken()); err != nil {
+		fmt.Fprintf(m.Err, "error: %v\n", err)
+		return ExitUsage
+	}
 	if code := m.stop(ctx, cfg.StopTimeout, true); code != ExitOK {
 		return code
 	}
@@ -360,6 +392,24 @@ func (m *Manager) probe(ctx context.Context) (string, *Metadata) {
 	resp.Body.Close()
 	// Any answer, even 401 without a token, shows the server works.
 	return StateRunning, meta
+}
+
+// Open prints a sign-in link for the running service, or for url when
+// given.
+func (m *Manager) Open(ctx context.Context, url string) int {
+	authRequired := false
+	if settings, _ := LoadSettings(m.Dir); settings != nil {
+		authRequired = settings.AuthRequired
+	}
+	if url == "" {
+		state, meta := m.probe(ctx)
+		if meta == nil || meta.URL() == "" || state == StateStopped {
+			fmt.Fprintln(m.Err, "RunFoundry is not running. Start it with runfoundry start, or pass -url for a server started another way.")
+			return ExitStopped
+		}
+		url = meta.URL()
+	}
+	return openSignIn(m.Out, m.Err, url, authRequired)
 }
 
 // Logs prints the last lines of the service log, then follows it until ctx

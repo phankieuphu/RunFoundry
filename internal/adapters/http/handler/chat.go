@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"runfoundry/internal/domain/entity"
@@ -13,6 +15,8 @@ type chatSummaryJSON struct {
 	Title    string    `json:"title"`
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
+	// RunID is the run the chat is linked to; absent when none.
+	RunID string `json:"runId,omitempty"`
 }
 
 type messageJSON struct {
@@ -36,6 +40,11 @@ type createChatRequest struct {
 
 type sendMessageRequest struct {
 	Content string `json:"content"`
+}
+
+// linkRunRequest links a chat to runId; null unlinks it.
+type linkRunRequest struct {
+	RunID *string `json:"runId"`
 }
 
 func (h *handler) listChats(w http.ResponseWriter, r *http.Request) {
@@ -106,5 +115,43 @@ func (h *handler) cancelReply(w http.ResponseWriter, r *http.Request) {
 }
 
 func toChatSummaryJSON(chat entity.Chat) chatSummaryJSON {
-	return chatSummaryJSON{ID: chat.ID, Provider: chat.Provider, Title: chat.Title, Created: chat.Created, Updated: chat.Updated}
+	return chatSummaryJSON{ID: chat.ID, Provider: chat.Provider, Title: chat.Title, Created: chat.Created, Updated: chat.Updated, RunID: chat.RunID}
+}
+
+// linkChatRun links the chat to an existing run (PUT) or unlinks it (DELETE,
+// or PUT with a null runId) and answers with the chat.
+func (h *handler) linkChatRun(w http.ResponseWriter, r *http.Request) {
+	runID := ""
+	if r.Method == http.MethodPut {
+		var request linkRunRequest
+		if !decodeAPIJSON(w, r, &request, false) {
+			return
+		}
+		if request.RunID != nil {
+			runID = strings.TrimSpace(*request.RunID)
+			if runID == "" {
+				writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "choose a run, or send null to unlink it")
+				return
+			}
+			if _, err := h.service.Get(runID); err != nil {
+				apiError(w, err)
+				return
+			}
+		}
+	}
+	id := r.PathValue("id")
+	if err := h.chats.LinkRun(id, runID); err != nil {
+		if errors.Is(err, entity.ErrChatNotFound) {
+			writeAPIError(w, http.StatusNotFound, codeChatNotFound, "chat not found")
+			return
+		}
+		apiError(w, err)
+		return
+	}
+	chat, err := h.chats.Get(id)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toChatJSON(chat))
 }

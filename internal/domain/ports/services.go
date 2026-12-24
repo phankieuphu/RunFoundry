@@ -94,6 +94,9 @@ type ChatService interface {
 	Send(id, content string) error
 	// Cancel stops the reply in progress.
 	Cancel(id string) error
+	// LinkRun links the chat to runID, or unlinks it when runID is empty.
+	// The caller checks that the run exists.
+	LinkRun(id, runID string) error
 	// Get includes the text generated so far by a pending reply.
 	Get(id string) (entity.Chat, error)
 	List() ([]entity.Chat, error)

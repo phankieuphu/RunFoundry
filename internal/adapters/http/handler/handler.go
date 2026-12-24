@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"time"
 
+	"runfoundry/internal/adapters/localsession"
 	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
 )
@@ -34,6 +36,10 @@ type Options struct {
 	Live bool
 	// AuthToken, when non-empty, protects all /api/* endpoints with Bearer auth.
 	AuthToken string
+	// LocalSessionKey authenticates the local OS user's browser when there
+	// is no AuthToken (see localsession). Without either, no request has a
+	// principal: preferences and supervision answer 401.
+	LocalSessionKey []byte
 	// ProviderStatus optionally overrides live provider health checks (used in tests).
 	ProviderStatus func(context.Context) []ports.ProviderStatus
 	// Profiles is optional; nil leaves out the /api/profiles endpoints.
@@ -163,6 +169,7 @@ func New(host string, options Options) http.Handler {
 	if h.preferences != nil {
 		mux.HandleFunc("GET /api/preferences/model", h.getModelPreference)
 		mux.HandleFunc("PUT /api/preferences/model", h.setModelPreference)
+		mux.HandleFunc("DELETE /api/preferences/model", h.clearModelPreference)
 	}
 	if h.supervision != nil {
 		mux.HandleFunc("POST /api/runs/{id}/supervise", h.supervise)
@@ -176,6 +183,8 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("GET /api/chats/{id}/events", h.chatEvents)
 		mux.HandleFunc("POST /api/chats/{id}/messages", h.sendMessage)
 		mux.HandleFunc("POST /api/chats/{id}/cancel", h.cancelReply)
+		mux.HandleFunc("PUT /api/chats/{id}/run", h.linkChatRun)
+		mux.HandleFunc("DELETE /api/chats/{id}/run", h.linkChatRun)
 	}
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown API endpoint")
@@ -184,7 +193,10 @@ func New(host string, options Options) http.Handler {
 
 	// Browser-initiated mutations must come from the app's own origin; the
 	// principal is derived only after the token is checked.
-	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, withPrincipal(options.AuthToken, mux)))
+	if options.AuthToken == "" && len(options.LocalSessionKey) > 0 {
+		mux.HandleFunc("GET "+localsession.LoginPath, localLogin(options.LocalSessionKey, time.Now))
+	}
+	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, withPrincipal(options.AuthToken, options.LocalSessionKey, mux)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			http.Error(w, "unexpected host", http.StatusForbidden)

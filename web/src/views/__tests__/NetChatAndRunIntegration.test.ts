@@ -155,6 +155,31 @@ describe('NetChat (ChatsView & ChatView) integration', () => {
       updatedAt: '2026-12-24T08:10:01Z',
     })
 
+    vi.spyOn(api, 'runs').mockResolvedValue([
+      { id: 'run-1042', workflow: 'feature-implementation', state: 'running', created: '2026-12-24T08:00:00Z' },
+    ])
+    const linkSpy = vi.spyOn(api, 'linkChatRun').mockImplementation(async (id, runId) => ({
+      id,
+      provider: 'claude',
+      title: 'Discussing run-1042',
+      created: '2026-12-24T08:00:00Z',
+      updated: '2026-12-24T08:02:00Z',
+      runId,
+      pending: false,
+      messages: [
+        { role: 'user', content: 'Please check run-1042', state: 'succeeded', error: '', created: '2026-12-24T08:00:00Z' },
+      ],
+    }))
+    const unlinkSpy = vi.spyOn(api, 'unlinkChatRun').mockImplementation(async (id) => ({
+      id,
+      provider: 'claude',
+      title: 'Discussing run-1042',
+      created: '2026-12-24T08:00:00Z',
+      updated: '2026-12-24T08:03:00Z',
+      pending: false,
+      messages: [],
+    }))
+
     const wrapper = mount(ChatView, {
       props: { id: 'chat-1' },
       global: {
@@ -170,20 +195,14 @@ describe('NetChat (ChatsView & ChatView) integration', () => {
     expect(wrapper.find('[data-testid="chat-associated-run"]').exists()).toBe(false)
     expect(watchRunSpy).not.toHaveBeenCalled()
 
-    // Now backend associates explicit runId on the chat entity
-    chatHandlers.snapshot({
-      id: 'chat-1',
-      provider: 'claude',
-      title: 'Discussing run-1042',
-      created: '2026-12-24T08:00:00Z',
-      updated: '2026-12-24T08:02:00Z',
-      runId: 'run-1042',
-      pending: false,
-      messages: [
-        { role: 'user', content: 'Please check run-1042', state: 'succeeded', error: '', created: '2026-12-24T08:00:00Z' },
-      ],
-    })
+    // The user links the run explicitly; the server returns the linked chat.
+    expect(wrapper.find('[data-testid="chat-link-run"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="chat-link-run-select"]').setValue('run-1042')
+    await wrapper.get('[data-testid="chat-link-run"]').trigger('submit')
     await flushPromises()
+    expect(linkSpy).toHaveBeenCalledWith('chat-1', 'run-1042')
+    expect(wrapper.get('[data-testid="chat-link-status"]').text()).toContain('Linked run')
+    expect(wrapper.find('[data-testid="chat-link-run"]').exists()).toBe(false)
 
     expect(wrapper.find('[data-testid="chat-associated-run"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="chat-associated-run-model"]').text()).toContain('Claude Opus')
@@ -195,6 +214,14 @@ describe('NetChat (ChatsView & ChatView) integration', () => {
     expect(superviseSpy).toHaveBeenCalledWith('run-1042', undefined)
     expect(wrapper.get('[data-testid="supervision-status-label"]').text()).toBe('Supervision: Active')
     expect(wrapper.get('[data-testid="supervision-view-run"]').text()).toBe('View Run')
+
+    // Unlinking returns to the link form.
+    await wrapper.get('[data-testid="chat-unlink-run"]').trigger('click')
+    await flushPromises()
+    expect(unlinkSpy).toHaveBeenCalledWith('chat-1')
+    expect(wrapper.find('[data-testid="chat-associated-run"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="chat-link-run"]').exists()).toBe(true)
+    void chatHandlers
   })
 })
 

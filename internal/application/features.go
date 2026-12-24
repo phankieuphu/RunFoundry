@@ -29,7 +29,8 @@ func newModelFeatures(ctx context.Context, db *sql.DB, configDir string, live bo
 		return nil, err
 	}
 	catalog := services.NewModelCatalog(models, providerAvailability(live), 0)
-	supervision := services.NewSupervisionService(runs, repository.NewSupervisionRepository(db), nil, slog.Default())
+	supervision := services.NewSupervisionService(runs, repository.NewSupervisionRepository(db),
+		services.AuthenticatedRunManagers, slog.Default())
 	if err := supervision.Recover(ctx); err != nil {
 		supervision.Close()
 		return nil, err

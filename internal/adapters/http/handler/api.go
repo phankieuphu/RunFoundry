@@ -22,6 +22,9 @@ type infoResponse struct {
 	FullAccess bool `json:"fullAccess"`
 	// Providers a chat can use; empty when chats are not served.
 	Providers []string `json:"providers"`
+	// SignedIn is true when the request has a principal (the local session
+	// cookie or the auth token), which preferences and supervision need.
+	SignedIn bool `json:"signedIn"`
 }
 
 type stepJSON struct {
@@ -204,7 +207,7 @@ type startResponse struct {
 }
 
 func (h *handler) info(w http.ResponseWriter, r *http.Request) {
-	info := infoResponse{Live: h.live, FullAccess: h.fullAccess, Providers: []string{}}
+	info := infoResponse{Live: h.live, FullAccess: h.fullAccess, Providers: []string{}, SignedIn: principalOf(r) != ""}
 	if h.chats != nil {
 		info.Providers = h.chats.Providers()
 	}

@@ -21,6 +21,10 @@ type Chat struct {
 	Created  time.Time
 	Updated  time.Time
 	Messages []Message
+	// RunID links the chat to a workflow run (empty when none), so the chat
+	// can show the run and supervise it. It is set explicitly, never
+	// guessed from the conversation.
+	RunID string
 }
 
 // Message is one turn. User messages are always Succeeded. An assistant

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import type { Supervision } from '@/api/client'
+import { SIGN_IN_HINT, type Supervision } from '@/api/client'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = withDefaults(
@@ -81,7 +81,7 @@ const isIneligible = computed(
 const isHidden = computed(() => props.hideWhenIneligible && isIneligible.value && !state.value.error)
 
 const ineligibleExplanation = computed(() => {
-  if (state.value.unauthorized) return 'Authentication or run management permission is required.'
+  if (state.value.unauthorized) return SIGN_IN_HINT
   if (state.value.reason) return formatSupervisionReason(state.value.reason)
   return 'This run is not eligible for supervision.'
 })

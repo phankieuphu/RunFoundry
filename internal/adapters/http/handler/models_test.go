@@ -33,6 +33,13 @@ func (p *preferenceStore) SetModelPreference(_ context.Context, principal, model
 	return pref, nil
 }
 
+func (p *preferenceStore) ClearModelPreference(_ context.Context, principal string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.saved, principal)
+	return nil
+}
+
 // modelStartRecorder records the run input of StartWith.
 type modelStartRecorder struct {
 	ports.RunService
@@ -61,8 +68,9 @@ func modelHandler(runs ports.RunService, token string) (http.Handler, *preferenc
 		return map[string]bool{"claude": true}, map[string]string{"codex": "Codex is signed out."}
 	}, time.Hour)
 	store := &preferenceStore{saved: make(map[string]entity.ModelPreference)}
-	return New("127.0.0.1:7340", Options{Runs: runs, Workflows: modelWorkflow{}, Models: catalog,
-		Preferences: services.NewModelPreferenceService(catalog, store), AuthToken: token, Live: true, FullAccess: true}), store
+	return signedIn(New("127.0.0.1:7340", Options{Runs: runs, Workflows: modelWorkflow{}, Models: catalog,
+		Preferences: services.NewModelPreferenceService(catalog, store), AuthToken: token, LocalSessionKey: testSessionKey,
+		Live: true, FullAccess: true})), store
 }
 
 func TestListModelsHidesProviderModel(t *testing.T) {
@@ -115,6 +123,20 @@ func TestModelPreferenceEndpoints(t *testing.T) {
 	// A failed update keeps the previous preference.
 	if store.saved[entity.LocalPrincipal].ModelID != "claude:opus" {
 		t.Fatalf("saved = %+v", store.saved)
+	}
+
+	// "Use workflow defaults": a null modelId or DELETE clears it.
+	recorder, _ = doJSON(t, h, http.MethodPut, "/api/preferences/model", `{"modelId":null}`)
+	if recorder.Code != http.StatusOK || strings.TrimSpace(recorder.Body.String()) != `{"modelId":null,"updatedAt":null}` {
+		t.Fatalf("put null: %d %s", recorder.Code, recorder.Body)
+	}
+	if _, ok := store.saved[entity.LocalPrincipal]; ok {
+		t.Fatalf("still saved: %+v", store.saved)
+	}
+	doJSON(t, h, http.MethodPut, "/api/preferences/model", `{"modelId":"claude:opus"}`)
+	recorder, _ = doJSON(t, h, http.MethodDelete, "/api/preferences/model", "")
+	if recorder.Code != http.StatusOK || len(store.saved) != 0 {
+		t.Fatalf("delete: %d %s %+v", recorder.Code, recorder.Body, store.saved)
 	}
 }
 

@@ -42,6 +42,38 @@ afterEach(() => {
 })
 
 describe('ModelSelector', () => {
+  it('offers "Use workflow defaults" and clears a saved, now unavailable model', async () => {
+    vi.spyOn(api, 'models').mockResolvedValue(sampleModels)
+    vi.spyOn(api, 'modelPreference').mockResolvedValueOnce({ modelId: 'codex:o3', updatedAt: '2026-12-24T08:00:00Z' })
+    const clear = vi.spyOn(api, 'clearModelPreference').mockResolvedValue({ modelId: null, updatedAt: null })
+
+    const wrapper = mount(ModelSelector, { attachTo: document.body })
+    await flushPromises()
+    const select = wrapper.get('[data-testid="model-selector-select"]')
+    expect(wrapper.find('[data-testid="model-selector-unavailable"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="model-selector-workflow-defaults"]').text()).toBe('Use workflow defaults')
+
+    await select.setValue('')
+    await flushPromises()
+
+    expect(clear).toHaveBeenCalledTimes(1)
+    expect((select.element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.find('[data-testid="model-selector-unavailable"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="model-selector-status"]').text()).toContain('Using workflow defaults.')
+    wrapper.unmount()
+  })
+
+  it('selects "Use workflow defaults" when no model is saved', async () => {
+    vi.spyOn(api, 'models').mockResolvedValue(sampleModels)
+    vi.spyOn(api, 'modelPreference').mockResolvedValueOnce({ modelId: null, updatedAt: null })
+    const wrapper = mount(ModelSelector, { attachTo: document.body })
+    await flushPromises()
+    const select = wrapper.get('[data-testid="model-selector-select"]')
+    expect((select.element as HTMLSelectElement).value).toBe('')
+    expect(select.text()).not.toContain('· Default')
+    wrapper.unmount()
+  })
+
   it('shows loading state, renders provider and model names, and restores saved preference', async () => {
     let resolveModels!: (value: AIModel[]) => void
     vi.spyOn(api, 'models').mockImplementation(
@@ -188,7 +220,7 @@ describe('ModelSelector', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="model-selector-unauthorized"]').attributes('role')).toBe('alert')
-    expect(wrapper.get('[data-testid="model-selector-unauthorized"]').text()).toContain('Authentication is required')
+    expect(wrapper.get('[data-testid="model-selector-unauthorized"]').text()).toContain('runfoundry open')
     expect(wrapper.get('[data-testid="model-selector-overrides"]').text()).toContain('plan (claude-sonnet-4)')
   })
 })
