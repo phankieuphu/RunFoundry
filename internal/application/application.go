@@ -22,6 +22,7 @@ import (
 	"runfoundry/internal/adapters/http/handler"
 	"runfoundry/internal/adapters/jira"
 	"runfoundry/internal/adapters/library"
+	"runfoundry/internal/adapters/localsession"
 	"runfoundry/internal/adapters/profiles"
 	"runfoundry/internal/adapters/repository"
 	"runfoundry/internal/adapters/shell"
@@ -84,7 +85,7 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	profileService := services.NewProfileService(profileStore, aiprovider.IDs)
 
 	// database
-	database, err := database_provider.NewPostgresClient(ctx, databaseURL(cfg.Database), databaseSchema(cfg.Live))
+	database, err := database_provider.NewPostgresClient(ctx, cfg.EffectiveDatabase(), databaseSchema(cfg.Live))
 	if err != nil {
 		return err
 	}
@@ -177,13 +178,25 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, authToken); err != nil {
 		return err
 	}
+	// Without a token, the local OS user's browser signs in with a key only
+	// they can read (runfoundry open prints the link).
+	var sessionKey []byte
+	if authToken == "" {
+		keyPath, err := localsession.KeyPath()
+		if err != nil {
+			return err
+		}
+		if sessionKey, err = localsession.LoadOrCreateKey(keyPath); err != nil {
+			return fmt.Errorf("local session key: %w", err)
+		}
+	}
 	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" {
 		slog.Warn("RunFoundry is binding to a non-loopback address without an auth token; set -auth-token or RUNFOUNDRY_AUTH_TOKEN", "bind", cfg.Bind)
 	}
 
 	// HTTP server
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
-		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
+		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, LocalSessionKey: sessionKey, UI: web.Dist(),
 		Profiles: profileService,
 		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision,
 		FullAccess: cfg.Live && cfg.FullAccess,
@@ -258,22 +271,6 @@ func resolveCompatDir(preferred, legacy string) string {
 		return legacy
 	}
 	return preferred
-}
-
-// defaultDatabaseURL is used when neither -db nor RUNFOUNDRY_DATABASE_URL / DATABASE_URL is set.
-const defaultDatabaseURL = "postgres://localhost:5432/runfoundry?sslmode=disable"
-
-func databaseURL(flag string) string {
-	if flag != "" {
-		return flag
-	}
-	if env := os.Getenv("RUNFOUNDRY_DATABASE_URL"); env != "" {
-		return env
-	}
-	if env := os.Getenv("DATABASE_URL"); env != "" {
-		return env
-	}
-	return defaultDatabaseURL
 }
 
 // databaseSchema keeps demo and live history apart in the same database.

@@ -154,10 +154,22 @@ func (s *ModelPreferenceService) Set(ctx context.Context, principal, modelID str
 	return s.preferences.SetModelPreference(ctx, principal, modelID)
 }
 
+// Clear implements ports.ModelPreferenceService.
+func (s *ModelPreferenceService) Clear(ctx context.Context, principal string) error {
+	if err := checkPrincipal(principal); err != nil {
+		return err
+	}
+	return s.preferences.ClearModelPreference(ctx, principal)
+}
+
 // Resolve implements ports.ModelPreferenceService.
 func (s *ModelPreferenceService) Resolve(ctx context.Context, principal, explicitID string) (*entity.ModelSelection, error) {
 	id, explicit := explicitID, explicitID != ""
 	if !explicit {
+		if principal == "" {
+			// Nobody signed in: there is no saved model to use.
+			return nil, nil
+		}
 		preference, err := s.Get(ctx, principal)
 		if err != nil {
 			return nil, err
@@ -170,7 +182,7 @@ func (s *ModelPreferenceService) Resolve(ctx context.Context, principal, explici
 	model, err := s.usable(ctx, id)
 	if err != nil {
 		if !explicit {
-			return nil, fmt.Errorf("your saved model %q cannot be used (%w); choose another model", id, err)
+			return nil, fmt.Errorf("your saved model %q cannot be used (%w); choose another model or \"Use workflow defaults\"", id, err)
 		}
 		return nil, err
 	}

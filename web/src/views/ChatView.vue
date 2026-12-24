@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
-import { api, errorMessage, type Chat, type Run } from '@/api/client'
+import { api, errorMessage, type Chat, type Run, type RunSummary } from '@/api/client'
 import ChatComposer from '@/components/ChatComposer.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
@@ -38,6 +38,56 @@ let stopWatchingRun: (() => void) | undefined
 let runAbortController: AbortController | null = null
 let chatSeq = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+// Linking a run to the chat: explicit, chosen from the recent runs.
+const linkableRuns = ref<RunSummary[]>([])
+const linkRunId = ref('')
+const linking = ref(false)
+const linkError = ref('')
+const linkStatus = ref('')
+const linkSelect = useTemplateRef<HTMLSelectElement>('linkSelect')
+
+async function loadLinkableRuns() {
+  try {
+    linkableRuns.value = (await api.runs()).slice(0, 50)
+  } catch (e) {
+    linkError.value = `Could not load runs: ${errorMessage(e)}`
+  }
+}
+
+async function linkRun() {
+  if (!linkRunId.value || linking.value) return
+  linking.value = true
+  linkError.value = ''
+  linkStatus.value = ''
+  try {
+    await show(await api.linkChatRun(props.id, linkRunId.value))
+    linkStatus.value = `Linked run ${shortId(linkRunId.value)}.`
+    linkRunId.value = ''
+  } catch (e) {
+    linkError.value = errorMessage(e)
+  } finally {
+    linking.value = false
+  }
+}
+
+async function unlinkRun() {
+  if (linking.value) return
+  linking.value = true
+  linkError.value = ''
+  linkStatus.value = ''
+  try {
+    await show(await api.unlinkChatRun(props.id))
+    linkStatus.value = 'Run unlinked.'
+    await loadLinkableRuns()
+    await nextTick()
+    linkSelect.value?.focus()
+  } catch (e) {
+    linkError.value = errorMessage(e)
+  } finally {
+    linking.value = false
+  }
+}
 
 /** Only expose run actions when the chat entity has an explicit associated runId. */
 const associatedRunId = computed(() => {
@@ -228,6 +278,7 @@ watch(
       stopRunWatch()
       associatedRun.value = null
       associatedRunError.value = ''
+      void loadLinkableRuns()
       return
     }
     watchAssociatedRun(runId)
@@ -294,6 +345,15 @@ onBeforeUnmount(() => {
         </p>
 
         <div class="associated-run-actions">
+          <button
+            type="button"
+            class="link-run-btn"
+            :disabled="linking"
+            data-testid="chat-unlink-run"
+            @click="unlinkRun"
+          >
+            Unlink run
+          </button>
           <SuperviseRunButton
             :run-id="associatedRunId"
             :supervision="associatedRun?.supervision"
@@ -307,6 +367,34 @@ onBeforeUnmount(() => {
           :show-view-run="true"
         />
       </section>
+
+      <form
+        v-else-if="chat"
+        class="link-run-form"
+        aria-label="Link a run"
+        data-testid="chat-link-run"
+        @submit.prevent="linkRun"
+      >
+        <label for="chat-link-run-select" class="link-run-label">Link a run to supervise it here</label>
+        <select
+          id="chat-link-run-select"
+          ref="linkSelect"
+          v-model="linkRunId"
+          class="link-run-select"
+          :disabled="linking || !linkableRuns.length"
+          data-testid="chat-link-run-select"
+        >
+          <option value="">{{ linkableRuns.length ? 'Choose a run…' : 'No runs yet' }}</option>
+          <option v-for="run in linkableRuns" :key="run.id" :value="run.id">
+            {{ run.title || run.workflow }} · {{ run.state }} · #{{ shortId(run.id) }}
+          </option>
+        </select>
+        <button type="submit" class="link-run-btn" :disabled="linking || !linkRunId" data-testid="chat-link-run-submit">
+          {{ linking ? 'Linking…' : 'Link run' }}
+        </button>
+      </form>
+      <p class="visually-hidden" aria-live="polite" data-testid="chat-link-status">{{ linkStatus }}</p>
+      <p v-if="linkError" role="alert" class="associated-run-error" data-testid="chat-link-error">{{ linkError }}</p>
 
       <p v-if="!chat && loadError" role="alert" class="notice error" data-testid="chat-load-error">Could not load chat: {{ loadError }}</p>
       <p v-else-if="!chat" aria-busy="true" class="notice muted" data-testid="chat-loading">Loading…</p>
@@ -482,6 +570,29 @@ onBeforeUnmount(() => {
   font-size: 0.8rem;
   color: var(--app-danger);
 }
+.link-run-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.link-run-label {
+  font-size: 0.85rem;
+}
+
+.link-run-select {
+  min-width: 14rem;
+  max-width: 100%;
+}
+
+.link-run-btn:focus-visible,
+.link-run-select:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
 .associated-run-actions {
   display: flex;
   flex-wrap: wrap;

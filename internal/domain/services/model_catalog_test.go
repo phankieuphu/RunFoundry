@@ -34,6 +34,13 @@ func (m *memoryPreferences) SetModelPreference(_ context.Context, principal, mod
 	return p, nil
 }
 
+func (m *memoryPreferences) ClearModelPreference(_ context.Context, principal string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.saved, principal)
+	return nil
+}
+
 var testModels = []entity.AIModel{
 	{ID: "claude:opus", Name: "Claude Opus", Provider: "claude", ProviderModel: "opus", IsDefault: true, Capabilities: []string{"run"}},
 	{ID: "claude:sonnet", Name: "Claude Sonnet", Provider: "claude", ProviderModel: "sonnet", Capabilities: []string{"run"}},
@@ -242,5 +249,45 @@ func TestStartWithSelectedModelReachesProvider(t *testing.T) {
 	defer claude.mu.Unlock()
 	if len(claude.models) != 1 || claude.models[0] != "opus" {
 		t.Fatalf("claude ran with %v", claude.models)
+	}
+}
+
+// A saved model that became unavailable, or that a workflow cannot use,
+// can be cleared so new runs use the workflow's own defaults again.
+func TestClearModelPreferenceRestoresWorkflowDefaults(t *testing.T) {
+	service, catalog, availability := newPreferenceService(map[string]bool{"claude": true})
+	ctx := context.Background()
+	if _, err := service.Set(ctx, "alice", "claude:opus"); err != nil {
+		t.Fatal(err)
+	}
+	availability.mu.Lock()
+	availability.up = map[string]bool{}
+	availability.mu.Unlock()
+	catalog.Refresh()
+	if _, err := service.Resolve(ctx, "alice", ""); !errors.Is(err, entity.ErrModelUnavailable) {
+		t.Fatalf("unavailable preference = %v", err)
+	}
+	if err := service.Clear(ctx, ""); !errors.Is(err, entity.ErrUnauthenticated) {
+		t.Fatalf("Clear without principal = %v", err)
+	}
+	if err := service.Clear(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Clear(ctx, "alice"); err != nil {
+		t.Fatalf("clearing twice = %v", err)
+	}
+	if selection, err := service.Resolve(ctx, "alice", ""); err != nil || selection != nil {
+		t.Fatalf("after clear: %+v %v", selection, err)
+	}
+	if preference, err := service.Get(ctx, "alice"); err != nil || preference.ModelID != "" {
+		t.Fatalf("after clear: %+v %v", preference, err)
+	}
+
+	// With no preference, a workflow whose steps all set their own model
+	// runs unchanged.
+	def := entity.Definition{ID: "w", Steps: []entity.Step{{ID: "plan", Provider: "claude", Model: "claude-haiku-x"}}}
+	effective, err := applyModel(&def, nil)
+	if err != nil || effective["plan"] != "claude:claude-haiku-x" || def.Steps[0].Model != "claude-haiku-x" {
+		t.Fatalf("defaults: %v %v %+v", effective, err, def.Steps)
 	}
 }

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +22,7 @@ const (
 	CommandRestart        = "restart"
 	CommandStatus         = "status"
 	CommandLogs           = "logs"
+	CommandOpen           = "open"            // print a sign-in link for this OS user's browser
 	CommandProvider       = "provider"        // -provider: one stdin prompt, in the foreground
 	CommandCheckProviders = "check-providers" // -check-providers, in the foreground
 )
@@ -51,6 +54,9 @@ type Config struct {
 	// LogLines and Follow configure the logs command.
 	LogLines int  `json:"logLines"`
 	Follow   bool `json:"follow"`
+	// URL is the server address the open command signs in to; empty uses
+	// the running service's address.
+	URL string `json:"url"`
 
 	// Provider runs one stdin prompt with this provider instead of serving.
 	Provider       string        `json:"provider"`
@@ -109,12 +115,46 @@ type ServiceSettings struct {
 	WorkflowsDir string        `json:"workflowsDir"`
 	MaxParallel  int           `json:"maxParallel"`
 	Timeout      time.Duration `json:"timeout"`
+	// AuthRequired records that the service required a bearer token. The
+	// token itself is never stored; a later start must supply it again or
+	// opt out explicitly with -auth-token "".
+	AuthRequired bool `json:"authRequired,omitempty"`
+	// DatabaseFingerprint identifies the database the service used without
+	// storing its URL (which may hold a password), so a restart without
+	// -db cannot silently switch to another database.
+	DatabaseFingerprint string `json:"databaseFingerprint,omitempty"`
 }
 
 // Settings returns the persistable part of cfg.
 func (c Config) Settings() ServiceSettings {
 	return ServiceSettings{Live: c.Live, FullAccess: c.FullAccess, Bind: c.Bind, Port: c.Port,
-		WorkflowsDir: c.WorkflowsDir, MaxParallel: c.MaxParallel, Timeout: c.Timeout}
+		WorkflowsDir: c.WorkflowsDir, MaxParallel: c.MaxParallel, Timeout: c.Timeout,
+		AuthRequired: c.EffectiveAuthToken() != "", DatabaseFingerprint: DatabaseFingerprint(c.EffectiveDatabase())}
+}
+
+// DefaultDatabaseURL is used when neither -db nor RUNFOUNDRY_DATABASE_URL /
+// DATABASE_URL is set.
+const DefaultDatabaseURL = "postgres://localhost:5432/runfoundry?sslmode=disable"
+
+// EffectiveDatabase is -db, else $RUNFOUNDRY_DATABASE_URL, else
+// $DATABASE_URL, else DefaultDatabaseURL.
+func (c Config) EffectiveDatabase() string {
+	if c.Database != "" {
+		return c.Database
+	}
+	if env := os.Getenv("RUNFOUNDRY_DATABASE_URL"); env != "" {
+		return env
+	}
+	if env := os.Getenv("DATABASE_URL"); env != "" {
+		return env
+	}
+	return DefaultDatabaseURL
+}
+
+// DatabaseFingerprint is a short one-way digest of a database URL.
+func DatabaseFingerprint(url string) string {
+	sum := sha256.Sum256([]byte("runfoundry-database:" + url))
+	return hex.EncodeToString(sum[:8])
 }
 
 const usageText = `Usage:
@@ -125,6 +165,8 @@ const usageText = `Usage:
   runfoundry status                 report whether the service runs, its URL and access mode
   runfoundry logs [-n 100] [--follow]
                                     print the service's recent (redacted) log; --follow streams it
+  runfoundry open [-url URL]        print a sign-in link for this OS user's browser (valid 10 minutes);
+                                    model preferences and Supervise Run need it
   runfoundry -provider codex < prompt.txt
                                     run one prompt with a provider CLI, in the foreground
   runfoundry -check-providers       report installed provider CLIs and their sign-in status
@@ -147,7 +189,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
 		switch command {
-		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs:
+		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs, CommandOpen:
 			cfg.Command = command
 		case "help":
 			fmt.Fprint(output, usageText)
@@ -196,6 +238,8 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		}
 	case CommandStop:
 		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a graceful shutdown")
+	case CommandOpen:
+		flags.StringVar(&cfg.URL, "url", "", "address of the RunFoundry web app (defaults to the running service's)")
 	case CommandLogs:
 		flags.IntVar(&cfg.LogLines, "n", DefaultLogLines, "number of recent lines to print")
 		flags.BoolVar(&cfg.Follow, "follow", false, "keep printing new lines until interrupted")
@@ -245,7 +289,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		return cfg, nil
 	}
 
-	for _, name := range []string{"bind", "port", "workflows", "max-parallel", "timeout", "live", "full-access"} {
+	for _, name := range []string{"bind", "port", "workflows", "max-parallel", "timeout", "live", "full-access", "auth-token", "db"} {
 		if set[name] {
 			cfg.sources[name] = "flag"
 		}
@@ -332,8 +376,23 @@ func (c *Config) ApplySettings(previous *ServiceSettings) error {
 	if unset("timeout") && previous.Timeout > 0 {
 		c.Timeout = previous.Timeout
 	}
+	// Credentials are never saved, so a restart cannot reuse them; refuse
+	// to quietly drop the token or switch databases instead.
+	if previous.AuthRequired && c.EffectiveAuthToken() == "" && unset("auth-token") {
+		return fmt.Errorf("the previous service required an auth token; supply it again with -auth-token or %s "+
+			"(or pass -auth-token \"\" to deliberately start without one)", EnvAuthToken)
+	}
+	if previous.DatabaseFingerprint != "" && unset("db") && DatabaseFingerprint(c.EffectiveDatabase()) != previous.DatabaseFingerprint {
+		return errors.New("the previous service used a different database than the one this command would use; " +
+			"pass -db (or set RUNFOUNDRY_DATABASE_URL) to choose the database explicitly")
+	}
 	return c.reconcileAccess()
 }
+
+// HasExplicitAccess reports whether both live mode and full access were
+// given on the command line or in the environment, so the access mode does
+// not depend on saved settings.
+func (c Config) HasExplicitAccess() bool { return c.Explicit("live") && c.Explicit("full-access") }
 
 // Explicit reports whether setting (a flag name such as "full-access") was
 // given on the command line or in the environment.

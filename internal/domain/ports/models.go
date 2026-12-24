@@ -23,6 +23,9 @@ type PreferenceRepository interface {
 	ModelPreference(ctx context.Context, principal string) (entity.ModelPreference, bool, error)
 	// SetModelPreference atomically stores the principal's model preference.
 	SetModelPreference(ctx context.Context, principal, modelID string) (entity.ModelPreference, error)
+	// ClearModelPreference removes the principal's model preference; it is
+	// not an error when there is none.
+	ClearModelPreference(ctx context.Context, principal string) error
 }
 
 // ModelPreferenceService manages the model a principal uses for new runs.
@@ -30,9 +33,13 @@ type ModelPreferenceService interface {
 	Get(ctx context.Context, principal string) (entity.ModelPreference, error)
 	// Set validates modelID against the catalog and saves it.
 	Set(ctx context.Context, principal, modelID string) (entity.ModelPreference, error)
+	// Clear removes the saved model, so new runs use each workflow step's
+	// own or its provider's default model again.
+	Clear(ctx context.Context, principal string) error
 	// Resolve returns the model a new run uses: explicitID when set (it
 	// must be valid and available), else the saved preference, else nil
-	// for each step's own or its provider's default model. A saved model
+	// for each step's own or its provider's default model (always nil
+	// without a principal and explicitID). A saved model
 	// that became unavailable is an error, never silently replaced.
 	Resolve(ctx context.Context, principal, explicitID string) (*entity.ModelSelection, error)
 }

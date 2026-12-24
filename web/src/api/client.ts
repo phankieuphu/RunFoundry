@@ -1,6 +1,6 @@
 // Typed client for the Go JSON API under /api.
 
-import { getModelPreference, getModels, setModelPreference } from './models'
+import { clearModelPreference, getModelPreference, getModels, setModelPreference } from './models'
 import { getSupervision, retrySupervision, superviseRun, type Supervision } from './supervision'
 
 export type { AIModel, ModelPreference, ModelsResponse } from './models'
@@ -12,13 +12,22 @@ export interface RuntimeInfo {
   live: boolean
   fullAccess: boolean
   providers: string[]
+  /** True when this browser is signed in (runfoundry open), as preferences and supervision need. */
+  signedIn?: boolean
 }
+
+/** What to tell a user whose request needs a signed-in browser. */
+export const SIGN_IN_HINT =
+  'Sign in to save model preferences and supervise runs: run `runfoundry open` in a terminal and open the link it prints.'
+
 
 export interface Info {
   live: boolean
   fullAccess?: boolean
   /** Providers a chat can use. */
   providers: string[]
+  /** True when this browser is signed in (runfoundry open). */
+  signedIn?: boolean
 }
 
 export interface APIError {
@@ -623,6 +632,7 @@ export const api = {
   models: (signal?: AbortSignal) => getModels(signal),
   modelPreference: (signal?: AbortSignal) => getModelPreference(signal),
   setModelPreference: (modelId: string, signal?: AbortSignal) => setModelPreference(modelId, signal),
+  clearModelPreference: (signal?: AbortSignal) => clearModelPreference(signal),
   providers: () => request<ProviderStatus[]>('GET', '/providers'),
   detectAgentSetup: () => request<AgentSetupDetect>('GET', '/agent-setup/detect'),
   integrations: () => request<IntegrationStatus[]>('GET', '/integrations'),
@@ -780,6 +790,10 @@ export const api = {
   sendMessage: (id: string, content: string) =>
     request<void>('POST', `/chats/${encodeURIComponent(id)}/messages`, { content }),
   cancelReply: (id: string) => request<void>('POST', `/chats/${encodeURIComponent(id)}/cancel`),
+  /** Links the chat to an existing run, so the chat can show and supervise it. */
+  linkChatRun: (id: string, runId: string) =>
+    apiRequest<Chat>('PUT', `/chats/${encodeURIComponent(id)}/run`, { runId }),
+  unlinkChatRun: (id: string) => apiRequest<Chat>('DELETE', `/chats/${encodeURIComponent(id)}/run`),
 }
 
 export interface RunJira {

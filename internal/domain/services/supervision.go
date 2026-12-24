@@ -6,16 +6,31 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
+	"time"
 
 	"runfoundry/internal/domain/entity"
 	"runfoundry/internal/domain/ports"
 )
 
-// RunAuthorizer decides whether principal may manage run. The default lets
-// every authenticated principal manage every run: a RunFoundry installation
-// has one user (or one shared token), so runs have no owner yet.
+// RunAuthorizer decides whether principal may manage (supervise) run.
 type RunAuthorizer func(principal string, run entity.Run) error
+
+// AuthenticatedRunManagers is the run management policy of a RunFoundry
+// installation: it has one user (the local session) or one bearer token,
+// and runs have no owner, so exactly the authenticated principals may
+// manage runs. Anonymous callers are refused with ErrUnauthenticated;
+// principals of any other kind with ErrForbidden.
+func AuthenticatedRunManagers(principal string, _ entity.Run) error {
+	if err := checkPrincipal(principal); err != nil {
+		return err
+	}
+	if principal == entity.LocalPrincipal || strings.HasPrefix(principal, "token:") {
+		return nil
+	}
+	return fmt.Errorf("%w: %s may not manage runs", entity.ErrForbidden, principal)
+}
 
 // SupervisionService turns the supervisor on for existing runs. A run has
 // at most one session (enforced by the repository); its status follows the
@@ -28,9 +43,18 @@ type SupervisionService struct {
 	authorize RunAuthorizer
 
 	// locks serializes activation and retry per run in this process; the
-	// repository's uniqueness covers other processes.
+	// repository's uniqueness covers other processes. Entries are removed
+	// once nobody holds or waits for them.
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*runLock
+	// inflight holds the runs whose session this process is starting now;
+	// begun the sessions this process created or retried. A session still
+	// starting that is not in flight here was abandoned (its request was
+	// canceled or a database write failed) when this process began it, or
+	// after startingGrace when another process did.
+	inflight map[string]bool
+	begun    map[string]bool
+	now      func() time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -39,18 +63,28 @@ type SupervisionService struct {
 
 var _ ports.SupervisionService = (*SupervisionService)(nil)
 
-// NewSupervisionService returns the service. A nil authorize allows every
-// authenticated principal; a nil logger uses slog.Default().
+// NewSupervisionService returns the service. A nil authorize applies
+// AuthenticatedRunManagers; a nil logger uses slog.Default().
 func NewSupervisionService(runs ports.RunService, repo ports.SupervisionRepository, authorize RunAuthorizer, logger *slog.Logger) *SupervisionService {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if authorize == nil {
-		authorize = func(string, entity.Run) error { return nil }
+		authorize = AuthenticatedRunManagers
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &SupervisionService{runs: runs, repo: repo, log: logger, authorize: authorize,
-		locks: make(map[string]*sync.Mutex), ctx: ctx, cancel: cancel}
+		locks: make(map[string]*runLock), inflight: make(map[string]bool), begun: make(map[string]bool),
+		now: time.Now, ctx: ctx, cancel: cancel}
+}
+
+// startingGrace is how long a session another process is starting may stay
+// starting before it counts as abandoned.
+const startingGrace = 2 * time.Minute
+
+type runLock struct {
+	sync.Mutex
+	refs int
 }
 
 // Close stops following runs.
@@ -63,12 +97,45 @@ func (s *SupervisionService) lock(runID string) func() {
 	s.mu.Lock()
 	l, ok := s.locks[runID]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &runLock{}
 		s.locks[runID] = l
 	}
+	l.refs++
 	s.mu.Unlock()
 	l.Lock()
-	return l.Unlock
+	return func() {
+		l.Unlock()
+		s.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.locks, runID)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// beginStart marks the run's session as being started by this process
+// until the returned function is called.
+func (s *SupervisionService) beginStart(runID, sessionID string) func() {
+	s.mu.Lock()
+	s.inflight[runID] = true
+	s.begun[sessionID] = true
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.inflight, runID)
+		s.mu.Unlock()
+	}
+}
+
+// abandoned reports whether a session still starting is no longer being
+// started by anyone.
+func (s *SupervisionService) abandoned(supervision entity.Supervision) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight[supervision.RunID] {
+		return false
+	}
+	return s.begun[supervision.SessionID] || s.now().Sub(supervision.UpdatedAt) > startingGrace
 }
 
 // load returns the run after checking the principal may manage it.
@@ -76,9 +143,18 @@ func (s *SupervisionService) load(principal, runID string) (entity.Run, error) {
 	if err := checkPrincipal(principal); err != nil {
 		return entity.Run{}, err
 	}
+	return s.read(principal, runID)
+}
+
+// read returns the run for viewing: anyone who can see the run can see its
+// supervision status, but a principal is still checked by the policy.
+func (s *SupervisionService) read(principal, runID string) (entity.Run, error) {
 	run, err := s.runs.Get(runID)
 	if err != nil {
 		return entity.Run{}, err
+	}
+	if principal == "" {
+		return run, nil
 	}
 	if err := s.authorize(principal, run); err != nil {
 		return entity.Run{}, err
@@ -86,9 +162,11 @@ func (s *SupervisionService) load(principal, runID string) (entity.Run, error) {
 	return run, nil
 }
 
-// Status implements ports.SupervisionService.
+// Status implements ports.SupervisionService. It does not need a
+// principal: runs are visible to everyone who can reach the app, and so is
+// their supervision status.
 func (s *SupervisionService) Status(ctx context.Context, principal, runID string) (entity.SupervisionView, error) {
-	run, err := s.load(principal, runID)
+	run, err := s.read(principal, runID)
 	if err != nil {
 		return entity.SupervisionView{}, err
 	}
@@ -152,6 +230,8 @@ func (s *SupervisionService) Activate(ctx context.Context, principal, runID stri
 	if err != nil {
 		return entity.SupervisionView{}, false, err
 	}
+	done := s.beginStart(runID, sessionID)
+	defer done()
 	supervision, created, err := s.repo.CreateIfAbsent(ctx, entity.Supervision{
 		RunID: runID, SessionID: sessionID, RequestedBy: principal, Status: entity.SupervisionStarting, Revision: 1,
 	})
@@ -195,6 +275,8 @@ func (s *SupervisionService) Retry(ctx context.Context, principal, runID string,
 			return entity.SupervisionView{}, err
 		}
 	}
+	done := s.beginStart(runID, supervision.SessionID)
+	defer done()
 	supervision, err = s.repo.Transition(ctx, runID, expectedRevision, entity.SupervisionStarting, "")
 	if err != nil {
 		return entity.SupervisionView{}, err
@@ -205,8 +287,12 @@ func (s *SupervisionService) Retry(ctx context.Context, principal, runID string,
 }
 
 // start notifies the execution engine about a starting session and records
-// the outcome. The caller holds the run's lock.
+// the outcome. The caller holds the run's lock and has marked the session
+// in flight. Once the session exists, the request's cancellation no longer
+// stops it: the session always leaves starting, and when a write fails it
+// is left for reconcile, which settles abandoned sessions.
 func (s *SupervisionService) start(ctx context.Context, supervision entity.Supervision, configured bool) (entity.Supervision, error) {
+	ctx = context.WithoutCancel(ctx)
 	defer s.runs.Notify(supervision.RunID)
 	if !configured {
 		if err := s.runs.EnableSupervision(supervision.RunID); err != nil {
@@ -225,6 +311,7 @@ func (s *SupervisionService) start(ctx context.Context, supervision entity.Super
 	}
 	started, err := s.repo.Transition(ctx, supervision.RunID, supervision.Revision, followStatus(run.State), "")
 	if err != nil {
+		s.log.Warn("could not record that supervision started; it will be reconciled", "run", supervision.RunID, "error", err)
 		return supervision, err
 	}
 	s.follow(started.RunID)
@@ -258,19 +345,35 @@ func followStatus(state entity.State) entity.SupervisionStatus {
 }
 
 // reconcile moves an open session to the status its run's state implies.
-// A session still starting is left to Activate or Recover.
+// A session still starting is left alone while it is being started; once
+// abandoned it follows the run when the supervisor did turn on, and fails
+// with INTERRUPTED (which Retry accepts) when it did not.
 func (s *SupervisionService) reconcile(ctx context.Context, run entity.Run, supervision entity.Supervision) (entity.Supervision, error) {
 	for try := 0; try < 3; try++ {
-		if supervision.Status == entity.SupervisionStarting || !supervision.Status.Open() {
+		if !supervision.Status.Open() {
 			return supervision, nil
 		}
 		want := followStatus(run.State)
+		code := ""
+		if supervision.Status == entity.SupervisionStarting {
+			if !s.abandoned(supervision) {
+				return supervision, nil
+			}
+			if run.EffectiveSupervisor() == nil {
+				want, code = entity.SupervisionFailed, entity.ErrorCodeInterrupted
+			}
+			s.log.Warn("settling abandoned supervision activation", "run", run.ID, "session", supervision.SessionID, "status", want)
+		}
 		if want == supervision.Status {
 			return supervision, nil
 		}
-		updated, err := s.repo.Transition(ctx, run.ID, supervision.Revision, want, "")
+		updated, err := s.repo.Transition(ctx, run.ID, supervision.Revision, want, code)
 		if err == nil {
 			s.runs.Notify(run.ID)
+			// A recovered activation was never followed: follow it now.
+			if supervision.Status == entity.SupervisionStarting && updated.Status.Open() && run.State == entity.Running {
+				s.follow(run.ID)
+			}
 			return updated, nil
 		}
 		if !errors.Is(err, entity.ErrStaleRevision) {

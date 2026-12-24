@@ -236,3 +236,55 @@ func TestWorkflowDraftFollowUpAppearsInSameHistoryEntry(t *testing.T) {
 		t.Fatalf("chat = %+v, err = %v", chat, err)
 	}
 }
+
+// A chat links to a run explicitly; a reply in progress keeps the link.
+func TestChatLinkRun(t *testing.T) {
+	release := make(chan struct{})
+	runner := NewRunner(map[string]ports.Provider{
+		"slow": providerFunc(func(ctx context.Context, _ string) (string, error) {
+			select {
+			case <-release:
+				return "answer", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}),
+	})
+	service, err := NewChatService(runner, &memoryChats{chats: make(map[string]entity.Chat)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	if err := service.LinkRun("missing", "run-1"); !errors.Is(err, entity.ErrChatNotFound) {
+		t.Fatalf("missing chat = %v", err)
+	}
+	id, err := service.Create("slow", "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.LinkRun(id, "bad/id"); !errors.Is(err, entity.ErrInvalid) {
+		t.Fatalf("invalid run ID = %v", err)
+	}
+	// Linked while the reply is pending: saving the reply keeps the link.
+	if err := service.LinkRun(id, "run-1042"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	chat := waitChat(t, service, id)
+	if chat.RunID != "run-1042" || chat.Messages[1].Content != "answer" {
+		t.Fatalf("chat = %+v", chat)
+	}
+	if err := service.LinkRun(id, ""); err != nil {
+		t.Fatal(err)
+	}
+	if chat, _ := service.Get(id); chat.RunID != "" {
+		t.Fatalf("unlinked chat = %+v", chat)
+	}
+}

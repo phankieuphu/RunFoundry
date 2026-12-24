@@ -14,7 +14,11 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     // changeOrigin rewrites Host to the Go server's address, so its host check passes.
-    proxy: { '/api': { target: api, changeOrigin: true } },
+    proxy: {
+      '/api': { target: api, changeOrigin: true },
+      // Sign-in links (runfoundry open -url http://127.0.0.1:5173) set the session cookie.
+      '/auth': { target: api, changeOrigin: true },
+    },
   },
   build: {
     outDir: 'dist',

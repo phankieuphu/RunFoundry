@@ -23,6 +23,7 @@ const (
 	codeUnauthorized        = "UNAUTHORIZED"
 	codeForbidden           = "FORBIDDEN"
 	codeRunNotFound         = "RUN_NOT_FOUND"
+	codeChatNotFound        = "CHAT_NOT_FOUND"
 	codeRunNotEligible      = "RUN_NOT_ELIGIBLE"
 	codeStaleRevision       = "STALE_REVISION"
 	codeInvalidModel        = "INVALID_MODEL"
@@ -63,6 +64,9 @@ func apiError(w http.ResponseWriter, err error) {
 		status, code = http.StatusBadRequest, codeInvalidRequest
 	}
 	message := err.Error()
+	if code == codeUnauthorized {
+		message = "sign in first: run `runfoundry open` in a terminal and open the link it prints (or send the API's bearer token)"
+	}
 	if code == codeInternal {
 		log.Print(err)
 		message = "unexpected server error"

@@ -32,8 +32,14 @@ export function setModelPreference(modelId: string, signal?: AbortSignal): Promi
   return apiRequest<ModelPreference>('PUT', '/preferences/model', { modelId }, signal)
 }
 
+/** Clears the saved model: new runs use the workflow's own defaults again. */
+export function clearModelPreference(signal?: AbortSignal): Promise<ModelPreference> {
+  return apiRequest<ModelPreference>('DELETE', '/preferences/model', undefined, signal)
+}
+
 export const modelsApi = {
   getModels,
   getModelPreference,
   setModelPreference,
+  clearModelPreference,
 }

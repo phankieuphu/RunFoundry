@@ -83,6 +83,18 @@ func TestPreferenceRepositoryUpsert(t *testing.T) {
 	if rows != 2 {
 		t.Fatalf("rows = %d", rows)
 	}
+	if err := repo.ClearModelPreference(ctx, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ClearModelPreference(ctx, "nobody"); err != nil {
+		t.Fatalf("clear missing: %v", err)
+	}
+	if _, found, err := repo.ModelPreference(ctx, "alice"); err != nil || found {
+		t.Fatalf("after clear: %v %v", found, err)
+	}
+	if got, found, _ := repo.ModelPreference(ctx, "bob"); !found || got.ModelID != "codex:default" {
+		t.Fatalf("clear touched bob: %+v %v", got, found)
+	}
 }
 
 func TestSupervisionRepositoryConcurrentCreate(t *testing.T) {
@@ -201,5 +213,27 @@ func TestRunModelSnapshotRoundTrip(t *testing.T) {
 	got, err := runs.Get("r")
 	if err != nil || got.SelectedModelID != "claude:opus" || got.EffectiveModels["build"] != "codex:default" {
 		t.Fatalf("got %+v %v", got, err)
+	}
+}
+
+func TestChatRepositoryKeepsRunLink(t *testing.T) {
+	store := testStore(t)
+	repo := repository.NewChatRepository(store.DB)
+	now := time.Now().UTC()
+	chat := entity.Chat{ID: "c1", Provider: "claude", Title: "t", Created: now, Updated: now, RunID: "run-1042",
+		Messages: []entity.Message{{Role: entity.User, Content: "hi", State: entity.Succeeded, Created: now}}}
+	if err := repo.Save(chat); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Get("c1")
+	if err != nil || got.RunID != "run-1042" || len(got.Messages) != 1 {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	// Chats saved before the link existed read as unlinked.
+	if _, err := store.DB.Exec(`INSERT INTO chats (id, provider, title, created, updated, data) VALUES ('old', 'claude', 't', NOW(), NOW(), '{"Messages":[]}')`); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := repo.Get("old"); err != nil || old.RunID != "" {
+		t.Fatalf("old = %+v %v", old, err)
 	}
 }

@@ -3,7 +3,9 @@ package config
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -207,5 +209,49 @@ func TestCheckExposure(t *testing.T) {
 		if err := CheckExposure(ok.bind, ok.live, ok.full, ok.token); err != nil {
 			t.Errorf("%+v: %v", ok, err)
 		}
+	}
+}
+
+// Credentials are never saved, so a restart must not quietly drop the auth
+// token or switch databases.
+func TestApplySettingsKeepsCredentialRequirements(t *testing.T) {
+	clearServiceEnv(t)
+	t.Setenv(EnvAuthToken, "")
+	t.Setenv("RUNFOUNDRY_DATABASE_URL", "")
+	t.Setenv("DATABASE_URL", "")
+	started, _ := load(t, "start", "-auth-token", "s3cret", "-db", "postgres://u:pw@db1/rf")
+	previous := started.Settings()
+	if !previous.AuthRequired || previous.DatabaseFingerprint == "" {
+		t.Fatalf("settings = %+v", previous)
+	}
+	data := fmt.Sprintf("%+v", previous)
+	if strings.Contains(data, "s3cret") || strings.Contains(data, "pw@") || strings.Contains(data, "db1") {
+		t.Fatalf("settings hold a secret: %s", data)
+	}
+
+	cfg, _ := load(t, "restart")
+	if err := cfg.ApplySettings(&previous); err == nil || !strings.Contains(err.Error(), "auth token") {
+		t.Fatalf("restart without the token = %v", err)
+	}
+	cfg, _ = load(t, "restart", "-auth-token", "s3cret")
+	if err := cfg.ApplySettings(&previous); err == nil || !strings.Contains(err.Error(), "different database") {
+		t.Fatalf("restart on another database = %v", err)
+	}
+	cfg, _ = load(t, "restart", "-auth-token", "s3cret", "-db", "postgres://u:pw@db1/rf")
+	if err := cfg.ApplySettings(&previous); err != nil {
+		t.Fatalf("restart with the same credentials = %v", err)
+	}
+	t.Setenv(EnvAuthToken, "s3cret")
+	t.Setenv("RUNFOUNDRY_DATABASE_URL", "postgres://u:pw@db1/rf")
+	cfg, _ = load(t, "restart")
+	if err := cfg.ApplySettings(&previous); err != nil {
+		t.Fatalf("restart with credentials from the environment = %v", err)
+	}
+	t.Setenv(EnvAuthToken, "")
+	t.Setenv("RUNFOUNDRY_DATABASE_URL", "")
+	// Dropping the token or choosing another database must be explicit.
+	cfg, _ = load(t, "restart", "-auth-token", "", "-db", "postgres://localhost/other")
+	if err := cfg.ApplySettings(&previous); err != nil {
+		t.Fatalf("explicit opt-out = %v", err)
 	}
 }

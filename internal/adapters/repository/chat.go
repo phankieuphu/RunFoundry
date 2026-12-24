@@ -27,7 +27,7 @@ func (r *ChatRepository) Save(chat entity.Chat) error {
 			Error: message.Error, Created: message.Created,
 		}
 	}
-	data, err := json.Marshal(models.Chat{Messages: messages})
+	data, err := json.Marshal(models.Chat{Messages: messages, RunID: chat.RunID})
 	if err != nil {
 		return err
 	}
@@ -53,6 +53,7 @@ func (r *ChatRepository) Get(id string) (entity.Chat, error) {
 	if err := json.Unmarshal(data, &model); err != nil {
 		return entity.Chat{}, err
 	}
+	chat.RunID = model.RunID
 	for _, message := range model.Messages {
 		chat.Messages = append(chat.Messages, entity.Message{
 			Role: entity.Role(message.Role), Content: message.Content, State: entity.State(message.State),

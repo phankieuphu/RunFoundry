@@ -379,3 +379,120 @@ func TestSupervisionOfConfiguredRun(t *testing.T) {
 		t.Fatalf("Activate = %+v %v %v", view, created, err)
 	}
 }
+
+// flakyTransitions fails the next fail transitions, like a database write
+// that fails or a request canceled mid-activation.
+type flakyTransitions struct {
+	*memorySupervisions
+	mu   sync.Mutex
+	fail int
+}
+
+func (f *flakyTransitions) Transition(ctx context.Context, runID string, expected int64, status entity.SupervisionStatus, code string) (entity.Supervision, error) {
+	f.mu.Lock()
+	if f.fail > 0 {
+		f.fail--
+		f.mu.Unlock()
+		return entity.Supervision{}, errors.New("connection reset")
+	}
+	f.mu.Unlock()
+	return f.memorySupervisions.Transition(ctx, runID, expected, status, code)
+}
+
+// An activation whose final write failed does not stay starting: the next
+// request settles it without a restart, and Retry can start it again.
+func TestSuperviseAbandonedActivationRecoversWithoutRestart(t *testing.T) {
+	agent := &failUntil{fix: "never"}
+	runs := newRetryService(t, map[string]ports.Provider{"p": agent, "claude": &scriptedSupervisor{replies: []string{"{}"}}})
+	repo := &flakyTransitions{memorySupervisions: newMemorySupervisions()}
+	supervision := NewSupervisionService(runs, repo, nil, nil)
+	t.Cleanup(supervision.Close)
+	def := entity.Definition{Version: 1, ID: "w", Steps: []entity.Step{{ID: "a", Provider: "p", Prompt: "x"}}}
+	id, _ := runs.StartWith(def, entity.RunInput{Brief: "b", Unsupervised: true})
+	waitRun(t, runs, id, func(run entity.Run) bool { return run.State == entity.Failed })
+
+	// The engine adopts the supervisor, but recording that fails.
+	repo.mu.Lock()
+	repo.fail = 1
+	repo.mu.Unlock()
+	if _, _, err := supervision.Activate(context.Background(), entity.LocalPrincipal, id); err == nil {
+		t.Fatal("Activate succeeded although its writes failed")
+	}
+	stored, _, _ := repo.Get(context.Background(), id)
+	if stored.Status != entity.SupervisionStarting {
+		t.Fatalf("stored = %+v, want it left starting by the failed writes", stored)
+	}
+	// The next request settles it: the supervisor did turn on for the run,
+	// so the session follows the run instead of staying starting.
+	view, err := supervision.Status(context.Background(), entity.LocalPrincipal, id)
+	if err != nil || view.Status == entity.SupervisionStarting {
+		t.Fatalf("Status = %+v %v", view, err)
+	}
+}
+
+// A session left starting before the engine adopted it fails with
+// INTERRUPTED on the next request, and Retry then starts it.
+func TestSuperviseInterruptedActivationCanBeRetried(t *testing.T) {
+	agent := &failUntil{fix: "never"}
+	runs, supervision, repo := newSupervision(t, map[string]ports.Provider{"p": agent, "claude": &scriptedSupervisor{replies: []string{"{}"}}})
+	def := entity.Definition{Version: 1, ID: "w", Steps: []entity.Step{{ID: "a", Provider: "p", Prompt: "x"}}}
+	id, _ := runs.StartWith(def, entity.RunInput{Brief: "b", Unsupervised: true})
+	waitRun(t, runs, id, func(run entity.Run) bool { return run.State == entity.Failed })
+	created, _, _ := repo.CreateIfAbsent(context.Background(), entity.Supervision{RunID: id, SessionID: "s1", Status: entity.SupervisionStarting})
+
+	// Started by another process a moment ago: it may still be working.
+	view, created2, err := supervision.Activate(context.Background(), entity.LocalPrincipal, id)
+	if err != nil || created2 || view.Status != entity.SupervisionStarting {
+		t.Fatalf("fresh foreign activation = %+v %v %v", view, created2, err)
+	}
+	// After the grace period it counts as abandoned.
+	supervision.now = func() time.Time { return created.UpdatedAt.Add(startingGrace + time.Second) }
+	view, err = supervision.Status(context.Background(), entity.LocalPrincipal, id)
+	if err != nil || view.Status != entity.SupervisionFailed || view.ErrorCode != entity.ErrorCodeInterrupted {
+		t.Fatalf("abandoned = %+v %v", view, err)
+	}
+	retried, err := supervision.Retry(context.Background(), entity.LocalPrincipal, id, view.Revision)
+	if err != nil || retried.SessionID != "s1" || retried.Status == entity.SupervisionFailed || retried.Status == entity.SupervisionStarting {
+		t.Fatalf("Retry = %+v %v", retried, err)
+	}
+}
+
+func TestSupervisionLocksAreReleased(t *testing.T) {
+	_, supervision, _ := newSupervision(t, map[string]ports.Provider{"claude": &scriptedSupervisor{}})
+	for _, id := range []string{"a", "b", "c"} {
+		supervision.lock(id)()
+	}
+	supervision.mu.Lock()
+	defer supervision.mu.Unlock()
+	if len(supervision.locks) != 0 {
+		t.Fatalf("locks = %d, want 0", len(supervision.locks))
+	}
+}
+
+func TestSupervisionDefaultPolicyNeedsAuthenticatedPrincipal(t *testing.T) {
+	agent := &failUntil{fix: "never"}
+	runs, supervision, _ := newSupervision(t, map[string]ports.Provider{"p": agent, "claude": &scriptedSupervisor{replies: []string{"{}"}}})
+	def := entity.Definition{Version: 1, ID: "w", Steps: []entity.Step{{ID: "a", Provider: "p", Prompt: "x"}}}
+	id, _ := runs.StartWith(def, entity.RunInput{Brief: "b", Unsupervised: true})
+	waitRun(t, runs, id, func(run entity.Run) bool { return run.State == entity.Failed })
+
+	if _, _, err := supervision.Activate(context.Background(), "", id); !errors.Is(err, entity.ErrUnauthenticated) {
+		t.Fatalf("anonymous Activate = %v", err)
+	}
+	if _, err := supervision.Retry(context.Background(), "", id, 1); !errors.Is(err, entity.ErrUnauthenticated) {
+		t.Fatalf("anonymous Retry = %v", err)
+	}
+	if _, _, err := supervision.Activate(context.Background(), "mallory", id); !errors.Is(err, entity.ErrForbidden) {
+		t.Fatalf("unknown principal Activate = %v", err)
+	}
+	// Anyone who sees the run sees its status, without managing it.
+	view, err := supervision.Status(context.Background(), "", id)
+	if err != nil || view.Status != entity.SupervisionInactive || !view.Eligible {
+		t.Fatalf("anonymous Status = %+v %v", view, err)
+	}
+	for _, principal := range []string{entity.LocalPrincipal, "token:0123abcd"} {
+		if err := AuthenticatedRunManagers(principal, entity.Run{}); err != nil {
+			t.Fatalf("%s refused: %v", principal, err)
+		}
+	}
+}

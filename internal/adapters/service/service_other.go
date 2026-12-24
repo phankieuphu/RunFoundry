@@ -47,6 +47,13 @@ func NewManager(out, errOut io.Writer) (*Manager, error) {
 // Run serves in the foreground for start --foreground and refuses the
 // other lifecycle commands.
 func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
+	if cfg.Command == config.CommandOpen {
+		url := cfg.URL
+		if url == "" {
+			url = DefaultURL
+		}
+		return openSignIn(m.Out, m.Err, url, false)
+	}
 	if cfg.Command == config.CommandStart && cfg.Foreground {
 		if err := run(ctx, cfg, os.Stdin, m.Out); err != nil {
 			fmt.Fprintln(m.Err, err)

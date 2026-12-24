@@ -132,6 +132,38 @@ export async function selectModel(modelId: string): Promise<boolean> {
   }
 }
 
+/** Clears the saved model so new runs use each workflow's own defaults. */
+export async function clearModel(): Promise<boolean> {
+  if (state.saving) return false
+  if (!state.selectedModelId) return true
+  const previousModelId = state.selectedModelId
+  const previousUpdatedAt = state.updatedAt
+
+  clearSavedNotice()
+  state.saving = true
+  state.error = null
+  state.errorCode = null
+  state.unauthorized = false
+  state.failedModelId = null
+
+  try {
+    await api.clearModelPreference()
+    state.selectedModelId = null
+    state.updatedAt = null
+    announceSaved('Using workflow defaults.')
+    return true
+  } catch (e) {
+    state.selectedModelId = previousModelId
+    state.updatedAt = previousUpdatedAt
+    state.error = errorMessage(e)
+    state.errorCode = e instanceof ApiError ? (e.code ?? null) : null
+    state.unauthorized = isAuthError(e)
+    return false
+  } finally {
+    state.saving = false
+  }
+}
+
 export async function retryModelAction(): Promise<void> {
   if (state.failedModelId) {
     await selectModel(state.failedModelId)
@@ -174,12 +206,16 @@ export function useModelPreferences() {
   const isEmpty = computed<boolean>(
     () => state.loaded && !state.loading && !state.error && !state.unauthorized && state.models.length === 0,
   )
-  /** The model ID to pass into run creation: persisted selection (if available) or default when loaded. */
+  /**
+   * The model ID to pass into run creation: the saved selection when it is
+   * available, else null so each workflow step keeps its own or its
+   * provider's default model ("Use workflow defaults").
+   */
   const effectiveModelId = computed<string | null>(() => {
     if (state.selectedModelId) {
       return selectedUnavailable.value ? null : state.selectedModelId
     }
-    return defaultModel.value?.id ?? null
+    return null
   })
 
   function findModelLabel(modelId: string | undefined | null): string {
@@ -199,6 +235,7 @@ export function useModelPreferences() {
     findModelLabel,
     loadModelPreferences,
     selectModel,
+    clearModel,
     retryModelAction,
   }
 }
