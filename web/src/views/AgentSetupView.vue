@@ -186,8 +186,8 @@ const RUN_COMMANDS: Record<SetupOS, SetupStep[]> = {
     },
     {
       label: 'Start RunFoundry in live mode (PowerShell)',
-      command: 'go run ./cmd/server -live -full-access',
-      note: 'Or read-only sandboxed mode: go run ./cmd/server -live',
+      command: 'go run ./cmd/server start --foreground -live -full-access',
+      note: 'Or read-only sandboxed mode: go run ./cmd/server start --foreground -live --no-full-access',
     },
   ],
 }
