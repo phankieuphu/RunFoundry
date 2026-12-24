@@ -21,7 +21,9 @@ printf '%s\n' '{"event":"init"}' '{"event":"result","result":{"status":"SUCCESS"
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", directory)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// The deadline only guards against a hang; the fake CLI can take seconds to
+	// start when the whole suite runs in parallel on a busy machine.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	output, err := NewAntigravity().Generate(ctx, "line 1\nline 2")
 	if err != nil || output != "final answer" {
