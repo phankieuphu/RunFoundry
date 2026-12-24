@@ -18,10 +18,18 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import PipelineGraph from '@/components/PipelineGraph.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import RichMessage from '@/components/RichMessage.vue'
+import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import StepList from '@/components/StepList.vue'
+import SuperviseRunButton from '@/components/SuperviseRunButton.vue'
+import SupervisionStatus from '@/components/SupervisionStatus.vue'
+import { useModelPreferences } from '@/composables/useModelPreferences'
+import { useSupervision } from '@/composables/useSupervision'
 
 const props = defineProps<{ id: string }>()
+
+const { findModelLabel } = useModelPreferences()
+const { applySupervision, loadSupervision } = useSupervision()
 
 // Live updates come from the run's event stream. Polling is only the fallback
 // when the stream cannot be opened.
@@ -40,6 +48,7 @@ const now = ref(Date.now())
 
 let timer: ReturnType<typeof setTimeout> | undefined
 let stopWatching: (() => void) | undefined
+let supervisionAbort: AbortController | null = null
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let logsCopyTimer: ReturnType<typeof setTimeout> | undefined
@@ -80,6 +89,15 @@ const progressPct = computed(() => {
 
 const hasResults = computed(() => run.value?.attempts.some((a) => Boolean(a.output)) ?? false)
 const hasSignalSteps = computed(() => run.value?.steps.some(isSignalStep) ?? false)
+const effectiveModelEntries = computed(() => {
+  const map = run.value?.effectiveModels
+  if (!map) return []
+  return Object.entries(map).filter(([, model]) => Boolean(model))
+})
+
+function effectiveStepModel(step: Run['steps'][number]): string {
+  return run.value?.effectiveModels?.[step.id] || step.model || ''
+}
 
 interface FlattenedLog {
   time: string
@@ -284,12 +302,19 @@ async function copyLogs() {
 
 function startWatching() {
   stopWatching?.()
-  stopWatching = api.watchRun(props.id, {
+  if (supervisionAbort) {
+    supervisionAbort.abort()
+    supervisionAbort = null
+  }
+  const runId = props.id
+  supervisionAbort = new AbortController()
+  stopWatching = api.watchRun(runId, {
     snapshot(value) {
       // The AI-written title arrives shortly after the run starts.
       if (run.value && run.value.title !== value.title) refreshRuns()
       run.value = value
       loadError.value = ''
+      if (value.supervision) applySupervision(value.supervision)
       syncClock()
     },
     text(text, index) {
@@ -298,6 +323,12 @@ function startWatching() {
       const attempt = index === undefined ? attempts[attempts.length - 1] : attempts[index]
       if (attempt?.state === 'running') attempt.output += text
     },
+    supervision(value) {
+      applySupervision(value)
+    },
+    reconnect() {
+      void reconcileAfterReconnect(runId)
+    },
     failed() {
       stopWatching = undefined
       load()
@@ -305,12 +336,31 @@ function startWatching() {
   })
 }
 
+async function reconcileAfterReconnect(runId: string) {
+  if (props.id !== runId) return
+  try {
+    const fresh = await api.run(runId)
+    if (props.id !== runId) return
+    run.value = fresh
+    loadError.value = ''
+    if (fresh.supervision) applySupervision(fresh.supervision, { force: true })
+    syncClock()
+  } catch (e) {
+    if (props.id === runId) loadError.value = errorMessage(e)
+  }
+  if (props.id === runId) {
+    void loadSupervision(runId, supervisionAbort?.signal)
+  }
+}
+
 // Fallback: poll while the run is active.
 async function load() {
   clearTimeout(timer)
   try {
-    run.value = await api.run(props.id)
+    const fresh = await api.run(props.id)
+    run.value = fresh
     loadError.value = ''
+    if (fresh.supervision) applySupervision(fresh.supervision, { force: true })
   } catch (e) {
     loadError.value = errorMessage(e)
   }
@@ -563,6 +613,10 @@ watch(
 
 onBeforeUnmount(() => {
   stopWatching?.()
+  if (supervisionAbort) {
+    supervisionAbort.abort()
+    supervisionAbort = null
+  }
   clearTimeout(timer)
   if (clockTimer) clearInterval(clockTimer)
   clearTimeout(copyTimer)
@@ -597,6 +651,8 @@ onBeforeUnmount(() => {
     <p v-else-if="!run" aria-busy="true" aria-live="polite" class="muted loading-note" data-testid="run-loading">Loading run…</p>
 
     <template v-else>
+      <RuntimeAccessBanner class="banner-row" />
+
       <header class="run-header-card">
         <div class="run-header-top">
           <div class="run-title-block">
@@ -661,6 +717,22 @@ onBeforeUnmount(() => {
                   <span>Signal · {{ run.signalAllowWrites ? 'live writes authorized' : 'preview only' }}</span>
                 </span>
               </template>
+              <template v-if="run.selectedModelId">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="meta-text workspace-meta" title="Selected model for this run" data-testid="run-selected-model">
+                  <span>Model: <code>{{ findModelLabel(run.selectedModelId) || run.selectedModelId }}</code></span>
+                </span>
+              </template>
+              <template v-if="effectiveModelEntries.length">
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span
+                  class="meta-text"
+                  :title="effectiveModelEntries.map(([s, m]) => `${s}: ${m}`).join(', ')"
+                  data-testid="run-effective-models"
+                >
+                  {{ effectiveModelEntries.map(([s, m]) => `${s} → ${m}`).join(' · ') }}
+                </span>
+              </template>
               <template v-if="totalDurationMs !== null">
                 <span class="meta-dot" aria-hidden="true">·</span>
                 <span :class="['duration-pill', { live: run.state === 'running' }]" data-testid="run-duration">
@@ -687,6 +759,11 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="actions">
+            <SuperviseRunButton
+              :run-id="run.id"
+              :supervision="run.supervision"
+              :auto-load="Boolean(run.supervision) ? false : true"
+            />
             <button
               v-if="canCancel"
               type="button"
@@ -790,6 +867,8 @@ onBeforeUnmount(() => {
 
       <div v-if="actionError" role="alert" class="alert-box" data-testid="run-action-error">{{ actionError }}</div>
       <div v-if="loadError" role="alert" class="notice-box" data-testid="run-refresh-error">Refresh failed: {{ loadError }}</div>
+
+      <SupervisionStatus :run-id="run.id" :supervision="run.supervision" class="supervision-banner" />
 
       <PipelineGraph
         v-if="run.steps.length > 0"
@@ -942,7 +1021,7 @@ onBeforeUnmount(() => {
               <span class="rail-main">
                 <span class="rail-name">{{ step.id }}</span>
                 <span class="rail-sub">
-                  {{ step.uses ? `uses ${step.uses}` : isSignalStep(step) ? `signal · ${signalActionLabel(step)}` : step.provider }}<template v-if="step.model"> · {{ step.model }}</template>
+                  {{ step.uses ? `uses ${step.uses}` : isSignalStep(step) ? `signal · ${signalActionLabel(step)}` : step.provider }}<template v-if="effectiveStepModel(step)"> · {{ effectiveStepModel(step) }}</template>
                 </span>
               </span>
               <span class="rail-right">
@@ -1178,6 +1257,12 @@ onBeforeUnmount(() => {
 .run-page {
   max-width: 74rem;
   padding-top: 1rem;
+}
+.banner-row {
+  margin-bottom: 1rem;
+}
+.supervision-banner {
+  margin-bottom: 1rem;
 }
 
 .breadcrumb {

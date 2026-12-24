@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { api } from './api/client'
 import ProviderIcon from './components/ProviderIcon.vue'
+import RuntimeAccessBanner from './components/RuntimeAccessBanner.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import { useRuntimeInfo } from './composables/useRuntimeInfo'
 import { recentChats, recentChatsError, recentChatsLoaded, refreshChats } from './stores/chats'
 import { recentRuns as runs, recentRunsError as runsError, recentRunsLoaded as runsLoaded, refreshRuns } from './stores/runs'
 
 const route = useRoute()
-const live = ref<boolean | null>(null)
+const { isLive: live, isFullAccess: fullAccess, loadRuntimeInfo } = useRuntimeInfo()
 const settingsOpen = ref(false)
 
 // Theme preference: persisted in localStorage, defaults to OS color scheme.
@@ -70,11 +71,7 @@ onMounted(async () => {
   mobileQuery.addEventListener('change', onMediaChange)
   darkQuery.addEventListener('change', onSystemThemeChange)
   refreshChats()
-  try {
-    live.value = (await api.info()).live
-  } catch {
-    // The sidebar still works without the mode; each view reports API errors.
-  }
+  await loadRuntimeInfo()
 })
 onBeforeUnmount(() => {
   mobileQuery.removeEventListener('change', onMediaChange)
@@ -239,6 +236,7 @@ const groupedChats = computed(() => {
         <div class="provider-status">
           <span :class="['status-dot', { live: live === true, demo: live === false }]" aria-hidden="true"></span>
           <span v-if="live === false" class="truncate">Demo mode · sample</span>
+          <span v-else-if="live && fullAccess" class="truncate">Live · Full access</span>
           <span v-else-if="live" class="truncate">Live providers</span>
           <span v-else class="truncate">Connecting…</span>
         </div>
@@ -306,6 +304,7 @@ const groupedChats = computed(() => {
         </RouterLink>
         <!-- Views teleport their title here. -->
         <div id="topbar-title" class="topbar-title"></div>
+        <RuntimeAccessBanner compact :auto-load="false" />
       </header>
       <main class="content" data-testid="main-content">
         <RouterView />

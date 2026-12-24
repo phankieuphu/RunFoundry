@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { api, type Workflow } from '@/api/client'
 import NewRunView from '@/views/NewRunView.vue'
@@ -36,6 +36,15 @@ function mountNewRun(id: string) {
     },
   })
 }
+
+// The views now load runtime info, the model catalog and supervision state;
+// stub them so the tests never reach the network.
+beforeEach(() => {
+  vi.spyOn(api, 'info').mockResolvedValue({ live: false, fullAccess: false, providers: [] })
+  vi.spyOn(api, 'models').mockResolvedValue([])
+  vi.spyOn(api, 'modelPreference').mockResolvedValue({ modelId: null, updatedAt: null })
+  vi.spyOn(api, 'supervision').mockRejectedValue(new Error('not stubbed'))
+})
 
 afterEach(() => {
   vi.restoreAllMocks()

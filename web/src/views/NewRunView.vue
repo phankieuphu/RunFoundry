@@ -17,11 +17,14 @@ import {
 } from '@/api/client'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
+import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
 import RunAccounts from '@/components/RunAccounts.vue'
+import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import SignalFields from '@/components/SignalFields.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
+import { useModelPreferences } from '@/composables/useModelPreferences'
 import { parallelGroups } from '@/lib/parallel'
 import {
   composePromptWithFiles,
@@ -33,6 +36,7 @@ import {
 
 const props = defineProps<{ id: string }>()
 const router = useRouter()
+const { effectiveModelId } = useModelPreferences()
 
 const workflow = ref<Workflow | null>(null)
 const loadError = ref('')
@@ -189,8 +193,14 @@ async function start() {
     ] as const
     // Only chosen profiles are sent: none keeps every provider's default sign-in.
     const chosenProfiles = Object.keys(profiles.value).length ? profiles.value : undefined
-    const { id } = !supervise.value
-      ? await api.startRun(...base, chosenProfiles, { supervise: false })
+    const chosenModelId = hasAgentSteps.value ? (effectiveModelId.value ?? undefined) : undefined
+    const runOptions: { supervise?: boolean; modelId?: string } = {}
+    if (!supervise.value) runOptions.supervise = false
+    if (chosenModelId) runOptions.modelId = chosenModelId
+    const hasRunOptions = Object.keys(runOptions).length > 0
+
+    const { id } = hasRunOptions
+      ? await api.startRun(...base, chosenProfiles, runOptions)
       : await api.startRun(...base, ...(chosenProfiles ? [chosenProfiles] : []))
     await router.push({ name: 'run', params: { id } })
   } catch (e) {
@@ -233,6 +243,8 @@ function onKeydown(event: KeyboardEvent) {
     <p v-else-if="!workflow" aria-busy="true" class="muted loading-note" data-testid="new-run-loading">Loading workflow…</p>
 
     <template v-else>
+      <RuntimeAccessBanner class="banner-row" />
+
       <header class="page-head">
         <div class="title-row">
           <span class="wf-logo" aria-hidden="true">
@@ -284,6 +296,13 @@ function onKeydown(event: KeyboardEvent) {
           :disabled="submitting"
           class="field"
         />
+        <div v-if="hasAgentSteps" class="field model-field">
+          <ModelSelector
+            id="new-run-model-select"
+            :workflow-steps="runSteps"
+            :disabled="submitting"
+          />
+        </div>
         <div v-if="hasAgentSteps" class="field supervise-field">
           <label class="supervise-checkbox" for="new-run-supervise">
             <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting" data-testid="supervise" />
@@ -459,6 +478,12 @@ function onKeydown(event: KeyboardEvent) {
 .new-run-page {
   max-width: 48rem;
   padding-top: 1rem;
+}
+.banner-row {
+  margin-bottom: 1rem;
+}
+.model-field {
+  border-bottom: 1px solid color-mix(in srgb, var(--app-border) 60%, transparent);
 }
 
 .breadcrumb {
