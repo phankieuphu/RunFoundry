@@ -67,6 +67,18 @@ type RunService interface {
 	Watch(ctx context.Context, id string) (<-chan entity.Update[entity.Run], error)
 	// Close interrupts the active run and waits for it to stop.
 	Close() error
+	// Supervisable reports whether the supervisor can be turned on for
+	// run: nil, entity.ErrRunNotEligible or entity.ErrProviderUnavailable,
+	// wrapped with the reason.
+	Supervisable(run entity.Run) error
+	// EnableSupervision turns the supervisor on for an existing run. A
+	// running run adopts it at once and the supervisor decides about steps
+	// that already failed; a failed or interrupted run executes again with
+	// the supervisor deciding first about its stopped agent steps; a
+	// paused run keeps it for when it resumes.
+	EnableSupervision(id string) error
+	// Notify tells the run's watchers that something about it changed.
+	Notify(id string)
 }
 
 // ChatService runs free-form chats with one provider each. Each chat has at
