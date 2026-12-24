@@ -1,11 +1,30 @@
 // Typed client for the Go JSON API under /api.
 
+import { getModelPreference, getModels, setModelPreference } from './models'
+import { getSupervision, retrySupervision, superviseRun, type Supervision } from './supervision'
+
+export type { AIModel, ModelPreference, ModelsResponse } from './models'
+export type { Supervision, SupervisionRetryRequest, SupervisionStatus } from './supervision'
+
 export type RunState = 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted' | 'paused'
+
+export interface RuntimeInfo {
+  live: boolean
+  fullAccess: boolean
+  providers: string[]
+}
 
 export interface Info {
   live: boolean
+  fullAccess?: boolean
   /** Providers a chat can use. */
   providers: string[]
+}
+
+export interface APIError {
+  error: string
+  code: string
+  requestId?: string
 }
 
 export interface Step {
@@ -433,6 +452,12 @@ export interface Run extends RunSummary {
   signalAllowWrites?: boolean
   /** The supervisor of the run's failed or warning agent steps; absent when it has none. */
   supervisor?: Supervisor
+  /** Opaque model identifier selected when creating the run. */
+  selectedModelId?: string
+  /** Effective model resolved for each workflow step, keyed by step ID. */
+  effectiveModels?: Record<string, string>
+  /** Live supervision session state for this run. */
+  supervision?: Supervision
   steps: Step[]
   attempts: Attempt[]
   /** Step IDs that cannot start because a step they need stopped without succeeding. */
@@ -449,6 +474,10 @@ export interface ChatSummary {
   title: string
   created: string
   updated: string
+  /** Explicit associated run ID when a conversation is linked to a run. */
+  runId?: string
+  /** Opaque model identifier associated with this conversation, if any. */
+  selectedModelId?: string
 }
 
 export interface Message {
@@ -521,31 +550,53 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
+    readonly requestId?: string,
   ) {
     super(message)
   }
 }
 
-async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+export async function apiRequest<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const init: RequestInit = {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-  })
+  }
+  if (signal !== undefined) init.signal = signal
+
+  const response = await fetch(`/api${path}`, init)
   if (!response.ok) {
     let message = response.statusText
+    let code: string | undefined
+    let requestId: string | undefined
     try {
-      message = ((await response.json()) as { error?: string }).error ?? message
+      const parsed = (await response.json()) as Partial<APIError>
+      if (typeof parsed.error === 'string' && parsed.error) message = parsed.error
+      if (typeof parsed.code === 'string' && parsed.code) code = parsed.code
+      if (typeof parsed.requestId === 'string' && parsed.requestId) requestId = parsed.requestId
     } catch {
       // Not a JSON error body; keep the status text.
     }
-    throw new ApiError(response.status, message)
+    throw new ApiError(response.status, message, code, requestId)
   }
-  if (response.status === 202 || response.status === 204) {
+  if (response.status === 204) {
     return undefined as T
+  }
+  if (response.status === 202) {
+    const text = await response.text()
+    if (!text.trim()) return undefined as T
+    return JSON.parse(text) as T
   }
   return (await response.json()) as T
 }
+
+const request = apiRequest
 
 /** A skill or script in the user's library. */
 export interface LibraryItem {
@@ -568,7 +619,10 @@ export interface AgentSetupDetect {
 }
 
 export const api = {
-  info: () => request<Info>('GET', '/info'),
+  info: (signal?: AbortSignal) => request<Info>('GET', '/info', undefined, signal),
+  models: (signal?: AbortSignal) => getModels(signal),
+  modelPreference: (signal?: AbortSignal) => getModelPreference(signal),
+  setModelPreference: (modelId: string, signal?: AbortSignal) => setModelPreference(modelId, signal),
   providers: () => request<ProviderStatus[]>('GET', '/providers'),
   detectAgentSetup: () => request<AgentSetupDetect>('GET', '/agent-setup/detect'),
   integrations: () => request<IntegrationStatus[]>('GET', '/integrations'),
@@ -610,10 +664,15 @@ export const api = {
     jira?: RunJira,
     signal?: SignalRunInputs,
     profiles?: Record<string, string>,
-    /** supervise: false turns the AI supervisor off for this run; it is on by default. */
-    options?: { supervise?: boolean },
+    /** supervise: false turns the AI supervisor off for this run; modelId snapshots the chosen model. */
+    options?: { supervise?: boolean; modelId?: string },
   ) =>
-    request<{ id: string }>('POST', '/runs', {
+    request<{
+      id: string
+      selectedModelId?: string
+      effectiveModels?: Record<string, string>
+      supervision?: Supervision
+    }>('POST', '/runs', {
       workflow,
       inputs,
       workspace: workspace || undefined,
@@ -626,6 +685,7 @@ export const api = {
       signalGroups:
         signal?.signalGroups && Object.keys(signal.signalGroups).length ? signal.signalGroups : undefined,
       signalAllowWrites: signal?.signalAllowWrites !== undefined ? signal.signalAllowWrites : undefined,
+      ...(options?.modelId ? { modelId: options.modelId } : {}),
       supervise: options?.supervise,
     }),
   /** Signal daemon configuration and reachability status. */
@@ -704,11 +764,17 @@ export const api = {
    */
   reviseStep: (id: string, step: string, message: string) =>
     request<void>('POST', `/runs/${encodeURIComponent(id)}/revise`, { step, message }),
+  supervision: (id: string, signal?: AbortSignal) => getSupervision(id, signal),
+  superviseRun: (id: string, signal?: AbortSignal) => superviseRun(id, signal),
+  retrySupervision: (id: string, expectedRevision: number, signal?: AbortSignal) =>
+    retrySupervision(id, expectedRevision, signal),
   watchRun: (id: string, handlers: WatchHandlers<Run>) => watch(`/runs/${encodeURIComponent(id)}/events`, handlers),
   exportUrl: (id: string) => `/api/runs/${encodeURIComponent(id)}/export`,
   chats: () => request<ChatSummary[]>('GET', '/chats'),
   chat: (id: string) => request<Chat>('GET', `/chats/${encodeURIComponent(id)}`),
   watchChat: (id: string, handlers: WatchHandlers<Chat>) => watch(`/chats/${encodeURIComponent(id)}/events`, handlers),
+  // Chats do not take a model yet: the server rejects unknown fields, and the
+  // model catalog only applies to runs.
   createChat: (provider: string, content: string) =>
     request<{ id: string }>('POST', '/chats', { provider, content }),
   sendMessage: (id: string, content: string) =>
@@ -816,6 +882,10 @@ export interface WatchHandlers<T> {
   text: (text: string, attempt?: number) => void
   /** The stream is gone for good (for example an old server); poll instead. */
   failed: () => void
+  /** Live supervision update pushed over the run SSE stream (`supervision.updated`). */
+  supervision?: (value: Supervision) => void
+  /** Invoked when EventSource reconnects after a disconnect so the view can reconcile state. */
+  reconnect?: () => void
 }
 
 /**
@@ -825,6 +895,13 @@ export interface WatchHandlers<T> {
  */
 function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
   const source = new EventSource(`/api${path}`)
+  let sawDisconnect = false
+  source.addEventListener('open', () => {
+    if (sawDisconnect) {
+      sawDisconnect = false
+      handlers.reconnect?.()
+    }
+  })
   source.addEventListener('snapshot', (event) => {
     handlers.snapshot(JSON.parse((event as MessageEvent<string>).data) as T)
   })
@@ -832,9 +909,17 @@ function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
     const data = JSON.parse((event as MessageEvent<string>).data) as { text: string; attempt?: number }
     handlers.text(data.text, data.attempt)
   })
+  source.addEventListener('supervision.updated', (event) => {
+    if (!handlers.supervision) return
+    handlers.supervision(JSON.parse((event as MessageEvent<string>).data) as Supervision)
+  })
   source.addEventListener('error', () => {
     // CLOSED means the browser gave up (an HTTP error, not a dropped connection).
-    if (source.readyState === EventSource.CLOSED) handlers.failed()
+    if (source.readyState === EventSource.CLOSED) {
+      handlers.failed()
+    } else {
+      sawDisconnect = true
+    }
   })
   return () => source.close()
 }
