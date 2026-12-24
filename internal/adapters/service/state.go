@@ -52,6 +52,8 @@ const (
 	StateStopped   = "stopped"
 	StateUnhealthy = "unhealthy"
 	StateUnknown   = "unknown"
+	// StateAbsent means no native service is installed.
+	StateAbsent = "absent"
 )
 
 // Metadata describes the running instance. It never holds secrets: no
