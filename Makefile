@@ -32,16 +32,16 @@ db-psql: ## Open psql on the run database
 ## --- Run ---
 
 run: ## Run the web app with the bundled demo provider
-	go run $(PKG) -port $(PORT) $(ARGS)
+	go run $(PKG) start --foreground -live=false -port $(PORT) $(ARGS)
 
 run-live: ## Run with signed-in provider CLIs that can edit files and run any command (full access)
-	go run $(PKG) -live -full-access -port $(PORT) $(ARGS)
+	go run $(PKG) start --foreground -live -full-access -port $(PORT) $(ARGS)
 
 run-live-readonly: ## Run with signed-in provider CLIs limited to reading files (sandboxed)
-	go run $(PKG) -live -port $(PORT) $(ARGS)
+	go run $(PKG) start --foreground -live --no-full-access -port $(PORT) $(ARGS)
 
 run-dev: ## Run the web app loading workflows from ./workflows on disk
-	go run $(PKG) -workflows ./workflows -port $(PORT) $(ARGS)
+	go run $(PKG) start --foreground -live=false -workflows ./workflows -port $(PORT) $(ARGS)
 
 check-providers: ## Report installed provider CLI versions and login status
 	go run $(PKG) -check-providers

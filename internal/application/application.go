@@ -174,6 +174,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if authToken == "" {
 		authToken = os.Getenv("RUNFOUNDRY_AUTH_TOKEN")
 	}
+	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, authToken); err != nil {
+		return err
+	}
 	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" {
 		slog.Warn("RunFoundry is binding to a non-loopback address without an auth token; set -auth-token or RUNFOUNDRY_AUTH_TOKEN", "bind", cfg.Bind)
 	}
@@ -199,6 +202,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		mode = "live providers, FULL ACCESS: agents can edit files and run any command"
 	}
 	fmt.Fprintf(out, "RunFoundry (Jenkins for the AI agent era) at http://%s (%s)\n", httpServer.Addr(), mode)
+	if cfg.Ready != nil {
+		cfg.Ready(httpServer.Addr())
+	}
 
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- httpServer.Start() }()
