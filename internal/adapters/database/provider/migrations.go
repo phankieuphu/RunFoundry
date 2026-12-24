@@ -10,9 +10,15 @@ type migration struct {
 	version int
 	name    string
 	sql     string
-	// down reverses sql, for RollbackMigration; empty when the migration
-	// cannot be reversed without losing data that older versions need.
-	down string
+	// reversible lets RollbackMigration unrecord the migration. Rollback
+	// never deletes data: it runs down (which must be non-destructive, and
+	// may be empty) and removes the version, so older binaries run while
+	// the data stays for a later upgrade, which re-applies sql idempotently.
+	reversible bool
+	down       string
+	// purge deletes the data the migration added. Only PurgeMigrationData
+	// runs it, after a rollback and with explicit confirmation.
+	purge string
 }
 
 // migrations are strictly additive and idempotent so existing ai-workflow-runner
@@ -131,7 +137,10 @@ CREATE INDEX IF NOT EXISTS run_supervisions_recovery_idx
     ON run_supervisions (status, updated_at)
     WHERE status IN ('starting', 'active', 'waiting_for_user');
 `,
-		down: `
+		// Older versions ignore these tables, so a rollback keeps them and
+		// their data; re-applying version 3 finds them in place.
+		reversible: true,
+		purge: `
 DROP INDEX IF EXISTS run_supervisions_recovery_idx;
 DROP TABLE IF EXISTS run_supervisions;
 DROP TABLE IF EXISTS user_model_preferences;
@@ -178,21 +187,17 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// RollbackMigration reverses migration version in the schema db uses, when
-// it is the newest applied one and can be reversed. It is for operators
-// downgrading the binary: the application never calls it, and the normal
-// rollback path is to keep the data and disable the features.
+// RollbackMigration unrecords migration version in the schema db uses, when
+// it is the newest applied one and reversible, so an older binary can run.
+// It never deletes data: the tables the migration added stay, and applying
+// it again reuses them. It is for operators downgrading the binary: the
+// application never calls it. PurgeMigrationData deletes the data.
 func RollbackMigration(ctx context.Context, db *sql.DB, version int) error {
-	var target *migration
-	for i := range migrations {
-		if migrations[i].version == version {
-			target = &migrations[i]
-		}
+	target, err := findMigration(version)
+	if err != nil {
+		return err
 	}
-	if target == nil {
-		return fmt.Errorf("unknown migration %d", version)
-	}
-	if target.down == "" {
+	if !target.reversible {
 		return fmt.Errorf("migration %d (%s) cannot be reversed", target.version, target.name)
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -207,11 +212,55 @@ func RollbackMigration(ctx context.Context, db *sql.DB, version int) error {
 	if !newest.Valid || int(newest.Int64) != version {
 		return fmt.Errorf("migration %d is not the newest applied migration", version)
 	}
-	if _, err := tx.ExecContext(ctx, target.down); err != nil {
-		return fmt.Errorf("reverse migration %d (%s): %w", target.version, target.name, err)
+	if target.down != "" {
+		if _, err := tx.ExecContext(ctx, target.down); err != nil {
+			return fmt.Errorf("reverse migration %d (%s): %w", target.version, target.name, err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = $1`, version); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// PurgeMigrationData permanently deletes the tables and data migration
+// version added. It is a separate, explicitly authorized administrative
+// operation: the migration must already be rolled back, and confirm must
+// be the migration's name.
+func PurgeMigrationData(ctx context.Context, db *sql.DB, version int, confirm string) error {
+	target, err := findMigration(version)
+	if err != nil {
+		return err
+	}
+	if target.purge == "" {
+		return fmt.Errorf("migration %d (%s) has no data to purge", target.version, target.name)
+	}
+	if confirm != target.name {
+		return fmt.Errorf("purging the data of migration %d deletes it permanently; confirm with its name %q", target.version, target.name)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
+		return fmt.Errorf("read applied migrations: %w", err)
+	}
+	if applied {
+		return fmt.Errorf("migration %d is applied; roll it back before purging its data", version)
+	}
+	if _, err := tx.ExecContext(ctx, target.purge); err != nil {
+		return fmt.Errorf("purge migration %d (%s): %w", target.version, target.name, err)
+	}
+	return tx.Commit()
+}
+
+func findMigration(version int) (*migration, error) {
+	for i := range migrations {
+		if migrations[i].version == version {
+			return &migrations[i], nil
+		}
+	}
+	return nil, fmt.Errorf("unknown migration %d", version)
 }
