@@ -138,14 +138,16 @@ jobs:
               <<~EOS
                 RunFoundry stores runs and chats in PostgreSQL.
 
-                Quick start (demo mode, no API keys needed):
+                Quick start:
                   createdb runfoundry
-                  runfoundry
+                  runfoundry -check-providers
+                  runfoundry            # background service, live, FULL ACCESS
                 Then open http://127.0.0.1:7340
 
-                Run with your locally signed-in AI CLIs (Claude Code, Codex, Antigravity):
-                  runfoundry -check-providers
-                  runfoundry -live -full-access
+                Full access lets AI CLIs edit files and run commands without a sandbox.
+                Read-only:  runfoundry restart --no-full-access
+                Demo mode:  runfoundry restart -live=false
+                Manage it:  runfoundry status | logs | stop
               EOS
             end
 

@@ -37,7 +37,23 @@ func (h *handler) runEvents(w http.ResponseWriter, r *http.Request) {
 		actionError(w, err)
 		return
 	}
-	streamEvents(w, r.Context(), updates, true, func(run *entity.Run) any { return toRunJSON(*run) })
+	// Each snapshot carries the run's supervision; a change of it is also
+	// sent as a "supervision.updated" event. Clients drop events whose
+	// revision is older than the one they have.
+	var last *supervisionJSON
+	streamEvents(w, r.Context(), updates, true, func(run *entity.Run) any {
+		result := toRunJSON(*run)
+		result.Supervision = h.supervisionOf(r, run.ID)
+		return result
+	}, func(snapshot any) (string, any, bool) {
+		current := snapshot.(runJSON).Supervision
+		if current == nil || (last != nil && last.Revision == current.Revision && last.Status == current.Status &&
+			last.Eligible == current.Eligible) {
+			return "", nil, false
+		}
+		last = current
+		return "supervision.updated", current, true
+	})
 }
 
 func (h *handler) chatEvents(w http.ResponseWriter, r *http.Request) {
@@ -46,13 +62,15 @@ func (h *handler) chatEvents(w http.ResponseWriter, r *http.Request) {
 		actionError(w, err)
 		return
 	}
-	streamEvents(w, r.Context(), updates, false, func(chat *entity.Chat) any { return toChatJSON(*chat) })
+	streamEvents(w, r.Context(), updates, false, func(chat *entity.Chat) any { return toChatJSON(*chat) }, nil)
 }
 
 // streamEvents writes updates until the client leaves, the server shuts down
 // (which cancels ctx) or the watch ends. withPart adds each text update's part
 // to its event as "attempt".
-func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-chan entity.Update[T], withPart bool, snapshot func(*T) any) {
+// extra, when set, may add one more event after each snapshot.
+func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-chan entity.Update[T], withPart bool, snapshot func(*T) any,
+	extra func(snapshot any) (string, any, bool)) {
 	controller := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -91,7 +109,13 @@ func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-c
 			}
 			var sent bool
 			if update.Snapshot != nil {
-				sent = write("snapshot", snapshot(update.Snapshot))
+				value := snapshot(update.Snapshot)
+				sent = write("snapshot", value)
+				if sent && extra != nil {
+					if event, data, ok := extra(value); ok {
+						sent = write(event, data)
+					}
+				}
 			} else {
 				event := textEventJSON{Text: update.Text}
 				if withPart {

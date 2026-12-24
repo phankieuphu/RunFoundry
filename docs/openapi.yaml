@@ -1,0 +1,268 @@
+openapi: 3.1.0
+info:
+  title: RunFoundry model selection and supervision API
+  version: 1.1.0
+  description: >
+    Contract for the model catalog, model preferences, run model snapshots,
+    run supervision and runtime info endpoints. Other RunFoundry endpoints are
+    described in docs/api.md. All responses use Cache-Control no-store. All
+    timestamps are UTC RFC 3339. Model identifiers are opaque.
+servers:
+  - url: http://127.0.0.1:7340
+security:
+  - {}
+  - bearer: []
+paths:
+  /api/info:
+    get:
+      summary: Runtime information
+      responses:
+        "200":
+          description: Runtime information
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RuntimeInfo" }
+  /api/models:
+    get:
+      summary: Configured models with availability
+      responses:
+        "200":
+          description: Models in display order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                properties:
+                  models:
+                    type: array
+                    items: { $ref: "#/components/schemas/AIModel" }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/preferences/model:
+    get:
+      summary: The caller's model preference
+      responses:
+        "200":
+          description: Preference; both fields null when none is saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModelPreference" }
+        "401": { $ref: "#/components/responses/Error" }
+    put:
+      summary: Save the caller's model preference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [modelId]
+              properties:
+                modelId: { type: string }
+      responses:
+        "200":
+          description: Saved preference
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModelPreference" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/runs:
+    post:
+      summary: Start a run (model fields only; see docs/api.md for the rest)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workflow, inputs]
+              properties:
+                workflow: { type: string }
+                inputs:
+                  type: object
+                  additionalProperties: { type: string }
+                modelId: { type: string, description: "Optional; absent uses the saved preference" }
+                supervise: { type: boolean }
+      responses:
+        "201":
+          description: Run started
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string }
+                  status: { type: string }
+                  selectedModelId: { type: string }
+                  effectiveModels:
+                    type: object
+                    additionalProperties: { type: string }
+                  supervision: { $ref: "#/components/schemas/Supervision" }
+        "400": { description: "Invalid request (legacy error body without code)" }
+        "409": { description: "Another run is executing (legacy error body without code)" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: A run (model and supervision fields only; see docs/api.md)
+      responses:
+        "200":
+          description: Run
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  state: { type: string }
+                  selectedModelId: { type: string }
+                  effectiveModels:
+                    type: object
+                    additionalProperties: { type: string }
+                  supervision: { $ref: "#/components/schemas/Supervision" }
+  /api/runs/{id}/supervise:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Turn the supervisor on for an existing run
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+      responses:
+        "200":
+          description: Repeated request; the existing session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Supervision" }
+        "202":
+          description: New session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Supervision" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}/supervision:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: The run's supervision and eligibility
+      responses:
+        "200":
+          description: Supervision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Supervision" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}/supervision/retry:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Retry a failed activation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedRevision]
+              properties:
+                expectedRevision: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Activation retried
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Supervision" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}/events:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: >
+        SSE stream. Events: snapshot (the run, including supervision), text,
+        and supervision.updated (a Supervision object) after each snapshot
+        whose supervision changed.
+      responses:
+        "200":
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/APIError" }
+  schemas:
+    AIModel:
+      type: object
+      required: [id, name, provider, available, isDefault, capabilities]
+      properties:
+        id: { type: string, example: "claude:opus" }
+        name: { type: string }
+        provider: { type: string }
+        available: { type: boolean }
+        isDefault: { type: boolean }
+        capabilities:
+          type: array
+          items: { type: string, enum: [chat, run] }
+        unavailableReason: { type: string }
+    ModelPreference:
+      type: object
+      required: [modelId, updatedAt]
+      properties:
+        modelId: { type: [string, "null"] }
+        updatedAt: { type: [string, "null"], format: date-time }
+    SupervisionStatus:
+      type: string
+      enum: [inactive, starting, active, waiting_for_user, completed, failed]
+    Supervision:
+      type: object
+      required: [runId, sessionId, status, eligible, reason, revision, updatedAt]
+      properties:
+        runId: { type: string }
+        sessionId: { type: [string, "null"], format: uuid }
+        status: { $ref: "#/components/schemas/SupervisionStatus" }
+        eligible: { type: boolean }
+        reason: { type: [string, "null"] }
+        revision: { type: integer, minimum: 0 }
+        updatedAt: { type: [string, "null"], format: date-time }
+        errorCode: { type: string }
+    RuntimeInfo:
+      type: object
+      required: [live, fullAccess, providers]
+      properties:
+        live: { type: boolean }
+        fullAccess: { type: boolean }
+        providers:
+          type: array
+          items: { type: string }
+    APIError:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string }
+        code:
+          type: string
+          enum: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, RUN_NOT_FOUND, RUN_NOT_ELIGIBLE, STALE_REVISION,
+            INVALID_MODEL, MODEL_UNAVAILABLE, MODEL_INCOMPATIBLE, PROVIDER_UNAVAILABLE, INTERNAL_ERROR]
+        requestId: { type: string }

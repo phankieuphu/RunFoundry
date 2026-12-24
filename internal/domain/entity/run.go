@@ -68,9 +68,16 @@ type Run struct {
 	// has one (see EffectiveSupervisor).
 	Supervise    bool
 	Unsupervised bool
-	State     State
-	Created   time.Time
-	Attempts  []Attempt
+	// SelectedModelID is the public ID of the model chosen for the run
+	// (explicitly or from the user's preference); empty when none was.
+	SelectedModelID string
+	// EffectiveModels maps each agent step ID to the public ID of the
+	// model it runs with, as resolved when the run started: the step's own
+	// model, the selected model, or "<provider>:default".
+	EffectiveModels map[string]string
+	State           State
+	Created         time.Time
+	Attempts        []Attempt
 }
 
 type LogEntry struct {

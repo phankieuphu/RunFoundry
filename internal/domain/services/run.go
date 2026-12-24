@@ -85,6 +85,8 @@ type RunService struct {
 	// retryNow asks the active run to retry one of its failed steps while
 	// its other steps keep running.
 	retryNow chan retryRequest
+	// superviseNow asks the active run to turn its supervisor on.
+	superviseNow chan chan error
 	// library holds the skills and scripts steps may use; toolsDir is where
 	// they are written for the CLIs.
 	library  ports.Library
@@ -481,6 +483,10 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 	if err != nil {
 		return "", err
 	}
+	effectiveModels, err := applyModel(&def, input.Model)
+	if err != nil {
+		return "", err
+	}
 	brief := input.Brief
 	if len(brief) > entity.MaxPromptBytes || strings.TrimSpace(brief) == "" {
 		return "", errors.New("brief must be non-empty and at most 1 MiB")
@@ -534,6 +540,13 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		GitHubAccount: account, Profiles: profiles,
 		SignalGroups: signalGroups, SignalAllowWrites: input.SignalAllowWrites,
 		Supervise: input.Supervise, Unsupervised: input.Unsupervised,
+		EffectiveModels: effectiveModels,
+	}
+	// The selection is recorded only when it applies to some step.
+	for _, model := range effectiveModels {
+		if input.Model != nil && model == input.Model.ID {
+			run.SelectedModelID = input.Model.ID
+		}
 	}
 	// The default supervisor never blocks a run: without its provider it is off.
 	if !run.Supervise && !run.Unsupervised && s.defaultSupervisor && s.runner.providers[defaultSupervisorProvider] != nil {
@@ -882,6 +895,13 @@ func (s *RunService) Continue(id, step string) error {
 // sent their message: they keep their result instead of sending again.
 func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
 	sent map[int]bool) error {
+	return s.launchWith(run, resume, only, revise, sent, nil)
+}
+
+// launchWith is launch where the supervisor first decides about the latest
+// attempts of the steps in supervise, which have stopped.
+func (s *RunService) launchWith(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
+	sent map[int]bool, supervise []int) error {
 	if s.active != "" || s.closed {
 		return entity.ErrBusy
 	}
@@ -924,7 +944,8 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 	ctx, cancel := context.WithCancel(context.Background())
 	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
 	s.retryNow = make(chan retryRequest)
-	go s.execute(ctx, run, resume, only, revise, sent, s.retryNow)
+	s.superviseNow = make(chan chan error)
+	go s.execute(ctx, run, resume, only, revise, sent, supervise, s.retryNow, s.superviseNow)
 	return nil
 }
 
@@ -1127,7 +1148,7 @@ type retryRequest struct {
 }
 
 func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
-	sent map[int]bool, retryNow <-chan retryRequest) {
+	sent map[int]bool, supervise []int, retryNow <-chan retryRequest, superviseNow <-chan chan error) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -1197,6 +1218,35 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	supervising := 0
 	interventions := make([]int, len(steps))
 	history := make([][]string, len(steps))
+	// askSupervisor hands step i's stopped attempt to the supervisor when
+	// the run has one and the step has interventions left. The caller holds
+	// s.mu.
+	askSupervisor := func(i, attempt int) bool {
+		supervisor := run.EffectiveSupervisor()
+		if supervisor == nil || broken || stepCtx.Err() != nil || !isAgentStep(steps[i]) ||
+			interventions[i] >= maxInterventionsOf(*supervisor) {
+			return false
+		}
+		interventions[i]++
+		job := s.supervisorJobFor(run, *supervisor, i, attempt, history[i])
+		run.AppendLog(attempt, "info", fmt.Sprintf("Asking the supervisor (%s) what to do (%d of %d)",
+			cmp.Or(supervisor.Provider, defaultSupervisorProvider), interventions[i], maxInterventionsOf(*supervisor)))
+		runLog.Info("asking the supervisor", "step", steps[i].ID, "intervention", interventions[i])
+		status[i] = stepSupervised
+		supervising++
+		go func() { decisions <- s.decide(stepCtx, job) }()
+		return true
+	}
+	// Supervision turned on for a stopped run: the supervisor decides about
+	// its stopped steps before anything runs again.
+	s.mu.Lock()
+	for _, i := range supervise {
+		if last := lastAttemptIndex(run, i); last >= 0 && askSupervisor(i, last) && !s.saveAttempt(run, last) {
+			broken = true
+			stopSteps()
+		}
+	}
+	s.mu.Unlock()
 	for {
 		s.mu.Lock()
 		for i := range steps {
@@ -1251,6 +1301,11 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		case request := <-retryNow:
 			s.mu.Lock()
 			request.reply <- s.retryWhileRunning(run, request.index, request.resendSignal, status, prerequisites, only, resume)
+			s.mu.Unlock()
+			continue
+		case reply := <-superviseNow:
+			s.mu.Lock()
+			reply <- s.superviseWhileRunning(&run, status, askSupervisor, &broken, stopSteps)
 			s.mu.Unlock()
 			continue
 		case decision := <-decisions:
@@ -1865,7 +1920,7 @@ func (s *RunService) finishRun() {
 	delete(s.titles, s.active)
 	s.cancel()
 	close(s.done)
-	s.active, s.cancel, s.done, s.retryNow, s.pausing = "", nil, nil, nil, false
+	s.active, s.cancel, s.done, s.retryNow, s.superviseNow, s.pausing = "", nil, nil, nil, nil, false
 }
 
 func (s *RunService) cancellationState() entity.State {

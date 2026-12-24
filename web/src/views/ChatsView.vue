@@ -9,20 +9,27 @@ import {
   isSignalStep,
   runStepsOf,
   signalActionLabel,
+  type AIModel,
   type SignalRunInputs,
   type Workflow,
 } from '@/api/client'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ChatComposer from '@/components/ChatComposer.vue'
+import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
+import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import SignalFields from '@/components/SignalFields.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
+import { useModelPreferences } from '@/composables/useModelPreferences'
+import { useRuntimeInfo } from '@/composables/useRuntimeInfo'
 import { pickProvider, settings } from '@/stores/settings'
 import { refreshChats } from '@/stores/chats'
 
 const router = useRouter()
+const { effectiveModelId } = useModelPreferences()
+const { loadRuntimeInfo } = useRuntimeInfo()
 const providers = ref<string[]>([])
 const provider = ref('')
 const workflows = ref<Workflow[]>([])
@@ -62,6 +69,7 @@ watch(workflowId, () => {
 })
 
 onMounted(async () => {
+  void loadRuntimeInfo()
   try {
     const [info, catalog] = await Promise.all([api.info(), api.workflows()])
     providers.value = info.providers
@@ -75,10 +83,17 @@ onMounted(async () => {
   composer.value?.focus()
 })
 
+function onModelChange(_modelId: string, model: AIModel | null) {
+  if (!workflow.value && model && providers.value.includes(model.provider)) {
+    provider.value = model.provider
+  }
+}
+
 async function send(content: string) {
   sending.value = true
   sendError.value = ''
   try {
+    const chosenModelId = effectiveModelId.value ?? undefined
     if (workflow.value) {
       const missingSignalStep = requiredSignalGroupSteps.value.find((step) => !signalGroups.value[step.id])
       if (missingSignalStep) {
@@ -94,17 +109,31 @@ async function send(content: string) {
             signalAllowWrites: signalAllowWrites.value,
           }
         : undefined
-      const { id } = await api.startRun(
-        workflow.value.id,
-        { brief: content },
-        workspace.value,
-        {
-          repo: needsRepo.value ? githubRepo.value : undefined,
-          pullRequests: numbers,
-        },
-        { project: jiraProject.value, issues: jiraIssues.value },
-        signalPayload,
-      )
+      const { id } = chosenModelId
+        ? await api.startRun(
+            workflow.value.id,
+            { brief: content },
+            workspace.value,
+            {
+              repo: needsRepo.value ? githubRepo.value : undefined,
+              pullRequests: numbers,
+            },
+            { project: jiraProject.value, issues: jiraIssues.value },
+            signalPayload,
+            undefined,
+            { modelId: chosenModelId },
+          )
+        : await api.startRun(
+            workflow.value.id,
+            { brief: content },
+            workspace.value,
+            {
+              repo: needsRepo.value ? githubRepo.value : undefined,
+              pullRequests: numbers,
+            },
+            { project: jiraProject.value, issues: jiraIssues.value },
+            signalPayload,
+          )
       await router.push({ name: 'run', params: { id } })
     } else {
       const { id } = await api.createChat(provider.value, content)
@@ -130,6 +159,15 @@ async function send(content: string) {
       <p v-if="loading" data-testid="chats-loading" aria-busy="true" class="muted center">Loading…</p>
       <p v-else-if="loadError" role="alert" class="error center" data-testid="chats-load-error">Could not load: {{ loadError }}</p>
       <template v-else>
+        <RuntimeAccessBanner class="workspace-row" />
+        <div class="model-row">
+          <ModelSelector
+            id="chats-model-select"
+            :workflow-steps="workflow ? runSteps : undefined"
+            :disabled="sending"
+            @change="onModelChange"
+          />
+        </div>
         <WorkspacePicker
           v-if="workflow"
           v-model="workspace"
@@ -236,6 +274,14 @@ async function send(content: string) {
 .workspace-row {
   width: 100%;
   margin-bottom: 0.75rem;
+}
+.model-row {
+  width: 100%;
+  margin-bottom: 0.75rem;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
 }
 .home {
   min-height: 100%;

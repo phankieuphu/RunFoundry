@@ -5,38 +5,86 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
+// Commands select what the binary does. A bare invocation (with or without
+// server flags) is CommandStart.
+const (
+	CommandStart          = "start"
+	CommandStop           = "stop"
+	CommandRestart        = "restart"
+	CommandStatus         = "status"
+	CommandLogs           = "logs"
+	CommandProvider       = "provider"        // -provider: one stdin prompt, in the foreground
+	CommandCheckProviders = "check-providers" // -check-providers, in the foreground
+)
+
+// Defaults of the service lifecycle commands.
+const (
+	DefaultReadyTimeout = 15 * time.Second
+	DefaultStopTimeout  = 30 * time.Second
+	DefaultLogLines     = 100
+)
+
+// The environment variables that configure the service.
+const (
+	EnvLive       = "RUNFOUNDRY_LIVE"
+	EnvFullAccess = "RUNFOUNDRY_FULL_ACCESS"
+	EnvAuthToken  = "RUNFOUNDRY_AUTH_TOKEN"
+)
+
 type Config struct {
+	// Command is one of the Command constants.
+	Command string `json:"command"`
+	// Foreground keeps start attached to the terminal instead of running
+	// RunFoundry as a detached background service.
+	Foreground bool `json:"foreground"`
+	// ReadyTimeout bounds how long start waits for the service to listen;
+	// StopTimeout how long stop and restart wait for it to shut down.
+	ReadyTimeout time.Duration `json:"readyTimeout"`
+	StopTimeout  time.Duration `json:"stopTimeout"`
+	// LogLines and Follow configure the logs command.
+	LogLines int  `json:"logLines"`
+	Follow   bool `json:"follow"`
+
 	// Provider runs one stdin prompt with this provider instead of serving.
-	Provider       string
-	Timeout        time.Duration
-	Bind           string
-	Port           int
-	AuthToken      string
-	WorkflowsDir   string
-	Database       string
-	Live           bool
-	CheckProviders bool
+	Provider       string        `json:"provider"`
+	Timeout        time.Duration `json:"timeout"`
+	Bind           string        `json:"bind"`
+	Port           int           `json:"port"`
+	AuthToken      string        `json:"authToken"`
+	WorkflowsDir   string        `json:"workflowsDir"`
+	Database       string        `json:"database"`
+	Live           bool          `json:"live"`
+	CheckProviders bool          `json:"checkProviders"`
 	// FullAccess runs the provider CLIs without sandbox or permission
 	// checks, so agents can edit files and run commands.
-	FullAccess bool
+	FullAccess bool `json:"fullAccess"`
 	// MaxParallel limits how many steps of a run call providers at once.
-	MaxParallel int
+	MaxParallel int `json:"maxParallel"`
 	// SignalURL is the address of an externally managed signal-cli daemon
 	// (SIGNAL_CLI_URL); empty leaves Signal unconfigured. SignalAccount
 	// (SIGNAL_CLI_ACCOUNT) is the account it sends as; empty uses the
 	// daemon's only account. Both are checked when Signal is used, so a bad
 	// value never stops the app from starting.
-	SignalURL     string
-	SignalAccount string
+	SignalURL     string `json:"signalUrl"`
+	SignalAccount string `json:"signalAccount"`
 	// SignalAttachmentsDir (SIGNAL_ATTACHMENTS_DIR) is the only folder
 	// Signal steps may attach files from; the signal-cli daemon must be able
 	// to read it at the same path. Empty refuses every attachment.
-	SignalAttachmentsDir string
+	SignalAttachmentsDir string `json:"signalAttachmentsDir"`
+
+	// Ready, when set, is called with the server's address once it listens
+	// and before it serves. It is set by the service manager, never parsed.
+	Ready func(address string) `json:"-"`
+	// sources records where each persisted setting came from: "flag",
+	// "env" or "" for the built-in default.
+	sources map[string]string
 }
 
 // The environment variables that configure Signal.
@@ -49,39 +97,284 @@ const (
 // ErrUsage means the arguments were invalid; usage has already been printed.
 var ErrUsage = errors.New("invalid arguments")
 
-// Load parses command-line arguments. It returns flag.ErrHelp for -h.
+// ServiceSettings is the non-secret configuration a background service was
+// last started with. start and restart reuse it for every setting not given
+// on the command line or in the environment, so an explicit opt-out (for
+// example --no-full-access) survives a restart.
+type ServiceSettings struct {
+	Live         bool          `json:"live"`
+	FullAccess   bool          `json:"fullAccess"`
+	Bind         string        `json:"bind"`
+	Port         int           `json:"port"`
+	WorkflowsDir string        `json:"workflowsDir"`
+	MaxParallel  int           `json:"maxParallel"`
+	Timeout      time.Duration `json:"timeout"`
+}
+
+// Settings returns the persistable part of cfg.
+func (c Config) Settings() ServiceSettings {
+	return ServiceSettings{Live: c.Live, FullAccess: c.FullAccess, Bind: c.Bind, Port: c.Port,
+		WorkflowsDir: c.WorkflowsDir, MaxParallel: c.MaxParallel, Timeout: c.Timeout}
+}
+
+const usageText = `Usage:
+  runfoundry [start] [flags]        start RunFoundry as a background service (live, full access)
+  runfoundry start --foreground     run attached to this terminal; Ctrl+C stops it
+  runfoundry stop                   shut the background service down gracefully
+  runfoundry restart [flags]        stop, then start with the previous settings plus any flags given
+  runfoundry status                 report whether the service runs, its URL and access mode
+  runfoundry logs [-n 100] [--follow]
+                                    print the service's recent (redacted) log; --follow streams it
+  runfoundry -provider codex < prompt.txt
+                                    run one prompt with a provider CLI, in the foreground
+  runfoundry -check-providers       report installed provider CLIs and their sign-in status
+
+Start defaults to -live and -full-access: AI providers can edit files and run
+commands without sandbox or permission checks. Use --no-full-access (or
+-full-access=false, or RUNFOUNDRY_FULL_ACCESS=false) to keep them read-only;
+-live=false starts demo mode. Settings not given again are reused from the
+previous start, so restart keeps a restricted configuration.
+
+Flags:
+`
+
+// Load parses command-line arguments and the environment. It returns
+// flag.ErrHelp for -h, and ErrUsage (after printing why) for invalid ones.
 func Load(name string, args []string, output io.Writer) (Config, error) {
-	var cfg Config
-	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	cfg := Config{Command: CommandStart, ReadyTimeout: DefaultReadyTimeout, StopTimeout: DefaultStopTimeout,
+		LogLines: DefaultLogLines, sources: make(map[string]string)}
+	command := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		command, args = args[0], args[1:]
+		switch command {
+		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs:
+			cfg.Command = command
+		case "help":
+			fmt.Fprint(output, usageText)
+			return cfg, flag.ErrHelp
+		default:
+			fmt.Fprintf(output, "unknown command %q\n\n", command)
+			fmt.Fprint(output, usageText)
+			return cfg, ErrUsage
+		}
+	}
+	flags := flag.NewFlagSet(strings.TrimSpace(name+" "+command), flag.ContinueOnError)
 	flags.SetOutput(output)
-	flags.StringVar(&cfg.Provider, "provider", "", "run one stdin prompt with codex, claude, or antigravity")
-	flags.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "maximum time for the provider step")
-	flags.StringVar(&cfg.Bind, "bind", "127.0.0.1", "network interface to bind to (defaults to localhost; set explicitly for LAN access)")
-	flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
-	flags.StringVar(&cfg.AuthToken, "auth-token", "", "optional bearer token required for /api/* requests (or set RUNFOUNDRY_AUTH_TOKEN)")
-	flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
-	flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $RUNFOUNDRY_DATABASE_URL, $DATABASE_URL, then postgres://localhost:5432/runfoundry)")
-	flags.BoolVar(&cfg.Live, "live", false, "use signed-in provider CLIs in the web app")
-	flags.BoolVar(&cfg.FullAccess, "full-access", false, "let provider CLIs edit files and run any command, with no sandbox or permission checks (dangerous)")
-	flags.IntVar(&cfg.MaxParallel, "max-parallel", 4, "maximum steps of one run that call providers at the same time")
-	flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
-	flags.Usage = func() {
-		fmt.Fprintln(output, "Usage: go run ./cmd/server [-live] or go run ./cmd/server -provider codex < prompt.txt")
+	usage := func() {
+		fmt.Fprint(output, usageText)
 		flags.PrintDefaults()
 	}
+	flags.Usage = usage
+	fail := func(format string, a ...any) (Config, error) {
+		fmt.Fprintf(output, "error: "+format+"\n\n", a...)
+		usage()
+		return cfg, ErrUsage
+	}
+
+	serverFlags := cfg.Command == CommandStart || cfg.Command == CommandRestart
+	var noFullAccess bool
+	switch cfg.Command {
+	case CommandStart, CommandRestart:
+		flags.DurationVar(&cfg.Timeout, "timeout", 2*time.Minute, "maximum time for the provider step")
+		flags.StringVar(&cfg.Bind, "bind", "127.0.0.1", "network interface to bind to (defaults to localhost; set explicitly for LAN access)")
+		flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
+		flags.StringVar(&cfg.AuthToken, "auth-token", "", "optional bearer token required for /api/* requests (or set "+EnvAuthToken+")")
+		flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
+		flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $RUNFOUNDRY_DATABASE_URL, $DATABASE_URL, then postgres://localhost:5432/runfoundry)")
+		flags.BoolVar(&cfg.Live, "live", true, "use signed-in provider CLIs; -live=false runs demo providers (or set "+EnvLive+")")
+		flags.BoolVar(&cfg.FullAccess, "full-access", true, "let provider CLIs edit files and run any command, with no sandbox or permission checks (dangerous; or set "+EnvFullAccess+"; with -provider it defaults to false)")
+		flags.BoolVar(&noFullAccess, "no-full-access", false, "keep provider CLIs sandboxed (same as -full-access=false)")
+		flags.IntVar(&cfg.MaxParallel, "max-parallel", 4, "maximum steps of one run that call providers at the same time")
+		flags.DurationVar(&cfg.ReadyTimeout, "ready-timeout", DefaultReadyTimeout, "how long start waits for the background service to become ready")
+		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long restart waits for the running service to shut down")
+		if cfg.Command == CommandStart {
+			flags.BoolVar(&cfg.Foreground, "foreground", false, "run attached to this terminal instead of in the background")
+		}
+		if command == "" {
+			flags.StringVar(&cfg.Provider, "provider", "", "run one stdin prompt with codex, claude, or antigravity, in the foreground")
+			flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
+		}
+	case CommandStop:
+		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a graceful shutdown")
+	case CommandLogs:
+		flags.IntVar(&cfg.LogLines, "n", DefaultLogLines, "number of recent lines to print")
+		flags.BoolVar(&cfg.Follow, "follow", false, "keep printing new lines until interrupted")
+		flags.BoolVar(&cfg.Follow, "f", false, "short for -follow")
+	}
+
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return cfg, err
 		}
 		return cfg, ErrUsage
 	}
-	if flags.NArg() != 0 || cfg.Timeout <= 0 || cfg.MaxParallel < 1 || cfg.Port < 0 || cfg.Port > 65535 || (cfg.CheckProviders && cfg.Provider != "") ||
-		(cfg.FullAccess && !cfg.Live && cfg.Provider == "") {
-		flags.Usage()
-		return cfg, ErrUsage
+	if flags.NArg() != 0 {
+		return fail("unexpected argument %q", flags.Arg(0))
 	}
-	cfg.SignalURL = strings.TrimSpace(os.Getenv(EnvSignalURL))
-	cfg.SignalAccount = strings.TrimSpace(os.Getenv(EnvSignalAccount))
-	cfg.SignalAttachmentsDir = strings.TrimSpace(os.Getenv(EnvSignalAttachmentsDir))
+	set := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if cfg.Command == CommandLogs && cfg.LogLines < 0 {
+		return fail("-n must not be negative")
+	}
+	if cfg.ReadyTimeout <= 0 || cfg.StopTimeout <= 0 {
+		return fail("timeouts must be positive")
+	}
+	if !serverFlags {
+		return cfg, nil
+	}
+	if cfg.Timeout <= 0 || cfg.MaxParallel < 1 || cfg.Port < 0 || cfg.Port > 65535 {
+		return fail("-timeout must be positive, -max-parallel at least 1 and -port between 0 and 65535")
+	}
+
+	// One-shot foreground modes keep their original semantics: full access
+	// only when asked for, and no service settings.
+	if cfg.CheckProviders || cfg.Provider != "" {
+		if cfg.CheckProviders && cfg.Provider != "" {
+			return fail("-check-providers and -provider cannot be combined")
+		}
+		if noFullAccess && set["full-access"] && cfg.FullAccess {
+			return fail("-full-access and --no-full-access conflict")
+		}
+		cfg.FullAccess = set["full-access"] && cfg.FullAccess && !noFullAccess
+		cfg.Command = CommandProvider
+		if cfg.CheckProviders {
+			cfg.Command = CommandCheckProviders
+		}
+		cfg.loadSignalEnv()
+		return cfg, nil
+	}
+
+	for _, name := range []string{"bind", "port", "workflows", "max-parallel", "timeout", "live", "full-access"} {
+		if set[name] {
+			cfg.sources[name] = "flag"
+		}
+	}
+	if noFullAccess {
+		if set["full-access"] && cfg.FullAccess {
+			return fail("-full-access and --no-full-access conflict; choose one")
+		}
+		cfg.FullAccess = false
+		cfg.sources["full-access"] = "flag"
+	}
+	if !set["live"] {
+		if value, ok, err := envBool(EnvLive); err != nil {
+			return fail("%v", err)
+		} else if ok {
+			cfg.Live = value
+			cfg.sources["live"] = "env"
+		}
+	}
+	if cfg.sources["full-access"] == "" {
+		if value, ok, err := envBool(EnvFullAccess); err != nil {
+			return fail("%v", err)
+		} else if ok {
+			cfg.FullAccess = value
+			cfg.sources["full-access"] = "env"
+		}
+	}
+	if err := cfg.reconcileAccess(); err != nil {
+		return fail("%v", err)
+	}
+	cfg.loadSignalEnv()
 	return cfg, nil
+}
+
+func (c *Config) loadSignalEnv() {
+	c.SignalURL = strings.TrimSpace(os.Getenv(EnvSignalURL))
+	c.SignalAccount = strings.TrimSpace(os.Getenv(EnvSignalAccount))
+	c.SignalAttachmentsDir = strings.TrimSpace(os.Getenv(EnvSignalAttachmentsDir))
+}
+
+// reconcileAccess turns full access off in demo mode unless it was asked
+// for explicitly, which is an error: full access needs live providers.
+func (c *Config) reconcileAccess() error {
+	if c.Live || !c.FullAccess {
+		return nil
+	}
+	if c.sources["full-access"] != "" {
+		return fmt.Errorf("full access needs live providers; drop -live=false or add --no-full-access")
+	}
+	c.FullAccess = false
+	return nil
+}
+
+// ApplySettings fills every service setting that was not given on the
+// command line or in the environment from previous, the settings the
+// service was last started with. It does nothing for other commands or
+// when previous is nil.
+func (c *Config) ApplySettings(previous *ServiceSettings) error {
+	if previous == nil || (c.Command != CommandStart && c.Command != CommandRestart) {
+		return nil
+	}
+	if c.sources == nil {
+		c.sources = make(map[string]string)
+	}
+	unset := func(name string) bool { return c.sources[name] == "" }
+	if unset("live") {
+		c.Live = previous.Live
+	}
+	if unset("full-access") {
+		c.FullAccess = previous.FullAccess
+	}
+	if unset("bind") && previous.Bind != "" {
+		c.Bind = previous.Bind
+	}
+	if unset("port") && previous.Port >= 0 && previous.Port <= 65535 {
+		c.Port = previous.Port
+	}
+	if unset("workflows") {
+		c.WorkflowsDir = previous.WorkflowsDir
+	}
+	if unset("max-parallel") && previous.MaxParallel >= 1 {
+		c.MaxParallel = previous.MaxParallel
+	}
+	if unset("timeout") && previous.Timeout > 0 {
+		c.Timeout = previous.Timeout
+	}
+	return c.reconcileAccess()
+}
+
+// Explicit reports whether setting (a flag name such as "full-access") was
+// given on the command line or in the environment.
+func (c Config) Explicit(setting string) bool { return c.sources[setting] != "" }
+
+// EffectiveAuthToken is -auth-token, or RUNFOUNDRY_AUTH_TOKEN when unset.
+func (c Config) EffectiveAuthToken() string {
+	if c.AuthToken != "" {
+		return c.AuthToken
+	}
+	return os.Getenv(EnvAuthToken)
+}
+
+// IsLoopback reports whether bind only accepts connections from this
+// machine. Empty means the default, 127.0.0.1.
+func IsLoopback(bind string) bool {
+	if bind == "" || strings.EqualFold(bind, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(bind, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// CheckExposure refuses full access on an address other machines can reach
+// unless API requests need a bearer token: otherwise anyone on the network
+// could make the agents run any command.
+func CheckExposure(bind string, live, fullAccess bool, authToken string) error {
+	if live && fullAccess && !IsLoopback(bind) && authToken == "" {
+		return fmt.Errorf("refusing to start with full access on non-loopback address %q without an auth token; set -auth-token or %s, bind to 127.0.0.1, or use --no-full-access", bind, EnvAuthToken)
+	}
+	return nil
+}
+
+func envBool(name string) (value, ok bool, err error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return false, false, nil
+	}
+	value, err = strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, false, fmt.Errorf("%s must be true or false, got %q", name, raw)
+	}
+	return value, true, nil
 }

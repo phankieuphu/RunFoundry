@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
-import { api, errorMessage, type Chat } from '@/api/client'
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { api, errorMessage, type Chat, type Run } from '@/api/client'
 import ChatComposer from '@/components/ChatComposer.vue'
+import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import RichMessage from '@/components/RichMessage.vue'
+import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
+import StateBadge from '@/components/StateBadge.vue'
+import SuperviseRunButton from '@/components/SuperviseRunButton.vue'
+import SupervisionStatus from '@/components/SupervisionStatus.vue'
+import { useModelPreferences } from '@/composables/useModelPreferences'
+import { useSupervision } from '@/composables/useSupervision'
 import { refreshChats } from '@/stores/chats'
 
 const props = defineProps<{ id: string }>()
@@ -12,7 +19,12 @@ const props = defineProps<{ id: string }>()
 // fallback when the stream cannot be opened.
 const POLL_MS = 1000
 
+const { findModelLabel } = useModelPreferences()
+const { applySupervision, loadSupervision } = useSupervision()
+
 const chat = ref<Chat | null>(null)
+const associatedRun = ref<Run | null>(null)
+const associatedRunError = ref('')
 const loadError = ref('')
 const draft = ref('')
 const sending = ref(false)
@@ -22,7 +34,75 @@ const bottom = useTemplateRef<HTMLElement>('bottom')
 const composer = useTemplateRef<InstanceType<typeof ChatComposer>>('composer')
 let timer: ReturnType<typeof setTimeout> | undefined
 let stopWatching: (() => void) | undefined
+let stopWatchingRun: (() => void) | undefined
+let runAbortController: AbortController | null = null
+let chatSeq = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Only expose run actions when the chat entity has an explicit associated runId. */
+const associatedRunId = computed(() => {
+  const id = chat.value?.runId?.trim()
+  return id ? id : null
+})
+
+function shortId(id: string): string {
+  return id.length > 12 ? id.slice(0, 12) : id
+}
+
+function stopRunWatch() {
+  stopWatchingRun?.()
+  stopWatchingRun = undefined
+  if (runAbortController) {
+    runAbortController.abort()
+    runAbortController = null
+  }
+}
+
+async function refreshAssociatedRun(runId: string, seq: number) {
+  try {
+    const fresh = await api.run(runId)
+    if (seq !== chatSeq || associatedRunId.value !== runId) return
+    associatedRun.value = fresh
+    associatedRunError.value = ''
+    if (fresh.supervision) applySupervision(fresh.supervision, { force: true })
+  } catch (e) {
+    if (seq !== chatSeq || associatedRunId.value !== runId) return
+    associatedRunError.value = errorMessage(e)
+  }
+}
+
+function watchAssociatedRun(runId: string) {
+  stopRunWatch()
+  associatedRun.value = null
+  associatedRunError.value = ''
+  const seq = chatSeq
+  runAbortController = new AbortController()
+  stopWatchingRun = api.watchRun(runId, {
+    snapshot(value) {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      associatedRun.value = value
+      associatedRunError.value = ''
+      if (value.supervision) applySupervision(value.supervision)
+    },
+    text() {
+      // Output streaming is viewed on the full Run screen.
+    },
+    supervision(value) {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      applySupervision(value)
+    },
+    reconnect() {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      void refreshAssociatedRun(runId, seq)
+      void loadSupervision(runId, runAbortController?.signal)
+    },
+    failed() {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      stopWatchingRun = undefined
+      void refreshAssociatedRun(runId, seq)
+    },
+  })
+}
 
 // show replaces the chat and keeps the view at the latest message.
 async function show(value: Chat) {
@@ -130,14 +210,35 @@ function formatTime(value: string): string {
 watch(
   () => props.id,
   () => {
+    chatSeq++
     chat.value = null
+    associatedRun.value = null
+    associatedRunError.value = ''
+    stopRunWatch()
     clearTimeout(timer)
     startWatching()
   },
   { immediate: true },
 )
+
+watch(
+  associatedRunId,
+  (runId) => {
+    if (!runId) {
+      stopRunWatch()
+      associatedRun.value = null
+      associatedRunError.value = ''
+      return
+    }
+    watchAssociatedRun(runId)
+  },
+  { immediate: true },
+)
+
 onBeforeUnmount(() => {
+  chatSeq++
   stopWatching?.()
+  stopRunWatch()
   clearTimeout(timer)
   clearTimeout(copiedTimer)
 })
@@ -156,6 +257,57 @@ onBeforeUnmount(() => {
 
   <div class="chat-page" data-testid="chat-page">
     <div class="chat">
+      <RuntimeAccessBanner class="chat-banner" />
+
+      <div class="chat-controls" data-testid="chat-model-bar">
+        <ModelSelector
+          id="chat-model-select"
+          compact
+          :disabled="sending || Boolean(chat?.pending)"
+        />
+      </div>
+
+      <section
+        v-if="associatedRunId"
+        class="associated-run-card"
+        aria-label="Associated run"
+        data-testid="chat-associated-run"
+      >
+        <div class="associated-run-head">
+          <div class="associated-run-meta">
+            <RouterLink
+              :to="{ name: 'run', params: { id: associatedRunId } }"
+              class="associated-run-id"
+              data-testid="chat-associated-run-link"
+            >
+              Run #{{ shortId(associatedRunId) }}
+            </RouterLink>
+            <StateBadge v-if="associatedRun" :state="associatedRun.state" />
+          </div>
+          <p v-if="associatedRun?.selectedModelId" class="associated-run-model" data-testid="chat-associated-run-model">
+            Model: <span>{{ findModelLabel(associatedRun.selectedModelId) || associatedRun.selectedModelId }}</span>
+          </p>
+        </div>
+
+        <p v-if="associatedRunError" role="alert" class="associated-run-error" data-testid="chat-associated-run-error">
+          Could not load run details: {{ associatedRunError }}
+        </p>
+
+        <div class="associated-run-actions">
+          <SuperviseRunButton
+            :run-id="associatedRunId"
+            :supervision="associatedRun?.supervision"
+            :auto-load="!associatedRun?.supervision"
+          />
+        </div>
+
+        <SupervisionStatus
+          :run-id="associatedRunId"
+          :supervision="associatedRun?.supervision"
+          :show-view-run="true"
+        />
+      </section>
+
       <p v-if="!chat && loadError" role="alert" class="notice error" data-testid="chat-load-error">Could not load chat: {{ loadError }}</p>
       <p v-else-if="!chat" aria-busy="true" class="notice muted" data-testid="chat-loading">Loading…</p>
       <template v-else>
@@ -273,6 +425,68 @@ onBeforeUnmount(() => {
   max-width: var(--app-content-width);
   margin: 0 auto;
   padding: 1.25rem 1.25rem 3rem;
+}
+.chat-banner {
+  margin-bottom: 0.85rem;
+}
+.chat-controls {
+  margin-bottom: 1rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+}
+.associated-run-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-bottom: 1.25rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  box-shadow: var(--app-shadow-sm);
+}
+.associated-run-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.associated-run-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.associated-run-id {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--app-text);
+  text-decoration: none;
+}
+.associated-run-id:hover {
+  text-decoration: underline;
+}
+.associated-run-model {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--app-muted);
+}
+.associated-run-model span {
+  color: var(--app-text);
+  font-weight: 500;
+}
+.associated-run-error {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--app-danger);
+}
+.associated-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
 }
 .scroll-anchor {
   height: 1px;

@@ -51,10 +51,13 @@ Requires PostgreSQL 15+ running locally (no Go or Node.js required — the Vue 3
 ```sh
 brew install phankieuphu/tap/runfoundry
 createdb runfoundry              # create the local Postgres database once
-runfoundry                       # demo mode at http://127.0.0.1:7340
 runfoundry -check-providers      # verify installed & signed-in AI CLIs
-runfoundry -live -full-access    # live mode with your signed-in AI CLIs
+runfoundry                       # background service at http://127.0.0.1:7340: live, FULL ACCESS
+runfoundry status                # URL, PID, mode and access
+runfoundry stop
 ```
+
+`runfoundry` (the same as `runfoundry start` or `runfoundry -live -full-access`) starts a detached background service with your signed-in AI CLIs and **full access**: agents can edit files and run commands without a sandbox (see [Full access](#full-access-agents-can-write-and-run-commands)). Use `runfoundry restart --no-full-access` for read-only agents and `runfoundry restart -live=false` for demo mode with sample answers. See [Running RunFoundry as a service](#running-runfoundry-as-a-service).
 
 Prebuilt `.tar.gz` binaries for macOS (`arm64` / `amd64`) and Linux (`arm64` / `amd64`) are also available on the [GitHub Releases](https://github.com/phankieuphu/RunFoundry/releases) page.
 
@@ -91,11 +94,13 @@ Requirements: Go 1.27+, Postgres 15+ running locally. To use real providers, ins
 ```sh
 make db-create        # create the runfoundry database once (or set DATABASE_URL / RUNFOUNDRY_DATABASE_URL)
 make build            # build embedded UI + standalone ./bin/runfoundry binary
-make run              # demo mode, sample responses, http://127.0.0.1:7340
+make run              # demo mode, sample responses, http://127.0.0.1:7340 (in the foreground)
 make check-providers  # see which CLIs are installed and signed in
 make run-live         # use the real CLIs, with full access (see Full access)
 make run-live-readonly  # real CLIs, read-only sandbox
 ```
+
+The `make run*` targets run `runfoundry start --foreground`, attached to the terminal; Ctrl+C stops them.
 
 Working on the web UI:
 
@@ -110,11 +115,34 @@ make build            # builds the UI, then the single Go binary with the UI ins
 | Database | `-db` flag, `RUNFOUNDRY_DATABASE_URL` or `DATABASE_URL` | `postgres://localhost:5432/runfoundry?sslmode=disable` |
 | Port | `-port` / `make run PORT=7341` | `7340` |
 | Workflow files | `-workflows ./workflows` / `make run-dev` | workflows bundled into the binary |
-| Real providers | `-live` / `make run-live` | demo providers with sample answers |
-| Agent permissions | `-full-access` (needs `-live`); `make run-live` sets it, `make run-live-readonly` doesn't | read-only (see [Full access](#full-access-agents-can-write-and-run-commands)) |
+| Real providers | `-live` / `-live=false` / `RUNFOUNDRY_LIVE` | `runfoundry start`: live; `make run`: demo providers with sample answers |
+| Agent permissions | `-full-access` (needs live) / `--no-full-access` / `RUNFOUNDRY_FULL_ACCESS`; `make run-live` sets it, `make run-live-readonly` doesn't | `runfoundry start`: full access; `-provider`: read-only (see [Full access](#full-access-agents-can-write-and-run-commands)) |
 | Parallel steps per run | `-max-parallel` | `4` |
 
-Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make help` to list all targets. The **Run and Debug** panel in VS Code has the same launch modes.
+Flags beat the environment, which beats the settings of the previous background start, which beat the defaults. Demo and live runs are stored in separate schemas, `demo` and `live`. Run `make help` to list all targets. The **Run and Debug** panel in VS Code has the same launch modes.
+
+### Running RunFoundry as a service
+
+```sh
+runfoundry                          # = runfoundry start: detached background service, live, full access
+runfoundry start --no-full-access   # read-only agents (also -full-access=false or RUNFOUNDRY_FULL_ACCESS=false)
+runfoundry start -live=false        # demo mode; full access is off
+runfoundry start --foreground       # attached to this terminal; Ctrl+C stops it
+runfoundry restart [flags]          # stop, then start with the previous settings plus the flags given
+runfoundry status                   # running / stopped / unhealthy, URL, PID, mode, full access (exit 0 running, 3 stopped)
+runfoundry logs [-n 100] [--follow] # the service's redacted log; Ctrl+C stops following, not the service
+runfoundry stop                     # graceful shutdown (-stop-timeout 30s); running steps are saved as interrupted
+```
+
+- **Detached.** `start` launches the service in a new session with no terminal, waits until it listens (`-ready-timeout`, 15 s), prints its URL, mode and access, and returns. Ctrl+C in that terminal, or closing it, does not stop the service. `-provider` and `-check-providers` still run in the foreground.
+- **One instance per user.** An exclusive OS lock in the state directory decides which process is the service; a second `start` reports the running one (and fails when its access settings differ from the requested ones). `start`, `stop` and `restart` are serialized. Separate instances need separate `RUNFOUNDRY_STATE_DIR`s.
+- **Settings survive restarts.** Every setting not given again (live, full access, bind, port, workflows, max-parallel, timeout) is taken from the previous background start, so `restart` after `--no-full-access` stays read-only. Secrets (`-auth-token`, `-db`) are never saved; they reach the service through a private pipe, not its command line or environment.
+- **State directory** (mode `0700`): `~/Library/Application Support/RunFoundry` on macOS, `$XDG_STATE_HOME/runfoundry` or `~/.local/state/runfoundry` on Linux, or `$RUNFOUNDRY_STATE_DIR`. It holds `service.lock`, `service.json` (PID, instance ID, start time, address, live, full access; no secrets), `service-config.json`, the owner-only `control.sock` with its secret, and `logs/` (`runfoundry.log`, rotated at 10 MB, 5 kept, `0600`; authorization headers, tokens, keys and URL passwords are redacted; `crash.log` holds output written outside the log).
+- **Stopping is safe.** `stop` asks the instance over its authenticated control socket and waits for the lock to be released; it never kills a process found through a stored PID. Metadata left by a crash is cleaned up by the next `status`, `stop` or `start`.
+- **Full access needs a token off loopback.** With full access RunFoundry refuses to bind to a non-loopback address unless `-auth-token` or `RUNFOUNDRY_AUTH_TOKEN` is set.
+- Linux and macOS only; the service does not start again after a reboot.
+
+### Operating runs
 
 Operating runs from the terminal (needs `curl` and `jq`; `RF_URL` changes the server):
 
@@ -315,11 +343,14 @@ How it is served and built:
 
 ## HTTP API
 
-JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"error": "message"}` with a 4xx or 5xx status. Rows marked *(planned)* are not built yet.
+JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"error": "message"}` with a 4xx or 5xx status; the model, preference and supervision endpoints add a stable `code` (`{"error", "code"}`, see [docs/api.md](docs/api.md#error-codes)). The full contract of those endpoints is in [docs/openapi.yaml](docs/openapi.yaml). Rows marked *(planned)* are not built yet.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/info` | App mode and chat providers: `{live, providers}` |
+| `GET` | `/api/info` | App mode, full access and chat providers: `{live, fullAccess, providers}` |
+| `GET` | `/api/models` | Models you can choose for new runs: `{models: [{id, name, provider, available, isDefault, capabilities, unavailableReason?}]}`. The built-in catalog is Claude Opus, Sonnet and Haiku plus each other CLI's default model; `~/.config/runfoundry/models.json` (`{"models": [{id, name, provider, providerModel, isDefault?, capabilities?}]}`) replaces it. Provider availability is checked at most every 5 minutes |
+| `GET` | `/api/preferences/model` | Your saved model: `{modelId, updatedAt}` (both `null` when none) |
+| `PUT` | `/api/preferences/model` | Save `{modelId}` → `200 {modelId, updatedAt}`; `422` `INVALID_MODEL` or `MODEL_UNAVAILABLE`. It applies to runs started afterwards |
 | `GET` | `/api/workflows` | Catalog: id, version, retries, steps, and `runSteps` (with Run workflow steps expanded); name, description and mode later |
 | `GET` | `/api/workflows/{id}` | One workflow, same shape; `inputs` for the form later |
 | `POST` | `/api/workflows` | Create a workflow from `{yaml}` → `201` with the workflow; validated like a run start |
@@ -333,7 +364,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
 | `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?, supervise?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `supervise: false` turns the [supervisor](#step-status-and-the-supervisor) off (it is on by default); `version` added with versioned workflows |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?, supervise?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `supervise: false` turns the [supervisor](#step-status-and-the-supervisor) off (it is on by default); `modelId` picks a model from `/api/models` for the run's steps of that provider (otherwise your saved preference, if any). A step's own `model` always wins. The response adds `status`, `selectedModelId`, `effectiveModels` (step ID → model) and `supervision` when those features are served; `422` `MODEL_INCOMPATIBLE` when `modelId` fits no step; `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
 | `GET` | `/api/github/accounts` | Every account `gh` is signed in to for github.com: `[{login, active}]` |
@@ -345,8 +376,11 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `GET` | `/api/integrations/signal/status` | `{configured, reachable, account, liveWritesEnabled}`; always `200`. `account` is masked (`+••••4567`) |
 | `GET` | `/api/integrations/signal/groups` | `[{id, name}]`: groups the account is a member of and has not blocked, sorted by name; `503` when Signal is not set up or the daemon is down, `504` on timeout |
 | `POST` | `/api/integrations/signal/test` | `{groupId, allowWrites?}` → `{timestamp, target, dryRun}`. Sends a fixed test message to an eligible group only with `-live` and `allowWrites: true`; otherwise a preview (`timestamp: 0`, `dryRun: true`) |
-| `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
-| `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)) |
+| `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs, `selectedModelId`, `effectiveModels` and `supervision`; decisions later |
+| `POST` | `/api/runs/{id}/supervise` | Turn the supervisor on for an existing run → `202` with the new session, `200` with the same session when repeated; `409` `RUN_NOT_ELIGIBLE` for a completed or canceled run, `503` `PROVIDER_UNAVAILABLE` without the supervisor's provider. A running run adopts it at once (it also decides about steps that already failed); a failed or interrupted run runs again, with the supervisor deciding first about its stopped agent steps; a paused run keeps it for when it resumes |
+| `GET` | `/api/runs/{id}/supervision` | `{runId, sessionId, status, eligible, reason, revision, updatedAt}`; `status` is `inactive`, `starting`, `active`, `waiting_for_user`, `completed` or `failed` |
+| `POST` | `/api/runs/{id}/supervision/retry` | Retry a failed activation: `{expectedRevision}` → `202`; `409` `STALE_REVISION` or `RUN_NOT_ELIGIBLE` |
+| `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)); snapshots include `supervision`, and a `supervision.updated` event follows each snapshot whose supervision changed |
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
 | `POST` | `/api/runs/{id}/pause` | Pause the active run: stop its steps, keep it resumable → `204` |
 | `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
@@ -618,7 +652,7 @@ A run can use a local folder as its **workspace**, chosen with **Choose folder�
 
 #### Full access (agents can write and run commands)
 
-`make run-live` (and **Server (live)** in VS Code) starts the app with `-live -full-access`, so agents can change code: edit files, run `git`, tests and package managers, and push. Use `make run-live-readonly` for the read-only sandbox. With full access every provider runs without its sandbox or permission checks:
+`runfoundry` / `runfoundry start` and `make run-live` (and **Server (live)** in VS Code) start the app with `-live -full-access`, so agents can change code: edit files, run `git`, tests and package managers, and push. Use `runfoundry restart --no-full-access` or `make run-live-readonly` for the read-only sandbox. With full access every provider runs without its sandbox or permission checks:
 
 | Provider | Default | With `-full-access` |
 | --- | --- | --- |
@@ -629,7 +663,9 @@ A run can use a local folder as its **workspace**, chosen with **Choose folder�
 - It applies to **every** run and chat until the app restarts. Agents act as your user account: they can change or delete any file you can, use the network, and use your signed-in `git`/`gh`.
 - Choose the repository as the workspace; without one, steps work in a temporary folder that is deleted afterwards, so their changes are lost.
 - Only run workflows you wrote or have read. Prompt text from pull requests, Jira issues or files can steer an agent that has full access.
-- `-full-access` requires `-live` (or `-provider`).
+- `-full-access` requires live mode (or `-provider`, where it stays off unless given). `-live=false` turns the default full access off.
+- The CLI output and `runfoundry status` always show whether full access is enabled; `--no-full-access` survives `restart`.
+- With full access, binding to a non-loopback address requires an auth token.
 
 ### GitHub steps
 
@@ -905,8 +941,8 @@ erDiagram
 ## Code layout
 
 ```
-cmd/server/                 entry point, flags → config → application
-config/                     command-line flags and Signal environment
+cmd/server/                 entry point: commands (start, stop, restart, status, logs) → config → service / application
+config/                     commands, flags, environment and previous-start precedence; Signal environment
 internal/application/       composition root: wires adapters to services
 internal/domain/
   entity/                   Definition, Step, Run, Attempt, Chat, Estimate, GitHub, Jira and Signal inputs; Workflow, Pipeline (orchestrator stubs)
@@ -923,6 +959,7 @@ internal/adapters/
   database/                 models (stored JSON format), provider (connection, schema, migrations, single-instance lock)
   repository/               Postgres repositories for runs and chats
   yaml/                     workflow files: strict loader, saving your edits
+  service/                  background service: detached start, OS lock, control socket, metadata, redacted rotating logs
 web/                        Vue 3 + Vite app
   src/views/                dashboard, chats (home), chat, workflows catalog, new run, runs, run, library, agents, providers, integrations, artifacts
   src/components/           step list, workflow editor, workspace / GitHub / Jira pickers, chat composer (with file attachment), settings
@@ -959,4 +996,4 @@ Built outside these phases: workflows that run other workflows (`uses:`), reusab
 | 3 | Several runs at once | Yes: `-max-runs 3`, `-provider-limit 2`, extra runs are queued | See [Running several runs at once](#running-several-runs-at-once-planned) |
 | 4 | Workflow editor | A form editor with drag-and-drop layout and an AI drafting chat that writes YAML; workflows stay YAML files | Easier than hand-writing YAML, and the files stay easy to review in git |
 | 5 | Web UI | Vue 3 + Vite + TypeScript, Vue Router, Pico CSS, embedded in the Go binary | Small download and few dependencies |
-| 6 | Agent permissions | Read-only by default; `-full-access` turns off every CLI's sandbox and permission checks for the whole app | Coding workflows need to edit and run commands; asking per command would stall unattended runs, and only Claude can ask at all |
+| 6 | Agent permissions | `runfoundry start` defaults to full access, which turns off every CLI's sandbox and permission checks for the whole app; `--no-full-access` opts out and survives restarts; off loopback it needs an auth token | Coding workflows need to edit and run commands; asking per command would stall unattended runs, and only Claude can ask at all |

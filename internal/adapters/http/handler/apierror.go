@@ -1,0 +1,101 @@
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"mime"
+	"net/http"
+
+	"runfoundry/internal/domain/entity"
+)
+
+// apiErrorJSON is the error envelope of the model, preference and
+// supervision endpoints: a message and a stable machine-readable code.
+type apiErrorJSON struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+}
+
+// Error codes of the shared API contract.
+const (
+	codeInvalidRequest      = "INVALID_REQUEST"
+	codeUnauthorized        = "UNAUTHORIZED"
+	codeForbidden           = "FORBIDDEN"
+	codeRunNotFound         = "RUN_NOT_FOUND"
+	codeRunNotEligible      = "RUN_NOT_ELIGIBLE"
+	codeStaleRevision       = "STALE_REVISION"
+	codeInvalidModel        = "INVALID_MODEL"
+	codeModelUnavailable    = "MODEL_UNAVAILABLE"
+	codeModelIncompatible   = "MODEL_INCOMPATIBLE"
+	codeProviderUnavailable = "PROVIDER_UNAVAILABLE"
+	codeInternal            = "INTERNAL_ERROR"
+)
+
+func writeAPIError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, apiErrorJSON{Error: message, Code: code})
+}
+
+// apiError maps a domain error to a status and code. Unexpected errors are
+// logged and reported without detail, so nothing internal leaks.
+func apiError(w http.ResponseWriter, err error) {
+	status, code := http.StatusInternalServerError, codeInternal
+	switch {
+	case errors.Is(err, entity.ErrUnauthenticated):
+		status, code = http.StatusUnauthorized, codeUnauthorized
+	case errors.Is(err, entity.ErrForbidden):
+		status, code = http.StatusForbidden, codeForbidden
+	case errors.Is(err, entity.ErrNotFound):
+		status, code = http.StatusNotFound, codeRunNotFound
+	case errors.Is(err, entity.ErrStaleRevision):
+		status, code = http.StatusConflict, codeStaleRevision
+	case errors.Is(err, entity.ErrRunNotEligible), errors.Is(err, entity.ErrState), errors.Is(err, entity.ErrBusy):
+		status, code = http.StatusConflict, codeRunNotEligible
+	case errors.Is(err, entity.ErrInvalidModel):
+		status, code = http.StatusUnprocessableEntity, codeInvalidModel
+	case errors.Is(err, entity.ErrModelUnavailable):
+		status, code = http.StatusUnprocessableEntity, codeModelUnavailable
+	case errors.Is(err, entity.ErrModelIncompatible):
+		status, code = http.StatusUnprocessableEntity, codeModelIncompatible
+	case errors.Is(err, entity.ErrProviderUnavailable):
+		status, code = http.StatusServiceUnavailable, codeProviderUnavailable
+	case errors.Is(err, entity.ErrInvalid):
+		status, code = http.StatusBadRequest, codeInvalidRequest
+	}
+	message := err.Error()
+	if code == codeInternal {
+		log.Print(err)
+		message = "unexpected server error"
+	}
+	writeAPIError(w, status, code, message)
+}
+
+// isModelError reports whether err is about the chosen model.
+func isModelError(err error) bool {
+	return errors.Is(err, entity.ErrInvalidModel) || errors.Is(err, entity.ErrModelUnavailable) ||
+		errors.Is(err, entity.ErrModelIncompatible) || errors.Is(err, entity.ErrUnauthenticated)
+}
+
+// decodeAPIJSON is decodeJSON with coded errors. An empty body decodes as
+// {} when allowEmpty is set.
+func decodeAPIJSON(w http.ResponseWriter, r *http.Request, value any, allowEmpty bool) bool {
+	if allowEmpty && r.ContentLength == 0 {
+		return true
+	}
+	if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType != "application/json" {
+		writeAPIError(w, http.StatusUnsupportedMediaType, codeInvalidRequest, "send the request as application/json")
+		return false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, codeInvalidRequest, "request body is too large")
+		} else {
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "invalid JSON body")
+		}
+		return false
+	}
+	return true
+}

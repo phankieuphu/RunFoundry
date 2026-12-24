@@ -164,10 +164,18 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, chatService.Close()) }()
+	features, err := newModelFeatures(ctx, database.DB, configDir, cfg.Live, runService)
+	if err != nil {
+		return err
+	}
+	defer features.supervision.Close()
 
 	authToken := cfg.AuthToken
 	if authToken == "" {
 		authToken = os.Getenv("RUNFOUNDRY_AUTH_TOKEN")
+	}
+	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, authToken); err != nil {
+		return err
 	}
 	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" {
 		slog.Warn("RunFoundry is binding to a non-loopback address without an auth token; set -auth-token or RUNFOUNDRY_AUTH_TOKEN", "bind", cfg.Bind)
@@ -177,6 +185,8 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
 		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, UI: web.Dist(),
 		Profiles: profileService,
+		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision,
+		FullAccess: cfg.Live && cfg.FullAccess,
 		ProfileStatus: func(ctx context.Context, profile entity.ProviderProfile) ports.ProfileStatus {
 			return aiprovider.CheckProfile(ctx, profile, cfg.Live)
 		},
@@ -192,6 +202,9 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		mode = "live providers, FULL ACCESS: agents can edit files and run any command"
 	}
 	fmt.Fprintf(out, "RunFoundry (Jenkins for the AI agent era) at http://%s (%s)\n", httpServer.Addr(), mode)
+	if cfg.Ready != nil {
+		cfg.Ready(httpServer.Addr())
+	}
 
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- httpServer.Start() }()

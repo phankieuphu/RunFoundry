@@ -43,6 +43,16 @@ type Options struct {
 	// Signal is optional; nil leaves out the /api/integrations/signal
 	// endpoints. In demo mode it must not send (signal.DryRun).
 	Signal ports.Signal
+	// Models and Preferences are optional; nil leaves out /api/models and
+	// /api/preferences/model, and runs then ignore modelId.
+	Models      ports.ModelCatalog
+	Preferences ports.ModelPreferenceService
+	// Supervision is optional; nil leaves out the /api/runs/{id}/supervise
+	// and /api/runs/{id}/supervision endpoints.
+	Supervision ports.SupervisionService
+	// FullAccess reports that provider CLIs run without sandbox or
+	// permission checks; /api/info shows it.
+	FullAccess bool
 	// UI holds the built Vue app (index.html and assets/); nil serves only /api.
 	UI fs.FS
 }
@@ -57,6 +67,10 @@ type handler struct {
 	jira           ports.Jira
 	signal         ports.Signal
 	live           bool
+	fullAccess     bool
+	models         ports.ModelCatalog
+	preferences    ports.ModelPreferenceService
+	supervision    ports.SupervisionService
 	providerStatus func(context.Context) []ports.ProviderStatus
 	profiles       ProfileManager
 	profileCheck   profileCheck
@@ -74,6 +88,10 @@ func New(host string, options Options) http.Handler {
 		jira:           options.Jira,
 		signal:         options.Signal,
 		live:           options.Live,
+		fullAccess:     options.FullAccess,
+		models:         options.Models,
+		preferences:    options.Preferences,
+		supervision:    options.Supervision,
 		providerStatus: options.ProviderStatus,
 		profiles:       options.Profiles,
 		profileCheck:   options.ProfileStatus,
@@ -139,6 +157,18 @@ func New(host string, options Options) http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/revise", h.reviseStep)
 	mux.HandleFunc("GET /api/runs/{id}/events", h.runEvents)
 	mux.HandleFunc("GET /api/runs/{id}/export", h.exportRun)
+	if h.models != nil {
+		mux.HandleFunc("GET /api/models", h.listModels)
+	}
+	if h.preferences != nil {
+		mux.HandleFunc("GET /api/preferences/model", h.getModelPreference)
+		mux.HandleFunc("PUT /api/preferences/model", h.setModelPreference)
+	}
+	if h.supervision != nil {
+		mux.HandleFunc("POST /api/runs/{id}/supervise", h.supervise)
+		mux.HandleFunc("GET /api/runs/{id}/supervision", h.getSupervision)
+		mux.HandleFunc("POST /api/runs/{id}/supervision/retry", h.retrySupervision)
+	}
 	if h.chats != nil {
 		mux.HandleFunc("GET /api/chats", h.listChats)
 		mux.HandleFunc("POST /api/chats", h.createChat)
@@ -152,7 +182,9 @@ func New(host string, options Options) http.Handler {
 	})
 	mux.Handle("/", newStatic(options.UI))
 
-	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, mux))
+	// Browser-initiated mutations must come from the app's own origin; the
+	// principal is derived only after the token is checked.
+	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, withPrincipal(options.AuthToken, mux)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			http.Error(w, "unexpected host", http.StatusForbidden)
