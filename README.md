@@ -315,11 +315,14 @@ How it is served and built:
 
 ## HTTP API
 
-JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"error": "message"}` with a 4xx or 5xx status. Rows marked *(planned)* are not built yet.
+JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"error": "message"}` with a 4xx or 5xx status; the model, preference and supervision endpoints add a stable `code` (`{"error", "code"}`, see [docs/api.md](docs/api.md#error-codes)). The full contract of those endpoints is in [docs/openapi.yaml](docs/openapi.yaml). Rows marked *(planned)* are not built yet.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/info` | App mode and chat providers: `{live, providers}` |
+| `GET` | `/api/info` | App mode, full access and chat providers: `{live, fullAccess, providers}` |
+| `GET` | `/api/models` | Models you can choose for new runs: `{models: [{id, name, provider, available, isDefault, capabilities, unavailableReason?}]}`. The built-in catalog is Claude Opus, Sonnet and Haiku plus each other CLI's default model; `~/.config/runfoundry/models.json` (`{"models": [{id, name, provider, providerModel, isDefault?, capabilities?}]}`) replaces it. Provider availability is checked at most every 5 minutes |
+| `GET` | `/api/preferences/model` | Your saved model: `{modelId, updatedAt}` (both `null` when none) |
+| `PUT` | `/api/preferences/model` | Save `{modelId}` → `200 {modelId, updatedAt}`; `422` `INVALID_MODEL` or `MODEL_UNAVAILABLE`. It applies to runs started afterwards |
 | `GET` | `/api/workflows` | Catalog: id, version, retries, steps, and `runSteps` (with Run workflow steps expanded); name, description and mode later |
 | `GET` | `/api/workflows/{id}` | One workflow, same shape; `inputs` for the form later |
 | `POST` | `/api/workflows` | Create a workflow from `{yaml}` → `201` with the workflow; validated like a run start |
@@ -333,7 +336,7 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `DELETE` | `/api/skills/{name}`, `/api/scripts/{name}` | Delete one → `204` |
 | `POST` | `/api/workflows/validate` | Check a spec without saving it *(planned)* |
 | `GET` | `/api/runs` | Run history, newest first: id, title, workflow, state, created |
-| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?, supervise?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `supervise: false` turns the [supervisor](#step-status-and-the-supervisor) off (it is on by default); `version` added with versioned workflows |
+| `POST` | `/api/runs` | Start a run: `{workflow, inputs: {brief}, workspace?, githubRepo?, pullRequests?, jiraProject?, jiraIssues?, signalGroups?, signalAllowWrites?, githubAccount?, profiles?, supervise?}` → `201 {id}`; `workspace` is an optional absolute folder path; `githubRepo` is `owner/repo` and `pullRequests` maps `read_pull_request` step IDs to pull request numbers; `jiraProject` is a project key and `jiraIssues` maps Jira step IDs to issue keys; `signalGroups` maps Signal step IDs to base64 group IDs and `signalAllowWrites` (default `false`) confirms live Signal sends; `githubAccount` is a gh login and `profiles` maps providers to profile names; `supervise: false` turns the [supervisor](#step-status-and-the-supervisor) off (it is on by default); `modelId` picks a model from `/api/models` for the run's steps of that provider (otherwise your saved preference, if any). A step's own `model` always wins. The response adds `status`, `selectedModelId`, `effectiveModels` (step ID → model) and `supervision` when those features are served; `422` `MODEL_INCOMPATIBLE` when `modelId` fits no step; `version` added with versioned workflows |
 | `GET` | `/api/folders?path=` | Subfolders of a local folder (home by default) for the workspace picker: names and paths only, hidden folders left out |
 | `GET` | `/api/github/account` | The account `gh` is signed in as; `503` when `gh` is missing or signed out |
 | `GET` | `/api/github/accounts` | Every account `gh` is signed in to for github.com: `[{login, active}]` |
@@ -345,8 +348,11 @@ JSON over HTTP, used only by the Vue app on the same origin. Errors return `{"er
 | `GET` | `/api/integrations/signal/status` | `{configured, reachable, account, liveWritesEnabled}`; always `200`. `account` is masked (`+••••4567`) |
 | `GET` | `/api/integrations/signal/groups` | `[{id, name}]`: groups the account is a member of and has not blocked, sorted by name; `503` when Signal is not set up or the daemon is down, `504` on timeout |
 | `POST` | `/api/integrations/signal/test` | `{groupId, allowWrites?}` → `{timestamp, target, dryRun}`. Sends a fixed test message to an eligible group only with `-live` and `allowWrites: true`; otherwise a preview (`timestamp: 0`, `dryRun: true`) |
-| `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs; decisions later |
-| `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)) |
+| `GET` | `/api/runs/{id}` | Full run: title, state, brief, steps (with resolved `needs`), attempts, `blocked` and `continuable` step IDs, `selectedModelId`, `effectiveModels` and `supervision`; decisions later |
+| `POST` | `/api/runs/{id}/supervise` | Turn the supervisor on for an existing run → `202` with the new session, `200` with the same session when repeated; `409` `RUN_NOT_ELIGIBLE` for a completed or canceled run, `503` `PROVIDER_UNAVAILABLE` without the supervisor's provider. A running run adopts it at once (it also decides about steps that already failed); a failed or interrupted run runs again, with the supervisor deciding first about its stopped agent steps; a paused run keeps it for when it resumes |
+| `GET` | `/api/runs/{id}/supervision` | `{runId, sessionId, status, eligible, reason, revision, updatedAt}`; `status` is `inactive`, `starting`, `active`, `waiting_for_user`, `completed` or `failed` |
+| `POST` | `/api/runs/{id}/supervision/retry` | Retry a failed activation: `{expectedRevision}` → `202`; `409` `STALE_REVISION` or `RUN_NOT_ELIGIBLE` |
+| `GET` | `/api/runs/{id}/events` | SSE stream of run changes (see [Live updates](#live-updates-sse)); snapshots include `supervision`, and a `supervision.updated` event follows each snapshot whose supervision changed |
 | `POST` | `/api/runs/{id}/cancel` | Cancel the active run → `204` |
 | `POST` | `/api/runs/{id}/pause` | Pause the active run: stop its steps, keep it resumable → `204` |
 | `POST` | `/api/runs/{id}/resume` | Resume a paused run → `204` |
