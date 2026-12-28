@@ -52,12 +52,13 @@ func (s *RunService) EnableSupervision(id string) error {
 		return err
 	}
 	if run.State == entity.Running {
-		if s.active != id {
+		entry, ok := s.active[id]
+		if !ok {
 			s.mu.Unlock()
 			return fmt.Errorf("%w: the run is not executing in this process", entity.ErrState)
 		}
 		// Never send to the execute loop while holding s.mu.
-		superviseNow, done := s.superviseNow, s.done
+		superviseNow, done := entry.superviseNow, entry.done
 		s.mu.Unlock()
 		reply := make(chan error, 1)
 		select {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,35 +297,30 @@ func TestSuperviseForbiddenPrincipal(t *testing.T) {
 	}
 }
 
+type busyOnceRuns struct {
+	ports.RunService
+	fail atomic.Bool
+}
+
+func (b *busyOnceRuns) EnableSupervision(id string) error {
+	if b.fail.CompareAndSwap(true, false) {
+		return entity.ErrBusy
+	}
+	return b.RunService.EnableSupervision(id)
+}
+
 func TestSuperviseFailedActivationCanBeRetried(t *testing.T) {
 	agent := &failUntil{fix: "FIX-42"}
-	block := make(chan struct{})
-	busy := providerFunc(func(ctx context.Context, _ string) (string, error) {
-		select {
-		case <-block:
-			return "done", nil
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	})
 	supervisor := &scriptedSupervisor{replies: []string{retryDecision}}
-	runs, supervision, _ := newSupervision(t, map[string]ports.Provider{"p": agent, "busy": busy, "claude": supervisor})
-	t.Cleanup(func() {
-		select {
-		case <-block:
-		default:
-			close(block)
-		}
-	})
+	runs, _, repo := newSupervision(t, map[string]ports.Provider{"p": agent, "claude": supervisor})
+	wrapped := &busyOnceRuns{RunService: runs}
+	wrapped.fail.Store(true)
+	supervision := NewSupervisionService(wrapped, repo, nil, nil)
+	t.Cleanup(supervision.Close)
 	failing := entity.Definition{Version: 1, ID: "w", Steps: []entity.Step{{ID: "a", Provider: "p", Prompt: "x"}}}
 	id, _ := runs.StartWith(failing, entity.RunInput{Brief: "b", Unsupervised: true})
 	waitRun(t, runs, id, func(run entity.Run) bool { return run.State == entity.Failed })
-	// Another run keeps the engine busy, so activation cannot start.
-	other, err := runs.StartWith(entity.Definition{Version: 1, ID: "o", Steps: []entity.Step{{ID: "b", Provider: "busy", Prompt: "x"}}},
-		entity.RunInput{Brief: "b", Unsupervised: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Simulate the run being temporarily busy so activation fails with ENGINE_BUSY.
 	view, created, err := supervision.Activate(context.Background(), entity.LocalPrincipal, id)
 	if err != nil || !created || view.Status != entity.SupervisionFailed || view.ErrorCode != entity.ErrorCodeEngineBusy {
 		t.Fatalf("Activate = %+v %v %v", view, created, err)
@@ -332,8 +328,6 @@ func TestSuperviseFailedActivationCanBeRetried(t *testing.T) {
 	if _, err := supervision.Retry(context.Background(), entity.LocalPrincipal, id, view.Revision-1); !errors.Is(err, entity.ErrStaleRevision) {
 		t.Fatalf("stale retry = %v", err)
 	}
-	close(block)
-	waitRun(t, runs, other, func(run entity.Run) bool { return run.State == entity.Succeeded })
 	retried, err := supervision.Retry(context.Background(), entity.LocalPrincipal, id, view.Revision)
 	if err != nil || retried.SessionID != view.SessionID || retried.Revision <= view.Revision {
 		t.Fatalf("Retry = %+v %v", retried, err)
