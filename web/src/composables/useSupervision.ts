@@ -84,7 +84,10 @@ const REASON_MESSAGES: Record<string, string> = {
   NO_REMAINING_WORK: 'This run has no remaining or recoverable work to supervise.',
   RUN_NOT_ELIGIBLE: 'This run is not eligible for supervision.',
   UNAUTHORIZED: SIGN_IN_HINT,
+  SESSION_EXPIRED: 'Your session has expired. Please sign in again.',
+  AUTH_UNAVAILABLE: 'Authentication service is temporarily unavailable. Try again shortly.',
   ACTION_FORBIDDEN: 'You do not have permission to perform this supervision action.',
+  AUTHORIZATION_REVOKED: 'The original initiator no longer has authorization for this operation. An eligible Supervisor or Administrator must review and assume responsibility.',
   STALE_REVISION: 'Execution state changed while your command was submitted. Controls have been refreshed.',
   INVALID_TRANSITION: 'That action is no longer valid for the current execution state. Controls have been refreshed.',
   IDEMPOTENCY_CONFLICT: 'A conflicting command with the same request ID was rejected.',
@@ -232,14 +235,22 @@ export function applyExecution(
 
   // Revisions only move forward, whatever the source (REST load, command
   // response or SSE event): a delayed response never restores an older
-  // status or older controls. `force` only refreshes the same revision.
+  // status or older controls. `force` refreshes the same revision (including
+  // updated caller-specific allowedCommands after a permission change).
   if (entry.execution && data.revision < entry.execution.revision) return false
   if (!force && entry.execution && data.revision === entry.execution.revision && entry.loaded) return false
 
   entry.execution = {
     ...data,
     allowedCommands: Array.isArray(data.allowedCommands) ? [...data.allowedCommands] : [],
-    intervention: data.intervention ? { ...data.intervention } : null,
+    intervention: data.intervention
+      ? {
+          ...data.intervention,
+          availableResolutions: Array.isArray(data.intervention.availableResolutions)
+            ? [...data.intervention.availableResolutions]
+            : [],
+        }
+      : null,
   }
   entry.loaded = true
   entry.error = null

@@ -22,7 +22,9 @@ import ExecutionControls from '@/components/supervision/ExecutionControls.vue'
 import InterventionPanel from '@/components/supervision/InterventionPanel.vue'
 import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
 import SupervisorTimeline from '@/components/supervision/SupervisorTimeline.vue'
+import { useAuth } from '@/composables/useAuth'
 import { useModelPreferences } from '@/composables/useModelPreferences'
+import { usePermissions } from '@/composables/usePermissions'
 import { useSupervision } from '@/composables/useSupervision'
 import {
   ensureChatSupervisionRecord,
@@ -39,6 +41,9 @@ const props = defineProps<{ id: string }>()
 const POLL_MS = 1000
 
 const { findModelLabel } = useModelPreferences()
+const { permissionRevision } = useAuth()
+const { isMultiUser, canEditSupervisionPolicy } = usePermissions()
+const canEditPolicy = computed(() => !isMultiUser.value || canEditSupervisionPolicy.value)
 const {
   applySupervision,
   getExecutionState,
@@ -390,6 +395,18 @@ watch(
   { immediate: true },
 )
 
+watch(permissionRevision, (next, prev) => {
+  if (next === prev) return
+  if (!canEditPolicy.value) editingPolicy.value = false
+  const runId = associatedRunId.value
+  if (runId) {
+    void loadSupervision(runId, runAbortController?.signal)
+    if (associatedExecutionState.value?.execution) {
+      void loadExecution(runId, runAbortController?.signal)
+    }
+  }
+})
+
 onBeforeUnmount(() => {
   chatSeq++
   stopWatching?.()
@@ -436,7 +453,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <button
-            v-if="!editingPolicy"
+            v-if="!editingPolicy && canEditPolicy"
             type="button"
             class="link-run-btn"
             data-testid="chat-edit-policy-btn"
@@ -444,6 +461,9 @@ onBeforeUnmount(() => {
           >
             Edit policy
           </button>
+          <span v-else-if="!editingPolicy" class="rev-pill" data-testid="chat-policy-readonly-tag">
+            Read-only
+          </span>
         </div>
 
         <p v-if="chatPolicyRecord.loading" aria-busy="true" class="policy-note" data-testid="chat-policy-loading">

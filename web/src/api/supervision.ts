@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import type { AuditActor } from './auth'
 
 export type SupervisionStatus =
   | 'inactive'
@@ -210,6 +211,8 @@ export interface SupervisorDecision {
   errorCategory: string | null
   outcome: DecisionOutcome
   createdAt: string
+  actor?: AuditActor | null
+  initiatedBy?: AuditActor | null
 }
 
 export interface DecisionHistoryPage {
@@ -337,9 +340,18 @@ export const FAILURE_CATEGORIES: FailureCategoryMeta[] = [
   { id: 'unknown', label: 'Unknown failure', description: 'Unclassified failure requiring review', defaultRetryable: false },
 ]
 
+const INTERVENTION_REASON_LABELS: Record<string, string> = {
+  authorization_revoked: 'Authorization revoked',
+  remediation_authorization_required: 'Corrective authorization required',
+}
+
 export function formatFailureCategory(category: string | null | undefined): string {
   if (!category) return ''
-  return FAILURE_CATEGORIES.find((c) => c.id === category)?.label ?? category.replace(/_/g, ' ')
+  return (
+    FAILURE_CATEGORIES.find((c) => c.id === category)?.label ??
+    INTERVENTION_REASON_LABELS[category] ??
+    category.replace(/_/g, ' ')
+  )
 }
 
 export interface CapabilityMeta {

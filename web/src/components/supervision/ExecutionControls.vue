@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { formatRoleLabel } from '@/api/auth'
 import type { ExecutionCommand, ExecutionStatus } from '@/api/supervision'
+import PermissionNotice from '@/components/identity/PermissionNotice.vue'
+import { useAuth } from '@/composables/useAuth'
 import { useSupervision } from '@/composables/useSupervision'
 import ExecutionStatusBadge from './ExecutionStatusBadge.vue'
 import StopExecutionDialog from './StopExecutionDialog.vue'
@@ -18,12 +21,21 @@ const props = withDefaults(
 )
 
 const { getExecutionState, submitCommand, loadExecution } = useSupervision()
+const { isMultiUser, role, permissionRevision } = useAuth()
 
 const state = computed(() => getExecutionState(props.runId))
 const execution = computed(() => state.value.execution)
 const stopDialogOpen = ref(false)
 const now = ref(Date.now())
 let tickTimer: ReturnType<typeof setInterval> | undefined
+
+// Refetch caller-specific allowedCommands whenever permissions change, even if
+// the workflow execution revision itself did not change.
+watch(permissionRevision, (next, prev) => {
+  if (next !== prev && props.runId && execution.value) {
+    void loadExecution(props.runId)
+  }
+})
 
 // Keep live announcement scoped to significant status transitions (never countdown ticks).
 const statusAnnouncement = ref('')
@@ -77,6 +89,15 @@ const isBusy = computed(() => pendingCommand.value !== null)
 const isTerminal = computed(() => {
   const s: ExecutionStatus | undefined = execution.value?.status
   return s === 'stopped' || s === 'completed' || s === 'failed'
+})
+
+const showReadOnlyNotice = computed(
+  () => isMultiUser.value && !isTerminal.value && allowed.value.size === 0,
+)
+
+const readOnlyMessage = computed(() => {
+  const roleName = formatRoleLabel(role.value)
+  return `Your ${roleName} role allows you to inspect this run.`
 })
 
 async function runCommand(command: ExecutionCommand, reason?: string) {
@@ -214,6 +235,14 @@ function refreshNow() {
       <template v-else-if="execution.status === 'stopped'">Supervised execution was stopped.</template>
       <template v-else>Supervised execution ended in a failed state.</template>
     </p>
+    <PermissionNotice
+      v-else-if="showReadOnlyNotice"
+      :role="role"
+      :message="readOnlyMessage"
+      required-role-hint="An Operator or Supervisor can stop, retry, or resume this workflow."
+      compact
+      data-testid="execution-readonly-notice"
+    />
 
     <p v-if="state.staleNotice" role="status" class="notice-banner" data-testid="execution-stale-notice">
       {{ state.staleNotice }}

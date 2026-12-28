@@ -1,11 +1,25 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { api, errorMessage } from '@/api/client'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import { useAuth } from '@/composables/useAuth'
+import { usePermissions } from '@/composables/usePermissions'
 import { saveSettings, settings, type Settings } from '@/stores/settings'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
+
+const router = useRouter()
+const { isMultiUser, principal } = useAuth()
+const { canReadUsers, canManageUsers, canReadSecurityAudit } = usePermissions()
+const showUsersAccess = computed(() => canReadUsers.value || canManageUsers.value)
+const showSecurityAudit = computed(() => canReadSecurityAudit.value)
+
+async function goTo(path: string) {
+  emit('close')
+  await router.push(path)
+}
 
 const dialog = ref<HTMLDialogElement>()
 const providers = ref<string[]>([])
@@ -112,6 +126,21 @@ function options(current: string): string[] {
               </select>
             </div>
             <small>Used for new workflow steps and the workflow AI assistant.</small>
+          </div>
+
+          <div v-if="(isMultiUser && principal) || showUsersAccess || showSecurityAudit" class="settings-nav-section">
+            <span class="settings-nav-label">Account &amp; Access</span>
+            <div class="settings-nav-links">
+              <button v-if="isMultiUser && principal" type="button" class="nav-link-btn" data-testid="settings-goto-account" @click="goTo('/account')">
+                My account
+              </button>
+              <button v-if="showUsersAccess" type="button" class="nav-link-btn" data-testid="settings-goto-users" @click="goTo('/settings/users')">
+                Users &amp; Access
+              </button>
+              <button v-if="showSecurityAudit" type="button" class="nav-link-btn" data-testid="settings-goto-audit" @click="goTo('/settings/audit')">
+                Security audit
+              </button>
+            </div>
           </div>
         </template>
       </div>
@@ -247,5 +276,40 @@ h3 {
 }
 .btn-save:hover:not(:disabled) {
   opacity: 0.9;
+}
+.settings-nav-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--app-border);
+}
+.settings-nav-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--app-muted);
+}
+.settings-nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.nav-link-btn {
+  width: auto;
+  margin: 0;
+  padding: 0.36rem 0.72rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.45rem;
+  background: var(--app-surface);
+  color: var(--app-text);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.nav-link-btn:hover {
+  background: var(--app-surface-hover);
 }
 </style>

@@ -24,6 +24,14 @@ export function clearRunExecutions(): void {
   }
 }
 
+export function resetRunsStore(): void {
+  latest += 1
+  recentRuns.value = []
+  recentRunsError.value = false
+  recentRunsLoaded.value = false
+  clearRunExecutions()
+}
+
 export async function refreshRuns(): Promise<void> {
   const request = ++latest
   try {

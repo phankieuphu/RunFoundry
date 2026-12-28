@@ -26,12 +26,23 @@ import SupervisionStatus from '@/components/SupervisionStatus.vue'
 import ExecutionControls from '@/components/supervision/ExecutionControls.vue'
 import InterventionPanel from '@/components/supervision/InterventionPanel.vue'
 import SupervisorTimeline from '@/components/supervision/SupervisorTimeline.vue'
+import { useAuth } from '@/composables/useAuth'
 import { useModelPreferences } from '@/composables/useModelPreferences'
+import { usePermissions } from '@/composables/usePermissions'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = defineProps<{ id: string }>()
 
 const { findModelLabel } = useModelPreferences()
+const { permissionRevision } = useAuth()
+const {
+  isMultiUser,
+  canStartRuns,
+  canStopSupervision,
+  canResumeSupervision,
+  canRetrySupervision,
+  canContinueSupervision,
+} = usePermissions()
 const {
   applySupervision,
   getExecutionState,
@@ -65,16 +76,36 @@ let clockTimer: ReturnType<typeof setInterval> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let logsCopyTimer: ReturnType<typeof setTimeout> | undefined
 
-const canCancel = computed(() => run.value?.state === 'running')
-const canResume = computed(() => run.value?.state === 'paused')
+const canCancel = computed(
+  () => run.value?.state === 'running' && (!isMultiUser.value || canStopSupervision.value),
+)
+const canResume = computed(
+  () => run.value?.state === 'paused' && (!isMultiUser.value || canResumeSupervision.value),
+)
 // Run-level Retry and Continue; a paused run offers Resume instead.
-const canRetryRun = computed(() => run.value?.state === 'failed' || run.value?.state === 'interrupted')
+const canRetryRun = computed(
+  () =>
+    (run.value?.state === 'failed' || run.value?.state === 'interrupted') &&
+    (!isMultiUser.value || canRetrySupervision.value),
+)
 // Retry step works on any run that can be picked up again.
-const canRetry = computed(() => canRetryRun.value || canResume.value)
+const canRetry = computed(
+  () => (canRetryRun.value || canResume.value) && (!isMultiUser.value || canRetrySupervision.value),
+)
 // A finished or stopped run lets succeeded agent steps be revised by chat.
-const canRevise = computed(() => run.value?.state === 'succeeded' || canRetry.value)
+const canRevise = computed(
+  () =>
+    (run.value?.state === 'succeeded' || canRetry.value) &&
+    (!isMultiUser.value || canRetrySupervision.value),
+)
 // Continue needs a stopped step with partial output; the server lists them.
-const canContinue = computed(() => canRetryRun.value && (run.value?.continuable.length ?? 0) > 0)
+const canContinue = computed(
+  () =>
+    canRetryRun.value &&
+    (run.value?.continuable.length ?? 0) > 0 &&
+    (!isMultiUser.value || canContinueSupervision.value),
+)
+const canStartNewRun = computed(() => !isMultiUser.value || canStartRuns.value)
 
 // Steps whose latest attempt failed; parallel agents can fail together.
 const failedSteps = computed(() => {
@@ -669,6 +700,16 @@ watch(
   { immediate: true },
 )
 
+// Refetch caller-specific supervision & execution controls whenever role or
+// permissions change, even if the execution revision itself has not changed.
+watch(permissionRevision, (next, prev) => {
+  if (next === prev || !props.id) return
+  void loadSupervision(props.id, supervisionAbort?.signal)
+  if (executionStore.value.execution || run.value?.supervision?.status !== 'inactive') {
+    void loadExecution(props.id, supervisionAbort?.signal)
+  }
+})
+
 onBeforeUnmount(() => {
   stopWatching?.()
   if (supervisionAbort) {
@@ -911,8 +952,10 @@ onBeforeUnmount(() => {
               Download Markdown
             </a>
             <RouterLink
+              v-if="canStartNewRun"
               :to="{ name: 'new-run', params: { id: run.workflow } }"
               class="btn-secondary"
+              data-testid="run-new-run-link"
             >
               New run
             </RouterLink>

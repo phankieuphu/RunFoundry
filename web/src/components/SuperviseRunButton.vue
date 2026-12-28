@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { SIGN_IN_HINT, type SuperviseRunPolicyOptions, type Supervision } from '@/api/client'
+import { usePermissions } from '@/composables/usePermissions'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = withDefaults(
@@ -29,6 +30,7 @@ const emit = defineEmits<{
 
 const { getState, applySupervision, loadSupervision, activateSupervision, retrySupervision, formatSupervisionReason } =
   useSupervision()
+const { isMultiUser, canActivateSupervision } = usePermissions()
 
 const buttonEl = ref<HTMLButtonElement>()
 const reasonId = computed(() => `supervise-reason-${props.runId}`)
@@ -81,7 +83,17 @@ const isEligible = computed(() => state.value.status === 'inactive' && state.val
 const isIneligible = computed(
   () => state.value.loaded && state.value.status === 'inactive' && !state.value.eligible && !state.value.pending,
 )
-const isHidden = computed(() => props.hideWhenIneligible && isIneligible.value && !state.value.error)
+const lacksActivationPermission = computed(
+  () =>
+    isMultiUser.value &&
+    !canActivateSupervision.value &&
+    (state.value.status === 'inactive' || state.value.status === 'failed'),
+)
+const isHidden = computed(
+  () =>
+    lacksActivationPermission.value ||
+    (props.hideWhenIneligible && isIneligible.value && !state.value.error),
+)
 
 const ineligibleExplanation = computed(() => {
   if (state.value.unauthorized) return SIGN_IN_HINT

@@ -132,17 +132,32 @@ export function resetChatSupervisionStore(): void {
   }
 }
 
+let chatsLoadSeq = 0
+
+export function resetChatsStore(): void {
+  chatsLoadSeq += 1
+  recentChats.value = []
+  recentChatsError.value = ''
+  recentChatsLoaded.value = false
+  resetChatSupervisionStore()
+}
+
 export async function refreshChats(): Promise<void> {
+  const seq = ++chatsLoadSeq
   try {
     const chats = await api.chats()
+    if (seq !== chatsLoadSeq) return
     recentChats.value = chats
     for (const chat of chats) {
       if (chat.supervision) setChatSupervisionSummary(chat.id, chat.supervision)
     }
     recentChatsError.value = ''
   } catch (e) {
+    if (seq !== chatsLoadSeq) return
     recentChatsError.value = errorMessage(e)
   } finally {
-    recentChatsLoaded.value = true
+    if (seq === chatsLoadSeq) {
+      recentChatsLoaded.value = true
+    }
   }
 }
