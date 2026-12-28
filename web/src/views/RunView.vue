@@ -23,13 +23,25 @@ import StateBadge from '@/components/StateBadge.vue'
 import StepList from '@/components/StepList.vue'
 import SuperviseRunButton from '@/components/SuperviseRunButton.vue'
 import SupervisionStatus from '@/components/SupervisionStatus.vue'
+import ExecutionControls from '@/components/supervision/ExecutionControls.vue'
+import InterventionPanel from '@/components/supervision/InterventionPanel.vue'
+import SupervisorTimeline from '@/components/supervision/SupervisorTimeline.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = defineProps<{ id: string }>()
 
 const { findModelLabel } = useModelPreferences()
-const { applySupervision, loadSupervision } = useSupervision()
+const {
+  applySupervision,
+  getExecutionState,
+  getDecisionsState,
+  handleSupervisionEvent,
+  loadDecisions,
+  loadExecution,
+  loadSupervision,
+  setConnectionState,
+} = useSupervision()
 
 // Live updates come from the run's event stream. Polling is only the fallback
 // when the stream cannot be opened.
@@ -89,6 +101,30 @@ const progressPct = computed(() => {
 
 const hasResults = computed(() => run.value?.attempts.some((a) => Boolean(a.output)) ?? false)
 const hasSignalSteps = computed(() => run.value?.steps.some(isSignalStep) ?? false)
+const executionStore = computed(() => getExecutionState(props.id))
+const decisionsStore = computed(() => getDecisionsState(props.id))
+const hasSupervisedExecution = computed(() => Boolean(executionStore.value.execution))
+const showSupervisorTimeline = computed(
+  () => hasSupervisedExecution.value || decisionsStore.value.items.length > 0,
+)
+let executionLoadedForRun = ''
+
+function syncExecutionIfSupervised(currentRun: Run | null) {
+  if (!currentRun) return
+  if (executionLoadedForRun === currentRun.id) return
+  if (currentRun.supervision && currentRun.supervision.status !== 'inactive') {
+    executionLoadedForRun = currentRun.id
+    void loadExecution(currentRun.id, supervisionAbort?.signal)
+    void loadDecisions(currentRun.id, { reset: true }, supervisionAbort?.signal)
+  }
+}
+
+function onSupervisionUpdated() {
+  if (!run.value) return
+  executionLoadedForRun = run.value.id
+  void loadExecution(run.value.id, supervisionAbort?.signal)
+  void loadDecisions(run.value.id, { reset: true }, supervisionAbort?.signal)
+}
 const effectiveModelEntries = computed(() => {
   const map = run.value?.effectiveModels
   if (!map) return []
@@ -308,6 +344,7 @@ function startWatching() {
   }
   const runId = props.id
   supervisionAbort = new AbortController()
+  setConnectionState(runId, 'connected')
   stopWatching = api.watchRun(runId, {
     snapshot(value) {
       // The AI-written title arrives shortly after the run starts.
@@ -315,6 +352,7 @@ function startWatching() {
       run.value = value
       loadError.value = ''
       if (value.supervision) applySupervision(value.supervision)
+      syncExecutionIfSupervised(value)
       syncClock()
     },
     text(text, index) {
@@ -326,10 +364,18 @@ function startWatching() {
     supervision(value) {
       applySupervision(value)
     },
+    supervisionEvent(type, envelope) {
+      handleSupervisionEvent(type, envelope)
+    },
+    disconnected() {
+      setConnectionState(runId, 'reconnecting')
+    },
     reconnect() {
+      setConnectionState(runId, 'connected')
       void reconcileAfterReconnect(runId)
     },
     failed() {
+      setConnectionState(runId, 'disconnected')
       stopWatching = undefined
       load()
     },
@@ -350,6 +396,10 @@ async function reconcileAfterReconnect(runId: string) {
   }
   if (props.id === runId) {
     void loadSupervision(runId, supervisionAbort?.signal)
+    if (executionStore.value.execution) {
+      void loadExecution(runId, supervisionAbort?.signal)
+      void loadDecisions(runId, { reset: true }, supervisionAbort?.signal)
+    }
   }
 }
 
@@ -361,11 +411,18 @@ async function load() {
     run.value = fresh
     loadError.value = ''
     if (fresh.supervision) applySupervision(fresh.supervision, { force: true })
+    if (executionStore.value.execution) {
+      void loadExecution(props.id, supervisionAbort?.signal)
+      void loadDecisions(props.id, { reset: true }, supervisionAbort?.signal)
+    }
   } catch (e) {
     loadError.value = errorMessage(e)
   }
   syncClock()
-  if (!run.value || run.value.state === 'running') {
+  const activeExecution =
+    executionStore.value.execution &&
+    !['completed', 'stopped', 'failed'].includes(executionStore.value.execution.status)
+  if (!run.value || run.value.state === 'running' || activeExecution) {
     timer = setTimeout(load, POLL_MS)
   }
 }
@@ -598,6 +655,7 @@ watch(
   () => props.id,
   () => {
     run.value = null
+    executionLoadedForRun = ''
     logsOpen.value = false
     userPickedStep.value = false
     pickedStepIndex.value = null
@@ -763,6 +821,7 @@ onBeforeUnmount(() => {
               :run-id="run.id"
               :supervision="run.supervision"
               :auto-load="Boolean(run.supervision) ? false : true"
+              @updated="onSupervisionUpdated"
             />
             <button
               v-if="canCancel"
@@ -869,6 +928,24 @@ onBeforeUnmount(() => {
       <div v-if="loadError" role="alert" class="notice-box" data-testid="run-refresh-error">Refresh failed: {{ loadError }}</div>
 
       <SupervisionStatus :run-id="run.id" :supervision="run.supervision" class="supervision-banner" />
+
+      <InterventionPanel
+        v-if="executionStore.execution?.intervention"
+        :run-id="run.id"
+        class="supervision-banner"
+      />
+
+      <ExecutionControls
+        v-if="hasSupervisedExecution"
+        :run-id="run.id"
+        class="supervision-banner"
+      />
+
+      <SupervisorTimeline
+        v-if="showSupervisorTimeline"
+        :run-id="run.id"
+        class="supervision-banner"
+      />
 
       <PipelineGraph
         v-if="run.steps.length > 0"

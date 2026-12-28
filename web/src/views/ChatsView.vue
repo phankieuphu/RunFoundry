@@ -3,16 +3,21 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   api,
+  ApiError,
   asksForSignalGroup,
   errorMessage,
   isGitHubStep,
   isSignalStep,
   runStepsOf,
+  SIGN_IN_HINT,
   signalActionLabel,
   type AIModel,
   type SignalRunInputs,
+  type SupervisionConfig,
+  type ValidationIssue,
   type Workflow,
 } from '@/api/client'
+import { createDefaultSupervisionConfig, validateSupervisionConfigLocally } from '@/api/supervision'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ChatComposer from '@/components/ChatComposer.vue'
@@ -21,21 +26,28 @@ import ProviderIcon from '@/components/ProviderIcon.vue'
 import PullRequestFields from '@/components/PullRequestFields.vue'
 import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import SignalFields from '@/components/SignalFields.vue'
+import SuperviseToggle from '@/components/supervision/SuperviseToggle.vue'
+import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
 import { useRuntimeInfo } from '@/composables/useRuntimeInfo'
 import { pickProvider, settings } from '@/stores/settings'
-import { refreshChats } from '@/stores/chats'
+import { refreshChats, setChatSupervisionSummary } from '@/stores/chats'
 
 const router = useRouter()
 const { effectiveModelId } = useModelPreferences()
-const { loadRuntimeInfo } = useRuntimeInfo()
+const { state: runtimeState, loadRuntimeInfo } = useRuntimeInfo()
 const providers = ref<string[]>([])
 const provider = ref('')
 const workflows = ref<Workflow[]>([])
 // '' means no workflow: chat with the provider directly.
 const workflowId = ref('')
 const message = ref('')
+// Supervise mode draft configuration for New Chat (disabled by default).
+const supervisionConfig = ref<SupervisionConfig>(createDefaultSupervisionConfig(false))
+const supervisionErrors = ref<ValidationIssue[]>([])
+const supervisionWarnings = ref<ValidationIssue[]>([])
+const requiresSignInForSupervision = computed(() => runtimeState.info?.signedIn === false)
 // Optional folder for the agents when the message starts a workflow run.
 const workspace = ref('')
 // GitHub repository and pull request numbers for workflows with GitHub steps.
@@ -62,6 +74,31 @@ const needsRepo = computed(
 )
 const signalSteps = computed(() => runSteps.value.filter(isSignalStep))
 const requiredSignalGroupSteps = computed(() => signalSteps.value.filter(asksForSignalGroup))
+const workflowStepIds = computed(() => runSteps.value.map((step) => step.id))
+
+function setSuperviseEnabled(enabled: boolean) {
+  supervisionConfig.value = {
+    ...supervisionConfig.value,
+    enabled,
+  }
+  if (!enabled) {
+    supervisionErrors.value = []
+    supervisionWarnings.value = []
+  }
+}
+
+function extractValidationIssues(error: unknown): ValidationIssue[] {
+  if (!(error instanceof ApiError) || !error.details || typeof error.details !== 'object') return []
+  const details = error.details as { errors?: unknown }
+  if (!Array.isArray(details.errors)) return []
+  return details.errors.filter(
+    (item): item is ValidationIssue =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as ValidationIssue).path === 'string' &&
+      typeof (item as ValidationIssue).message === 'string',
+  )
+}
 
 watch(workflowId, () => {
   signalGroups.value = {}
@@ -92,7 +129,22 @@ function onModelChange(_modelId: string, model: AIModel | null) {
 async function send(content: string) {
   sending.value = true
   sendError.value = ''
+  supervisionErrors.value = []
+  supervisionWarnings.value = []
   try {
+    if (supervisionConfig.value.enabled) {
+      const localCheck = validateSupervisionConfigLocally(
+        supervisionConfig.value,
+        workflow.value ? workflowStepIds.value : undefined,
+      )
+      supervisionWarnings.value = localCheck.warnings
+      if (!localCheck.valid) {
+        supervisionErrors.value = localCheck.errors
+        sendError.value = 'Fix the supervision configuration errors before continuing.'
+        return
+      }
+    }
+
     const chosenModelId = effectiveModelId.value ?? undefined
     if (workflow.value) {
       const missingSignalStep = requiredSignalGroupSteps.value.find((step) => !signalGroups.value[step.id])
@@ -109,7 +161,14 @@ async function send(content: string) {
             signalAllowWrites: signalAllowWrites.value,
           }
         : undefined
-      const { id } = chosenModelId
+      const runOptions: { modelId?: string; supervise?: boolean; supervision?: SupervisionConfig } = {}
+      if (chosenModelId) runOptions.modelId = chosenModelId
+      if (supervisionConfig.value.enabled) {
+        runOptions.supervise = true
+        runOptions.supervision = supervisionConfig.value
+      }
+      const hasRunOptions = Object.keys(runOptions).length > 0
+      const { id } = hasRunOptions
         ? await api.startRun(
             workflow.value.id,
             { brief: content },
@@ -121,7 +180,7 @@ async function send(content: string) {
             { project: jiraProject.value, issues: jiraIssues.value },
             signalPayload,
             undefined,
-            { modelId: chosenModelId },
+            runOptions,
           )
         : await api.startRun(
             workflow.value.id,
@@ -136,12 +195,23 @@ async function send(content: string) {
           )
       await router.push({ name: 'run', params: { id } })
     } else {
-      const { id } = await api.createChat(provider.value, content)
+      const created = supervisionConfig.value.enabled
+        ? await api.createChat(provider.value, content, supervisionConfig.value)
+        : await api.createChat(provider.value, content)
+      if (created.supervision) {
+        setChatSupervisionSummary(created.id, created.supervision)
+      }
       refreshChats()
-      await router.push({ name: 'chat', params: { id } })
+      await router.push({ name: 'chat', params: { id: created.id } })
     }
   } catch (e) {
-    sendError.value = errorMessage(e)
+    if (e instanceof ApiError && e.status === 401) {
+      sendError.value = SIGN_IN_HINT
+    } else {
+      const issues = extractValidationIssues(e)
+      if (issues.length > 0) supervisionErrors.value = issues
+      sendError.value = errorMessage(e)
+    }
   } finally {
     sending.value = false
   }
@@ -207,6 +277,9 @@ async function send(content: string) {
           :busy="sending"
           :placeholder="workflow ? `Describe the brief for ${workflow.id}…` : 'Ask anything'"
           :submit-label="workflow ? 'Run workflow' : 'Start chat'"
+          :show-supervise-toggle="true"
+          :supervise-enabled="supervisionConfig.enabled"
+          @update:supervise-enabled="setSuperviseEnabled"
           @send="send"
         >
           <template #tools>
@@ -229,6 +302,25 @@ async function send(content: string) {
             </label>
           </template>
         </ChatComposer>
+
+        <section class="supervise-card" aria-label="Supervise mode" data-testid="chats-supervision-section">
+          <SuperviseToggle
+            :model-value="supervisionConfig.enabled"
+            :disabled="sending"
+            :requires-sign-in="requiresSignInForSupervision"
+            @update:model-value="setSuperviseEnabled"
+          />
+          <SupervisionConfigPanel
+            v-if="supervisionConfig.enabled"
+            v-model="supervisionConfig"
+            :workflow-id="workflow?.id"
+            :step-ids="workflowStepIds"
+            :disabled="sending"
+            :server-errors="supervisionErrors"
+            :server-warnings="supervisionWarnings"
+            class="supervise-panel-inner"
+          />
+        </section>
 
         <p v-if="sendError" role="alert" class="error center" data-testid="chats-send-error">{{ sendError }}</p>
         <ol v-else-if="workflow" class="steps" aria-label="Workflow steps" data-testid="chats-workflow-steps">
@@ -274,6 +366,24 @@ async function send(content: string) {
 .workspace-row {
   width: 100%;
   margin-bottom: 0.75rem;
+}
+.supervise-card {
+  width: 100%;
+  margin-top: 0.85rem;
+  padding: 0.75rem 0.95rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.supervise-panel-inner {
+  border: 0;
+  padding: 0.5rem 0 0;
+  border-top: 1px solid var(--app-border);
+  border-radius: 0;
+  background: transparent;
 }
 .model-row {
   width: 100%;

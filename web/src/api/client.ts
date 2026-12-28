@@ -1,10 +1,73 @@
 // Typed client for the Go JSON API under /api.
 
 import { clearModelPreference, getModelPreference, getModels, setModelPreference } from './models'
-import { getSupervision, retrySupervision, superviseRun, type Supervision } from './supervision'
+import {
+  getChatSupervision,
+  getSupervisedExecution,
+  getSupervision,
+  getSupervisorDecisions,
+  retrySupervision,
+  submitExecutionCommand,
+  superviseRun,
+  updateChatSupervision,
+  validateSupervisionConfig,
+  type ChatSupervisionPolicy,
+  type ChatSupervisionSummary,
+  type DecisionHistoryPage,
+  type SupervisedExecution,
+  type SuperviseRunPolicyOptions,
+  type Supervision,
+  type SupervisionCommandRequest,
+  type SupervisionCommandResponse,
+  type SupervisionConfig,
+  type SupervisionEventEnvelope,
+  type SupervisionSSEEventType,
+  type ValidationResult,
+} from './supervision'
 
 export type { AIModel, ModelPreference, ModelsResponse } from './models'
-export type { Supervision, SupervisionRetryRequest, SupervisionStatus } from './supervision'
+export type {
+  BackoffStrategy,
+  CapabilityMeta,
+  ChatSupervisionPolicy,
+  ChatSupervisionSummary,
+  ComparisonOperator,
+  ConditionalRule,
+  ConditionExpression,
+  ConditionFieldMeta,
+  ConditionFieldType,
+  ConditionGroup,
+  ConditionLeaf,
+  DecisionHistoryPage,
+  DecisionMode,
+  DecisionOutcome,
+  DecisionSource,
+  ElseIfBranch,
+  ExecutionCommand,
+  ExecutionLimits,
+  ExecutionStatus,
+  FailureCategoryMeta,
+  Intervention,
+  LoopBodyActionType,
+  RetryPolicy,
+  RuleAction,
+  SupervisedExecution,
+  SuperviseRunPolicyOptions,
+  Supervision,
+  SupervisionCommandRequest,
+  SupervisionCommandResponse,
+  SupervisionConfig,
+  SupervisionEventEnvelope,
+  SupervisionRetryRequest,
+  SupervisionRule,
+  SupervisionSSEEventType,
+  SupervisionStatus,
+  SupervisorAction,
+  SupervisorDecision,
+  ValidationIssue,
+  ValidationResult,
+  WhileLoopRule,
+} from './supervision'
 
 export type RunState = 'running' | 'succeeded' | 'failed' | 'canceled' | 'interrupted' | 'paused'
 
@@ -34,6 +97,7 @@ export interface APIError {
   error: string
   code: string
   requestId?: string
+  details?: unknown
 }
 
 export interface Step {
@@ -487,6 +551,8 @@ export interface ChatSummary {
   runId?: string
   /** Opaque model identifier associated with this conversation, if any. */
   selectedModelId?: string
+  /** Supervision policy metadata persisted on the chat, when configured. */
+  supervision?: ChatSupervisionSummary
 }
 
 export interface Message {
@@ -561,6 +627,7 @@ export class ApiError extends Error {
     message: string,
     readonly code?: string,
     readonly requestId?: string,
+    readonly details?: unknown,
   ) {
     super(message)
   }
@@ -584,15 +651,17 @@ export async function apiRequest<T>(
     let message = response.statusText
     let code: string | undefined
     let requestId: string | undefined
+    let details: unknown
     try {
       const parsed = (await response.json()) as Partial<APIError>
       if (typeof parsed.error === 'string' && parsed.error) message = parsed.error
       if (typeof parsed.code === 'string' && parsed.code) code = parsed.code
       if (typeof parsed.requestId === 'string' && parsed.requestId) requestId = parsed.requestId
+      if (parsed.details !== undefined) details = parsed.details
     } catch {
       // Not a JSON error body; keep the status text.
     }
-    throw new ApiError(response.status, message, code, requestId)
+    throw new ApiError(response.status, message, code, requestId, details)
   }
   if (response.status === 204) {
     return undefined as T
@@ -675,7 +744,13 @@ export const api = {
     signal?: SignalRunInputs,
     profiles?: Record<string, string>,
     /** supervise: false turns the AI supervisor off for this run; modelId snapshots the chosen model. */
-    options?: { supervise?: boolean; modelId?: string },
+    options?: {
+      supervise?: boolean
+      modelId?: string
+      chatId?: string
+      supervisionConfigRevision?: number
+      supervision?: SupervisionConfig
+    },
   ) =>
     request<{
       id: string
@@ -696,6 +771,11 @@ export const api = {
         signal?.signalGroups && Object.keys(signal.signalGroups).length ? signal.signalGroups : undefined,
       signalAllowWrites: signal?.signalAllowWrites !== undefined ? signal.signalAllowWrites : undefined,
       ...(options?.modelId ? { modelId: options.modelId } : {}),
+      ...(options?.chatId ? { chatId: options.chatId } : {}),
+      ...(options?.supervisionConfigRevision !== undefined
+        ? { supervisionConfigRevision: options.supervisionConfigRevision }
+        : {}),
+      ...(options?.supervision ? { supervision: options.supervision } : {}),
       supervise: options?.supervise,
     }),
   /** Signal daemon configuration and reachability status. */
@@ -775,18 +855,52 @@ export const api = {
   reviseStep: (id: string, step: string, message: string) =>
     request<void>('POST', `/runs/${encodeURIComponent(id)}/revise`, { step, message }),
   supervision: (id: string, signal?: AbortSignal) => getSupervision(id, signal),
-  superviseRun: (id: string, signal?: AbortSignal) => superviseRun(id, signal),
+  superviseRun: (id: string, policyOrSignal?: SuperviseRunPolicyOptions | AbortSignal, signal?: AbortSignal) =>
+    superviseRun(id, policyOrSignal, signal),
   retrySupervision: (id: string, expectedRevision: number, signal?: AbortSignal) =>
     retrySupervision(id, expectedRevision, signal),
+  chatSupervision: (chatId: string, signal?: AbortSignal): Promise<ChatSupervisionPolicy> =>
+    getChatSupervision(chatId, signal),
+  updateChatSupervision: (
+    chatId: string,
+    config: SupervisionConfig,
+    expectedRevision: number,
+    signal?: AbortSignal,
+  ): Promise<ChatSupervisionPolicy> => updateChatSupervision(chatId, config, expectedRevision, signal),
+  validateSupervision: (
+    config: Partial<SupervisionConfig>,
+    workflowId?: string,
+    signal?: AbortSignal,
+  ): Promise<ValidationResult> => validateSupervisionConfig(config, workflowId, signal),
+  supervisedExecution: (runId: string, signal?: AbortSignal): Promise<SupervisedExecution> =>
+    getSupervisedExecution(runId, signal),
+  supervisorDecisions: (
+    runId: string,
+    params?: { limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<DecisionHistoryPage> => getSupervisorDecisions(runId, params, signal),
+  submitExecutionCommand: (
+    runId: string,
+    commandRequest: SupervisionCommandRequest,
+    signal?: AbortSignal,
+  ): Promise<SupervisionCommandResponse> => submitExecutionCommand(runId, commandRequest, signal),
   watchRun: (id: string, handlers: WatchHandlers<Run>) => watch(`/runs/${encodeURIComponent(id)}/events`, handlers),
   exportUrl: (id: string) => `/api/runs/${encodeURIComponent(id)}/export`,
   chats: () => request<ChatSummary[]>('GET', '/chats'),
   chat: (id: string) => request<Chat>('GET', `/chats/${encodeURIComponent(id)}`),
   watchChat: (id: string, handlers: WatchHandlers<Chat>) => watch(`/chats/${encodeURIComponent(id)}/events`, handlers),
-  // Chats do not take a model yet: the server rejects unknown fields, and the
-  // model catalog only applies to runs.
-  createChat: (provider: string, content: string) =>
-    request<{ id: string }>('POST', '/chats', { provider, content }),
+  // Omitting supervision preserves the existing chat creation contract.
+  createChat: (provider: string, content: string, supervision?: SupervisionConfig) =>
+    request<{
+      id: string
+      provider?: string
+      runId?: string | null
+      supervision?: ChatSupervisionSummary
+    }>('POST', '/chats', {
+      provider,
+      content,
+      ...(supervision?.enabled ? { supervision } : {}),
+    }),
   sendMessage: (id: string, content: string) =>
     request<void>('POST', `/chats/${encodeURIComponent(id)}/messages`, { content }),
   cancelReply: (id: string) => request<void>('POST', `/chats/${encodeURIComponent(id)}/cancel`),
@@ -898,9 +1012,22 @@ export interface WatchHandlers<T> {
   failed: () => void
   /** Live supervision update pushed over the run SSE stream (`supervision.updated`). */
   supervision?: (value: Supervision) => void
+  /** Live supervised execution and decision updates pushed over the run SSE stream. */
+  supervisionEvent?: (type: SupervisionSSEEventType, envelope: SupervisionEventEnvelope) => void
+  /** Invoked when EventSource enters a transient disconnect state. */
+  disconnected?: () => void
   /** Invoked when EventSource reconnects after a disconnect so the view can reconcile state. */
   reconnect?: () => void
 }
+
+const SUPERVISION_SSE_EVENTS: SupervisionSSEEventType[] = [
+  'supervision.execution.updated',
+  'supervision.decision.created',
+  'supervision.decision.updated',
+  'supervision.retry.scheduled',
+  'supervision.intervention.required',
+  'supervision.intervention.resolved',
+]
 
 /**
  * Follows a server-sent event stream. EventSource reconnects by itself after
@@ -927,12 +1054,24 @@ function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
     if (!handlers.supervision) return
     handlers.supervision(JSON.parse((event as MessageEvent<string>).data) as Supervision)
   })
+  for (const eventType of SUPERVISION_SSE_EVENTS) {
+    source.addEventListener(eventType, (event) => {
+      if (!handlers.supervisionEvent) return
+      try {
+        const envelope = JSON.parse((event as MessageEvent<string>).data) as SupervisionEventEnvelope
+        handlers.supervisionEvent(eventType, envelope)
+      } catch {
+        // Ignore malformed SSE payloads rather than breaking the stream.
+      }
+    })
+  }
   source.addEventListener('error', () => {
     // CLOSED means the browser gave up (an HTTP error, not a dropped connection).
     if (source.readyState === EventSource.CLOSED) {
       handlers.failed()
     } else {
       sawDisconnect = true
+      handlers.disconnected?.()
     }
   })
   return () => source.close()

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import type { Supervision } from '@/api/client'
+import ExecutionStatusBadge from '@/components/supervision/ExecutionStatusBadge.vue'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = withDefaults(
@@ -19,7 +20,7 @@ const props = withDefaults(
   },
 )
 
-const { getState, applySupervision, formatSupervisionReason } = useSupervision()
+const { getState, getExecutionState, applySupervision, formatSupervisionReason } = useSupervision()
 
 watch(
   () => props.supervision,
@@ -30,6 +31,7 @@ watch(
 )
 
 const supervisionState = computed(() => getState(props.runId))
+const execution = computed(() => getExecutionState(props.runId).execution)
 
 const effectiveStatus = computed(() => {
   if (supervisionState.value.pending && supervisionState.value.status === 'inactive') {
@@ -78,6 +80,7 @@ const detail = computed(() => {
 const visible = computed(() => {
   if (supervisionState.value.pending) return true
   if (supervisionState.value.status !== 'inactive') return true
+  if (execution.value !== null) return true
   return false
 })
 </script>
@@ -115,7 +118,10 @@ const visible = computed(() => {
         </svg>
       </span>
       <div class="status-copy">
-        <strong class="status-label" data-testid="supervision-status-label">{{ label }}</strong>
+        <div class="status-heading-row">
+          <strong class="status-label" data-testid="supervision-status-label">{{ label }}</strong>
+          <ExecutionStatusBadge v-if="execution" :status="execution.status" compact />
+        </div>
         <p v-if="detail && !compact" class="status-detail" data-testid="supervision-status-detail">{{ detail }}</p>
       </div>
     </div>
@@ -202,6 +208,12 @@ const visible = computed(() => {
 }
 .status-copy {
   min-width: 0;
+}
+.status-heading-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
 }
 .status-label {
   display: block;

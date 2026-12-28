@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { api, type AIModel, type Chat, type Run, type Supervision, type WatchHandlers, type Workflow } from '@/api/client'
+import { api, ApiError, type AIModel, type Chat, type Run, type Supervision, type WatchHandlers, type Workflow } from '@/api/client'
 import ChatView from '@/views/ChatView.vue'
 import ChatsView from '@/views/ChatsView.vue'
 import NewRunView from '@/views/NewRunView.vue'
@@ -73,6 +73,8 @@ beforeEach(() => {
   resetRuntimeInfoState()
   resetSupervisionState()
   pushMock.mockReset()
+  vi.spyOn(api, 'supervisedExecution').mockRejectedValue(new ApiError(404, 'Not found', 'RUN_NOT_FOUND'))
+  vi.spyOn(api, 'supervisorDecisions').mockResolvedValue({ items: [], nextCursor: null })
 })
 
 afterEach(() => {

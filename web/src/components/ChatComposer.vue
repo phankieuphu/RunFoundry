@@ -14,8 +14,16 @@ const props = defineProps<{
   pending?: boolean
   placeholder?: string
   submitLabel?: string
+  /** Show an inline Supervise mode toggle button in the composer toolbar. */
+  showSuperviseToggle?: boolean
+  /** Current state of the Supervise mode toggle when shown. */
+  superviseEnabled?: boolean
 }>()
-const emit = defineEmits<{ send: [content: string]; stop: [] }>()
+const emit = defineEmits<{
+  send: [content: string]
+  stop: []
+  'update:superviseEnabled': [enabled: boolean]
+}>()
 const content = defineModel<string>({ default: '' })
 const field = ref<HTMLTextAreaElement>()
 const fileInput = ref<HTMLInputElement>()
@@ -190,6 +198,8 @@ defineExpose({ focus: () => field.value?.focus(), clearFiles })
 
     <p v-if="fileError" role="alert" class="file-error" data-testid="composer-file-error">{{ fileError }}</p>
 
+    <slot name="supervision" />
+
     <div class="toolbar" @click.self="field?.focus()">
       <div class="tools">
         <button
@@ -205,6 +215,23 @@ defineExpose({ focus: () => field.value?.focus(), clearFiles })
             <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
           </svg>
           <span>Attach file</span>
+        </button>
+        <button
+          v-if="showSuperviseToggle"
+          type="button"
+          role="switch"
+          :aria-checked="Boolean(superviseEnabled)"
+          :class="['attach-pill', 'supervise-pill', { active: superviseEnabled }]"
+          title="Enable or disable Supervise mode for this chat"
+          :disabled="busy || pending"
+          data-testid="composer-supervise-toggle"
+          @click="emit('update:superviseEnabled', !superviseEnabled)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            <path v-if="superviseEnabled" d="m9 12 2 2 4-4" />
+          </svg>
+          <span>Supervise{{ superviseEnabled ? ': ON' : '' }}</span>
         </button>
         <slot name="tools" />
       </div>
@@ -401,6 +428,12 @@ defineExpose({ focus: () => field.value?.focus(), clearFiles })
   width: 0.9rem;
   height: 0.9rem;
   flex: none;
+}
+.supervise-pill.active {
+  border-color: color-mix(in srgb, var(--app-accent) 50%, var(--app-border));
+  background: var(--app-accent-bg);
+  color: var(--app-accent);
+  font-weight: 600;
 }
 
 .round-button {

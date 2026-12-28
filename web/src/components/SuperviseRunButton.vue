@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { SIGN_IN_HINT, type Supervision } from '@/api/client'
+import { SIGN_IN_HINT, type SuperviseRunPolicyOptions, type Supervision } from '@/api/client'
 import { useSupervision } from '@/composables/useSupervision'
 
 const props = withDefaults(
@@ -8,6 +8,8 @@ const props = withDefaults(
     runId: string
     /** Optional supervision payload already available from the Run snapshot. */
     supervision?: Supervision | null
+    /** Optional policy context (e.g. from a supervised chat) for policy-aware activation. */
+    policy?: SuperviseRunPolicyOptions | null
     /** Fetch GET /api/runs/{id}/supervision automatically when no payload is provided. */
     autoLoad?: boolean
     /** Hide button instead of rendering a disabled button with explanation when ineligible. */
@@ -15,6 +17,7 @@ const props = withDefaults(
   }>(),
   {
     supervision: null,
+    policy: null,
     autoLoad: true,
     hideWhenIneligible: false,
   },
@@ -92,6 +95,9 @@ const buttonLabel = computed(() => {
   if (isWaiting.value) return 'Waiting for your input'
   if (isCompleted.value) return 'Supervision completed'
   if (isFailed.value) return 'Retry supervision'
+  if (props.policy && (props.policy.chatId || props.policy.config)) {
+    return 'Supervise Run with policy'
+  }
   return 'Supervise Run'
 })
 
@@ -116,7 +122,9 @@ async function onClick() {
   const hadFocus = document.activeElement === buttonEl.value
   const result = isFailed.value
     ? await retrySupervision(props.runId)
-    : await activateSupervision(props.runId)
+    : props.policy
+      ? await activateSupervision(props.runId, props.policy)
+      : await activateSupervision(props.runId)
   if (result) {
     emit('updated', result)
   }
