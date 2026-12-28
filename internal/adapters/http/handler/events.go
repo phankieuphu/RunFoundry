@@ -40,19 +40,29 @@ func (h *handler) runEvents(w http.ResponseWriter, r *http.Request) {
 	// Each snapshot carries the run's supervision; a change of it is also
 	// sent as a "supervision.updated" event. Clients drop events whose
 	// revision is older than the one they have.
+	// Supervise-mode events follow, each in an envelope with an eventId
+	// for deduplication and the execution revision.
 	var last *supervisionJSON
+	var execution *executionEvents
+	if h.executions != nil {
+		execution = &executionEvents{executions: h.executions, runID: r.PathValue("id"), metrics: h.metrics}
+	}
 	streamEvents(w, r.Context(), updates, true, func(run *entity.Run) any {
 		result := toRunJSON(*run)
 		result.Supervision = h.supervisionOf(r, run.ID)
 		return result
-	}, func(snapshot any) (string, any, bool) {
+	}, func(snapshot any) []namedEvent {
+		var events []namedEvent
 		current := snapshot.(runJSON).Supervision
-		if current == nil || (last != nil && last.Revision == current.Revision && last.Status == current.Status &&
-			last.Eligible == current.Eligible) {
-			return "", nil, false
+		if current != nil && (last == nil || last.Revision != current.Revision || last.Status != current.Status ||
+			last.Eligible != current.Eligible) {
+			last = current
+			events = append(events, namedEvent{"supervision.updated", current})
 		}
-		last = current
-		return "supervision.updated", current, true
+		if execution != nil {
+			events = append(events, execution.next(r.Context())...)
+		}
+		return events
 	})
 }
 
@@ -68,9 +78,9 @@ func (h *handler) chatEvents(w http.ResponseWriter, r *http.Request) {
 // streamEvents writes updates until the client leaves, the server shuts down
 // (which cancels ctx) or the watch ends. withPart adds each text update's part
 // to its event as "attempt".
-// extra, when set, may add one more event after each snapshot.
+// extra, when set, may add more events after each snapshot.
 func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-chan entity.Update[T], withPart bool, snapshot func(*T) any,
-	extra func(snapshot any) (string, any, bool)) {
+	extra func(snapshot any) []namedEvent) {
 	controller := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -112,8 +122,10 @@ func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-c
 				value := snapshot(update.Snapshot)
 				sent = write("snapshot", value)
 				if sent && extra != nil {
-					if event, data, ok := extra(value); ok {
-						sent = write(event, data)
+					for _, event := range extra(value) {
+						if sent = write(event.name, event.data); !sent {
+							break
+						}
 					}
 				}
 			} else {
@@ -131,6 +143,9 @@ func streamEvents[T any](w http.ResponseWriter, ctx context.Context, updates <-c
 }
 
 func (h *handler) continueRun(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "continue") {
+		return
+	}
 	// ?step= continues one step; without it, every step with partial output.
 	if err := h.service.Continue(r.PathValue("id"), r.URL.Query().Get("step")); err != nil {
 		actionError(w, err)

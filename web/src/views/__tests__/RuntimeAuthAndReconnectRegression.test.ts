@@ -91,6 +91,8 @@ beforeEach(() => {
   resetRuntimeInfoState()
   resetModelPreferencesState()
   resetSupervisionState()
+  vi.spyOn(api, 'supervisedExecution').mockRejectedValue(new ApiError(404, 'Not found', 'RUN_NOT_FOUND'))
+  vi.spyOn(api, 'supervisorDecisions').mockResolvedValue({ items: [], nextCursor: null })
 })
 
 afterEach(() => {

@@ -87,6 +87,11 @@ func (s *ChatService) Providers() []string {
 }
 
 func (s *ChatService) Create(provider, content string) (string, error) {
+	return s.CreateWith(provider, content, nil)
+}
+
+// CreateWith implements ports.ChatService.
+func (s *ChatService) CreateWith(provider, content string, store func(chat entity.Chat) error) (string, error) {
 	if s.runner.providers[provider] == nil {
 		return "", fmt.Errorf("%w: unknown provider %q", entity.ErrInvalid, provider)
 	}
@@ -99,7 +104,7 @@ func (s *ChatService) Create(provider, content string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return chat.ID, s.launch(chat)
+	return chat.ID, s.launchWith(chat, store)
 }
 
 func newChat(provider, content string) (entity.Chat, error) {
@@ -172,6 +177,11 @@ func (s *ChatService) Send(id, content string) error {
 // launch adds the pending reply, saves the chat and generates the reply in
 // the background. The caller holds s.mu.
 func (s *ChatService) launch(chat entity.Chat) error {
+	return s.launchWith(chat, nil)
+}
+
+// launchWith is launch where store, when set, saves the chat.
+func (s *ChatService) launchWith(chat entity.Chat, store func(entity.Chat) error) error {
 	if s.closed {
 		return errors.New("chat service is shutting down")
 	}
@@ -183,7 +193,11 @@ func (s *ChatService) launch(chat entity.Chat) error {
 		return err
 	}
 	chat.Messages = append(chat.Messages, entity.Message{Role: entity.Assistant, State: entity.Running, Created: chat.Updated})
-	if err := s.repository.Save(s.withEdits(chat)); err != nil {
+	save := s.repository.Save
+	if store != nil {
+		save = store
+	}
+	if err := save(s.withEdits(chat)); err != nil {
 		return err
 	}
 	s.feed.changed(chatKey(chat.ID))

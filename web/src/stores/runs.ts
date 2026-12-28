@@ -1,5 +1,5 @@
-import { ref } from 'vue'
-import { api, type RunSummary } from '@/api/client'
+import { reactive, ref } from 'vue'
+import { api, type RunSummary, type SupervisedExecution } from '@/api/client'
 
 // The sidebar's run history, shared so views can refresh it when a run gets
 // its AI-written title.
@@ -7,7 +7,22 @@ export const recentRuns = ref<RunSummary[]>([])
 export const recentRunsError = ref(false)
 export const recentRunsLoaded = ref(false)
 
+/** Latest known supervised execution summary per run ID, kept in sync by useSupervision. */
+export const runExecutions = reactive<Record<string, SupervisedExecution>>({})
+
 let latest = 0
+
+export function updateRunExecution(execution: SupervisedExecution): void {
+  const existing = runExecutions[execution.runId]
+  if (existing && execution.revision < existing.revision) return
+  runExecutions[execution.runId] = execution
+}
+
+export function clearRunExecutions(): void {
+  for (const key of Object.keys(runExecutions)) {
+    delete runExecutions[key]
+  }
+}
 
 export async function refreshRuns(): Promise<void> {
   const request = ++latest

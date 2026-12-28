@@ -65,3 +65,31 @@ steps:
 		t.Fatalf("round trip lost fields:\n%s", data)
 	}
 }
+
+func TestOptionalStepRoundTrip(t *testing.T) {
+	source := `version: 1
+id: w
+steps:
+  - id: lint
+    provider: claude
+    prompt: lint it
+    optional: true
+  - id: build
+    provider: claude
+    prompt: build it
+`
+	definition, err := Decode([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !definition.Steps[0].Optional || definition.Steps[1].Optional {
+		t.Fatalf("decoded %+v", definition.Steps)
+	}
+	data, err := Encode(definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), "optional: true") != 1 {
+		t.Fatalf("encoded YAML:\n%s", data)
+	}
+}

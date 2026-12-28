@@ -91,8 +91,8 @@ func TestMigrationV3UpgradesPopulatedDatabase(t *testing.T) {
 	}
 	var version int
 	db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version)
-	if version != 3 {
-		t.Fatalf("version = %d", version)
+	if newest := migrations[len(migrations)-1].version; version != newest {
+		t.Fatalf("version = %d, want %d", version, newest)
 	}
 
 	// Constraints.
@@ -127,6 +127,10 @@ func TestMigrationV3UpgradesPopulatedDatabase(t *testing.T) {
 func TestMigrationV3Rollback(t *testing.T) {
 	db := testSchemaDB(t)
 	ctx := context.Background()
+	// Version 3 as the newest migration, as it was when it shipped.
+	all := migrations
+	migrations = all[:3]
+	t.Cleanup(func() { migrations = all })
 	if err := runMigrations(ctx, db); err != nil {
 		t.Fatal(err)
 	}

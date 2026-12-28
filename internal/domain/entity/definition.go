@@ -174,6 +174,10 @@ type Step struct {
 	GitHubAccount string `yaml:"github_account,omitempty"`
 	// OnWarning overrides the workflow's on_warning for this agent step.
 	OnWarning string `yaml:"on_warning,omitempty"`
+	// Optional marks a step whose failure does not block the workflow:
+	// supervise mode may continue past it (the steps that need it run with
+	// a note that it was skipped). Steps are required by default.
+	Optional bool `yaml:"optional,omitempty"`
 
 	// The fields below are for GitHub steps (Provider "github") only.
 

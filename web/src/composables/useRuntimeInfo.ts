@@ -34,6 +34,7 @@ export async function loadRuntimeInfo(force = false): Promise<RuntimeInfo | null
         live: Boolean(raw.live),
         fullAccess: Boolean(raw.fullAccess),
         providers: Array.isArray(raw.providers) ? raw.providers : [],
+        ...(raw.signedIn !== undefined ? { signedIn: Boolean(raw.signedIn) } : {}),
       }
       state.info = normalized
       state.loaded = true

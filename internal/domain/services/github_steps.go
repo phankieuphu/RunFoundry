@@ -216,15 +216,29 @@ func (s *RunService) runGitHub(ctx context.Context, call githubCall) (string, er
 		}
 		return closedOutput("pull request", call.repo, closed), nil
 	default:
-		created, err := s.github.CreatePullRequest(ctx, call.repo, call.pull)
-		if err != nil {
-			return "", err
-		}
 		base := call.pull.Base
 		if base == "" {
 			base = "the default branch"
 		}
 		branches := fmt.Sprintf("%s → %s", call.pull.Head, base)
+		if call.retried {
+			// The earlier attempt may have opened the pull request before
+			// failing (a lost reply): verify against GitHub before any
+			// write, reuse what it finds, and write nothing when the state
+			// cannot be established.
+			found, ok, err := s.github.FindOpenPullRequest(ctx, call.repo, call.pull.Head, call.pull.Base)
+			if err != nil {
+				return "", fmt.Errorf("could not verify whether an earlier attempt already opened a pull request from %s, so none was created: %w", call.pull.Head, err)
+			}
+			if ok {
+				found.Existing = true
+				return createdOutput("pull request", call.repo, call.pull.Title, call.pull.Body, branches, found), nil
+			}
+		}
+		created, err := s.github.CreatePullRequest(ctx, call.repo, call.pull)
+		if err != nil {
+			return "", err
+		}
 		return createdOutput("pull request", call.repo, call.pull.Title, call.pull.Body, branches, created), nil
 	}
 }

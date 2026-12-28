@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
-import { api, errorMessage, type Chat, type Run, type RunSummary } from '@/api/client'
+import {
+  api,
+  errorMessage,
+  type Chat,
+  type Run,
+  type RunSummary,
+  type SuperviseRunPolicyOptions,
+  type SupervisionConfig,
+} from '@/api/client'
+import { cloneSupervisionConfig, createDefaultSupervisionConfig } from '@/api/supervision'
 import ChatComposer from '@/components/ChatComposer.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
@@ -9,9 +18,19 @@ import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import SuperviseRunButton from '@/components/SuperviseRunButton.vue'
 import SupervisionStatus from '@/components/SupervisionStatus.vue'
+import ExecutionControls from '@/components/supervision/ExecutionControls.vue'
+import InterventionPanel from '@/components/supervision/InterventionPanel.vue'
+import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
+import SupervisorTimeline from '@/components/supervision/SupervisorTimeline.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
 import { useSupervision } from '@/composables/useSupervision'
-import { refreshChats } from '@/stores/chats'
+import {
+  ensureChatSupervisionRecord,
+  loadChatSupervision,
+  refreshChats,
+  saveChatSupervision,
+  setChatSupervisionSummary,
+} from '@/stores/chats'
 
 const props = defineProps<{ id: string }>()
 
@@ -20,7 +39,16 @@ const props = defineProps<{ id: string }>()
 const POLL_MS = 1000
 
 const { findModelLabel } = useModelPreferences()
-const { applySupervision, loadSupervision } = useSupervision()
+const {
+  applySupervision,
+  getExecutionState,
+  getDecisionsState,
+  handleSupervisionEvent,
+  loadDecisions,
+  loadExecution,
+  loadSupervision,
+  setConnectionState,
+} = useSupervision()
 
 const chat = ref<Chat | null>(null)
 const associatedRun = ref<Run | null>(null)
@@ -95,6 +123,59 @@ const associatedRunId = computed(() => {
   return id ? id : null
 })
 
+// Chat supervision policy state & editing for future runs.
+const chatPolicyRecord = computed(() => ensureChatSupervisionRecord(props.id))
+const chatSupervisionEnabled = computed(() =>
+  Boolean(chat.value?.supervision?.enabled || chatPolicyRecord.value.policy?.config.enabled || chatPolicyRecord.value.summary?.enabled),
+)
+const editingPolicy = ref(false)
+const policyDraft = ref<SupervisionConfig>(createDefaultSupervisionConfig(true))
+const policySaveMessage = ref('')
+const timelineExpanded = ref(false)
+
+const associatedExecutionState = computed(() =>
+  associatedRunId.value ? getExecutionState(associatedRunId.value) : null,
+)
+const associatedDecisionsState = computed(() =>
+  associatedRunId.value ? getDecisionsState(associatedRunId.value) : null,
+)
+const showExecutionSection = computed(() => Boolean(associatedExecutionState.value?.execution))
+
+const activatePolicyOptions = computed<SuperviseRunPolicyOptions | null>(() => {
+  if (!chatSupervisionEnabled.value) return null
+  const rev = chatPolicyRecord.value.policy?.revision ?? chat.value?.supervision?.revision
+  return {
+    chatId: props.id,
+    ...(rev !== undefined ? { supervisionConfigRevision: rev } : {}),
+  }
+})
+
+function openPolicyEditor() {
+  policySaveMessage.value = ''
+  if (chatPolicyRecord.value.policy) {
+    policyDraft.value = cloneSupervisionConfig(chatPolicyRecord.value.policy.config)
+  } else {
+    policyDraft.value = createDefaultSupervisionConfig(true)
+  }
+  editingPolicy.value = true
+}
+
+async function savePolicy() {
+  policySaveMessage.value = ''
+  const saved = await saveChatSupervision(props.id, policyDraft.value)
+  if (saved) {
+    editingPolicy.value = false
+    policySaveMessage.value = `Saved supervision policy (revision ${saved.revision}) for future runs.`
+  }
+}
+
+function loadAssociatedExecutionIfSupervised(run: Run) {
+  if (run.supervision && run.supervision.status !== 'inactive') {
+    void loadExecution(run.id, runAbortController?.signal)
+    void loadDecisions(run.id, { reset: true }, runAbortController?.signal)
+  }
+}
+
 function shortId(id: string): string {
   return id.length > 12 ? id.slice(0, 12) : id
 }
@@ -115,6 +196,7 @@ async function refreshAssociatedRun(runId: string, seq: number) {
     associatedRun.value = fresh
     associatedRunError.value = ''
     if (fresh.supervision) applySupervision(fresh.supervision, { force: true })
+    loadAssociatedExecutionIfSupervised(fresh)
   } catch (e) {
     if (seq !== chatSeq || associatedRunId.value !== runId) return
     associatedRunError.value = errorMessage(e)
@@ -127,12 +209,14 @@ function watchAssociatedRun(runId: string) {
   associatedRunError.value = ''
   const seq = chatSeq
   runAbortController = new AbortController()
+  setConnectionState(runId, 'connected')
   stopWatchingRun = api.watchRun(runId, {
     snapshot(value) {
       if (seq !== chatSeq || associatedRunId.value !== runId) return
       associatedRun.value = value
       associatedRunError.value = ''
       if (value.supervision) applySupervision(value.supervision)
+      loadAssociatedExecutionIfSupervised(value)
     },
     text() {
       // Output streaming is viewed on the full Run screen.
@@ -141,13 +225,27 @@ function watchAssociatedRun(runId: string) {
       if (seq !== chatSeq || associatedRunId.value !== runId) return
       applySupervision(value)
     },
+    supervisionEvent(type, envelope) {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      handleSupervisionEvent(type, envelope)
+    },
+    disconnected() {
+      if (seq !== chatSeq || associatedRunId.value !== runId) return
+      setConnectionState(runId, 'reconnecting')
+    },
     reconnect() {
       if (seq !== chatSeq || associatedRunId.value !== runId) return
+      setConnectionState(runId, 'connected')
       void refreshAssociatedRun(runId, seq)
       void loadSupervision(runId, runAbortController?.signal)
+      if (associatedExecutionState.value?.execution) {
+        void loadExecution(runId, runAbortController?.signal)
+        void loadDecisions(runId, { reset: true }, runAbortController?.signal)
+      }
     },
     failed() {
       if (seq !== chatSeq || associatedRunId.value !== runId) return
+      setConnectionState(runId, 'disconnected')
       stopWatchingRun = undefined
       void refreshAssociatedRun(runId, seq)
     },
@@ -161,6 +259,12 @@ async function show(value: Chat) {
   // The AI-written title arrives shortly after the first reply.
   if (chat.value && chat.value.title !== value.title) refreshChats()
   chat.value = value
+  if (value.supervision) {
+    setChatSupervisionSummary(value.id, value.supervision)
+    if (value.supervision.enabled && !chatPolicyRecord.value.loaded && !chatPolicyRecord.value.loading) {
+      void loadChatSupervision(value.id)
+    }
+  }
   loadError.value = ''
   if (value.messages.length !== before || wasPending !== value.pending) {
     // A finished reply reorders the sidebar history.
@@ -319,6 +423,84 @@ onBeforeUnmount(() => {
       </div>
 
       <section
+        v-if="chat && (chatSupervisionEnabled || editingPolicy)"
+        class="chat-policy-card"
+        aria-label="Chat supervision policy"
+        data-testid="chat-supervision-policy"
+      >
+        <div class="policy-head">
+          <div class="policy-title-wrap">
+            <strong>Supervision policy</strong>
+            <span v-if="chatPolicyRecord.policy || chat.supervision?.revision" class="rev-pill">
+              rev {{ chatPolicyRecord.policy?.revision ?? chat.supervision?.revision }}
+            </span>
+          </div>
+          <button
+            v-if="!editingPolicy"
+            type="button"
+            class="link-run-btn"
+            data-testid="chat-edit-policy-btn"
+            @click="openPolicyEditor"
+          >
+            Edit policy
+          </button>
+        </div>
+
+        <p v-if="chatPolicyRecord.loading" aria-busy="true" class="policy-note" data-testid="chat-policy-loading">
+          Loading supervision configuration…
+        </p>
+
+        <template v-else-if="editingPolicy">
+          <SupervisionConfigPanel
+            v-model="policyDraft"
+            :disabled="chatPolicyRecord.saving"
+            :show-workflow-note="false"
+          />
+          <div class="policy-edit-actions">
+            <button
+              type="button"
+              class="link-run-btn"
+              :disabled="chatPolicyRecord.saving"
+              @click="editingPolicy = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="link-run-btn primary-policy-btn"
+              :disabled="chatPolicyRecord.saving"
+              :aria-busy="chatPolicyRecord.saving ? 'true' : undefined"
+              data-testid="chat-save-policy-btn"
+              @click="savePolicy"
+            >
+              {{ chatPolicyRecord.saving ? 'Saving…' : 'Save for future runs' }}
+            </button>
+          </div>
+        </template>
+
+        <template v-else>
+          <p v-if="!associatedRunId" class="policy-note" data-testid="chat-supervision-awaiting">
+            Supervision is enabled for this chat and awaiting a workflow run. Existing runs are unaffected until explicitly activated.
+          </p>
+          <p v-if="chatPolicyRecord.policy?.config.instructions" class="policy-summary-text">
+            Instructions: {{ chatPolicyRecord.policy.config.instructions }}
+          </p>
+          <p v-if="chatPolicyRecord.policy" class="policy-meta-line">
+            Retries: {{ chatPolicyRecord.policy.config.retryPolicy.maxRetries }} ·
+            Backoff: {{ chatPolicyRecord.policy.config.retryPolicy.backoff }} ·
+            Rules: {{ chatPolicyRecord.policy.config.rules.length }}
+          </p>
+        </template>
+
+        <p v-if="policySaveMessage" role="status" class="policy-saved" data-testid="chat-policy-saved">
+          {{ policySaveMessage }}
+        </p>
+        <p v-if="chatPolicyRecord.error" role="alert" class="associated-run-error" data-testid="chat-policy-error">
+          {{ chatPolicyRecord.error }}
+        </p>
+      </section>
+
+      <section
         v-if="associatedRunId"
         class="associated-run-card"
         aria-label="Associated run"
@@ -357,7 +539,9 @@ onBeforeUnmount(() => {
           <SuperviseRunButton
             :run-id="associatedRunId"
             :supervision="associatedRun?.supervision"
+            :policy="activatePolicyOptions"
             :auto-load="!associatedRun?.supervision"
+            @updated="loadExecution(associatedRunId); loadDecisions(associatedRunId, { reset: true })"
           />
         </div>
 
@@ -366,6 +550,30 @@ onBeforeUnmount(() => {
           :supervision="associatedRun?.supervision"
           :show-view-run="true"
         />
+
+        <InterventionPanel
+          v-if="associatedExecutionState?.execution?.intervention"
+          :run-id="associatedRunId"
+        />
+
+        <ExecutionControls
+          v-if="showExecutionSection"
+          :run-id="associatedRunId"
+          compact
+        />
+
+        <div v-if="showExecutionSection || (associatedDecisionsState?.items.length ?? 0) > 0" class="chat-timeline-wrap">
+          <button
+            type="button"
+            class="link-run-btn"
+            :aria-expanded="timelineExpanded"
+            data-testid="chat-toggle-timeline"
+            @click="timelineExpanded = !timelineExpanded"
+          >
+            {{ timelineExpanded ? 'Hide decision history' : `View decision history (${associatedDecisionsState?.items.length ?? 0})` }}
+          </button>
+          <SupervisorTimeline v-if="timelineExpanded" :run-id="associatedRunId" compact />
+        </div>
       </section>
 
       <form
@@ -523,6 +731,69 @@ onBeforeUnmount(() => {
   border: 1px solid var(--app-border);
   border-radius: 0.75rem;
   background: var(--app-card-bg);
+}
+.chat-policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-bottom: 1rem;
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.75rem;
+  background: var(--app-card-bg);
+  box-shadow: var(--app-shadow-sm);
+}
+.policy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.policy-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.875rem;
+}
+.rev-pill {
+  padding: 0.08rem 0.42rem;
+  border-radius: 0.35rem;
+  background: var(--app-surface);
+  color: var(--app-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+}
+.policy-note,
+.policy-summary-text,
+.policy-meta-line {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--app-muted);
+  line-height: 1.45;
+}
+.policy-summary-text {
+  color: var(--app-text);
+}
+.policy-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+.primary-policy-btn {
+  border-color: transparent;
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+}
+.policy-saved {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--app-success);
+}
+.chat-timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
 }
 .associated-run-card {
   display: flex;

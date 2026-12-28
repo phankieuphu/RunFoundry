@@ -41,6 +41,18 @@ type RunService interface {
 	// may have sent, its message is only sent again with resendSignal;
 	// otherwise it returns entity.ErrSignalResendUnconfirmed.
 	RetryStep(id, step string, resendSignal bool) error
+	// CorrectStep runs agent step of a stopped run again with a correction
+	// instruction (in its CLI session when it kept one), then every step
+	// that needs it, as the AI supervisor's retry does. Only agent steps
+	// can be corrected; the step's prerequisites must have succeeded.
+	CorrectStep(id, step, instruction string) error
+	// CompleteStep records a stopped step of a failed or interrupted run
+	// as done without running it, with output as its result, then runs
+	// every step that needs it. Supervise mode uses it to skip an optional
+	// step's non-blocking failure and to reuse an outcome it verified
+	// itself (a pull request already merged). The step's prerequisites must
+	// have succeeded, and the step must not have succeeded already.
+	CompleteStep(id, step, output string) error
 	// Revise asks an agent step that already succeeded to change its output
 	// as message says, then runs every step after it that needs it again.
 	// The step resumes its CLI session when it kept one; otherwise it gets
@@ -89,6 +101,11 @@ type ChatService interface {
 	Providers() []string
 	// Create starts a chat with its first message and returns its ID.
 	Create(provider, content string) (string, error)
+	// CreateWith is Create where store saves the new chat instead of the
+	// chat repository, so data that belongs to the chat (its supervision
+	// policy) is stored in the same transaction. When store fails nothing
+	// is created and no reply starts.
+	CreateWith(provider, content string, store func(chat entity.Chat) error) (string, error)
 	// RecordExchange saves an already generated workflow assistant reply.
 	RecordExchange(id, provider, content, reply string) (string, error)
 	// Send adds a user message and starts generating the reply.

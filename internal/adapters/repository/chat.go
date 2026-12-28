@@ -20,14 +20,7 @@ func NewChatRepository(db *sql.DB) ports.ChatRepository {
 
 // Save implements ports.ChatRepository.
 func (r *ChatRepository) Save(chat entity.Chat) error {
-	messages := make([]models.Message, len(chat.Messages))
-	for i, message := range chat.Messages {
-		messages[i] = models.Message{
-			Role: string(message.Role), Content: message.Content, State: string(message.State),
-			Error: message.Error, Created: message.Created,
-		}
-	}
-	data, err := json.Marshal(models.Chat{Messages: messages, RunID: chat.RunID})
+	data, err := chatData(chat)
 	if err != nil {
 		return err
 	}
@@ -35,6 +28,18 @@ func (r *ChatRepository) Save(chat entity.Chat) error {
         ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, data=excluded.data`,
 		chat.ID, chat.Provider, chat.Title, chat.Created, chat.Updated, data)
 	return err
+}
+
+// chatData is the stored form of a chat's messages and link.
+func chatData(chat entity.Chat) ([]byte, error) {
+	messages := make([]models.Message, len(chat.Messages))
+	for i, message := range chat.Messages {
+		messages[i] = models.Message{
+			Role: string(message.Role), Content: message.Content, State: string(message.State),
+			Error: message.Error, Created: message.Created,
+		}
+	}
+	return json.Marshal(models.Chat{Messages: messages, RunID: chat.RunID})
 }
 
 // Get implements ports.ChatRepository.

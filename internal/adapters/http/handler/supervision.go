@@ -55,8 +55,16 @@ func (h *handler) getSupervision(w http.ResponseWriter, r *http.Request) {
 // supervise turns the supervisor on: 202 for a new session, 200 with the
 // same session for a repeated request.
 func (h *handler) supervise(w http.ResponseWriter, r *http.Request) {
-	var request struct{}
+	var request superviseRequest
 	if !decodeAPIJSON(w, r, &request, true) {
+		return
+	}
+	if request.ChatID != "" || present(request.Config) || request.SupervisionConfigRevision != nil {
+		h.superviseWithPolicy(w, r, request)
+		return
+	}
+	if h.supervision == nil {
+		writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "send chatId or config to supervise the run with a policy")
 		return
 	}
 	view, created, err := h.supervision.Activate(r.Context(), principalOf(r), r.PathValue("id"))

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"runfoundry/internal/adapters/jira"
 	"runfoundry/internal/adapters/library"
 	"runfoundry/internal/adapters/localsession"
+	"runfoundry/internal/adapters/metrics"
 	"runfoundry/internal/adapters/profiles"
 	"runfoundry/internal/adapters/repository"
 	"runfoundry/internal/adapters/shell"
@@ -117,6 +119,10 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	signalClient := signalPort(cfg)
 	var workflowService *services.WorkflowService
 	runOptions := []services.RunOption{
+		// Supervise mode's AI diagnosis reads untrusted failure evidence:
+		// it always runs on the sandboxed, read-only providers (no workspace,
+		// so Claude has no tools), never on full-access ones.
+		services.WithDiagnosisRunner(services.NewRunner(providers(cfg.Live, false))),
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
 		services.WithSignal(signalClient), services.WithSignalLiveWrites(cfg.Live), services.WithSignalAttachments(cfg.SignalAttachmentsDir),
 		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
@@ -170,6 +176,30 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 	defer features.supervision.Close()
+	// Supervise mode (policy-driven supervised execution) is on unless
+	// RUNFOUNDRY_SUPERVISE_MODE=off; turning it off leaves supervised runs'
+	// state and scheduled work stored for when it is on again.
+	var executions ports.SupervisedExecutionService
+	supervisionMetrics := metrics.NewSupervision()
+	if superviseModeEnabled() {
+		options := services.SupervisedExecutionOptions{Workflow: workflowService.Get, Logger: slog.Default(),
+			Capabilities: supervisionCapabilities(cfg.Live, cfg.FullAccess, os.Getenv(EnvSupervisionCapabilities)),
+			Metrics:      supervisionMetrics}
+		// Hybrid policies diagnose with the AI supervisor's provider.
+		if diagnoser, ok := runService.(ports.FailureDiagnoser); ok {
+			options.Diagnoser = diagnoser
+		}
+		// pr.* and ci.* come from read-only gh pr view calls.
+		if status, ok := gh.(ports.PullRequestStatus); ok {
+			options.PullRequests = status
+		}
+		executionService := services.NewSupervisedExecutionService(runService, repository.NewSupervisedExecutionRepository(database.DB), options)
+		if err := executionService.Start(ctx); err != nil {
+			return fmt.Errorf("recover supervised executions: %w", err)
+		}
+		defer executionService.Close()
+		executions = executionService
+	}
 
 	// The natively managed service takes its token only from its secrets
 	// file; otherwise -auth-token, then RUNFOUNDRY_AUTH_TOKEN.
@@ -197,7 +227,8 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
 		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, LocalSessionKey: sessionKey, UI: web.Dist(),
 		Profiles: profileService,
-		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision,
+		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision, Executions: executions,
+		SupervisionMetrics: supervisionMetrics, Metrics: supervisionMetrics.Handler(),
 		FullAccess: cfg.Live && cfg.FullAccess,
 		ProfileStatus: func(ctx context.Context, profile entity.ProviderProfile) ports.ProfileStatus {
 			return aiprovider.CheckProfile(ctx, profile, cfg.Live)
@@ -270,6 +301,43 @@ func resolveCompatDir(preferred, legacy string) string {
 		return legacy
 	}
 	return preferred
+}
+
+// EnvSuperviseMode turns supervise mode off when set to "off" (or "false",
+// "0").
+const EnvSuperviseMode = "RUNFOUNDRY_SUPERVISE_MODE"
+
+// EnvSupervisionCapabilities lists the correction capabilities supervise
+// mode may grant ("auto_fix,metadata_fix", or "none"). Unset grants both,
+// except with live full-access providers, which get none whatever it
+// says: their agents run without a sandbox, so a correction's limits could
+// not be enforced independently. conflict_resolution is never granted.
+const EnvSupervisionCapabilities = "RUNFOUNDRY_SUPERVISION_CAPABILITIES"
+
+func supervisionCapabilities(live, fullAccess bool, setting string) []string {
+	if live && fullAccess {
+		return nil
+	}
+	setting = strings.TrimSpace(setting)
+	if setting == "" {
+		return []string{entity.CapabilityAutoFix, entity.CapabilityMetadataFix}
+	}
+	var granted []string
+	for _, capability := range strings.Split(setting, ",") {
+		capability = strings.TrimSpace(capability)
+		if (capability == entity.CapabilityAutoFix || capability == entity.CapabilityMetadataFix) && !slices.Contains(granted, capability) {
+			granted = append(granted, capability)
+		}
+	}
+	return granted
+}
+
+func superviseModeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvSuperviseMode))) {
+	case "off", "false", "0", "no":
+		return false
+	}
+	return true
 }
 
 // databaseSchema keeps demo and live history apart in the same database.

@@ -12,9 +12,13 @@ import {
   jiraActionLabel,
   runStepsOf,
   signalActionLabel,
+  type ChatSupervisionPolicy,
   type SignalRunInputs,
+  type SupervisionConfig,
+  type ValidationIssue,
   type Workflow,
 } from '@/api/client'
+import { cloneSupervisionConfig, createDefaultSupervisionConfig, validateSupervisionConfigLocally } from '@/api/supervision'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
@@ -23,8 +27,10 @@ import PullRequestFields from '@/components/PullRequestFields.vue'
 import RunAccounts from '@/components/RunAccounts.vue'
 import RuntimeAccessBanner from '@/components/RuntimeAccessBanner.vue'
 import SignalFields from '@/components/SignalFields.vue'
+import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
+import { loadChatSupervision } from '@/stores/chats'
 import { parallelGroups } from '@/lib/parallel'
 import {
   composePromptWithFiles,
@@ -34,9 +40,26 @@ import {
   type AttachedPromptFile,
 } from '@/lib/promptFile'
 
-const props = defineProps<{ id: string }>()
+const props = defineProps<{ id: string; chatId?: string }>()
 const router = useRouter()
 const { effectiveModelId } = useModelPreferences()
+
+const resolvedChatId = computed(() => {
+  if (props.chatId?.trim()) return props.chatId.trim()
+  if (typeof window === 'undefined') return ''
+  try {
+    return new URLSearchParams(window.location.search).get('chatId')?.trim() ?? ''
+  } catch {
+    return ''
+  }
+})
+const inheritedPolicy = ref<ChatSupervisionPolicy | null>(null)
+const inheritedPolicyLoading = ref(false)
+const inheritedPolicyError = ref('')
+const useInheritedPolicy = ref(false)
+const customizePolicy = ref(false)
+const customPolicyConfig = ref<SupervisionConfig>(createDefaultSupervisionConfig(true))
+const policyValidationErrors = ref<ValidationIssue[]>([])
 
 const workflow = ref<Workflow | null>(null)
 const loadError = ref('')
@@ -90,11 +113,32 @@ const briefEl = ref<HTMLTextAreaElement>()
 const fileInput = ref<HTMLInputElement>()
 
 onMounted(async () => {
+  const chatId = resolvedChatId.value
+  const chatPolicyPromise = chatId
+    ? (async () => {
+        inheritedPolicyLoading.value = true
+        inheritedPolicyError.value = ''
+        try {
+          const policy = await loadChatSupervision(chatId)
+          if (policy && policy.config.enabled) {
+            inheritedPolicy.value = policy
+            useInheritedPolicy.value = true
+            customPolicyConfig.value = cloneSupervisionConfig(policy.config)
+          }
+        } catch (e) {
+          inheritedPolicyError.value = errorMessage(e)
+        } finally {
+          inheritedPolicyLoading.value = false
+        }
+      })()
+    : Promise.resolve()
+
   try {
     workflow.value = await api.workflow(props.id)
   } catch (e) {
     loadError.value = errorMessage(e)
   }
+  await chatPolicyPromise
   briefEl.value?.focus()
 })
 
@@ -194,8 +238,33 @@ async function start() {
     // Only chosen profiles are sent: none keeps every provider's default sign-in.
     const chosenProfiles = Object.keys(profiles.value).length ? profiles.value : undefined
     const chosenModelId = hasAgentSteps.value ? (effectiveModelId.value ?? undefined) : undefined
-    const runOptions: { supervise?: boolean; modelId?: string } = {}
-    if (!supervise.value) runOptions.supervise = false
+    const runOptions: {
+      supervise?: boolean
+      modelId?: string
+      chatId?: string
+      supervisionConfigRevision?: number
+      supervision?: SupervisionConfig
+    } = {}
+    if (!supervise.value) {
+      runOptions.supervise = false
+    } else if (customizePolicy.value) {
+      const check = validateSupervisionConfigLocally(
+        customPolicyConfig.value,
+        runSteps.value.map((s) => s.id),
+      )
+      if (!check.valid) {
+        policyValidationErrors.value = check.errors
+        submitError.value = 'Fix the supervision policy errors before starting this run.'
+        return
+      }
+      policyValidationErrors.value = []
+      runOptions.supervise = true
+      runOptions.supervision = customPolicyConfig.value
+    } else if (useInheritedPolicy.value && inheritedPolicy.value) {
+      runOptions.chatId = inheritedPolicy.value.chatId
+      runOptions.supervise = true
+      runOptions.supervisionConfigRevision = inheritedPolicy.value.revision
+    }
     if (chosenModelId) runOptions.modelId = chosenModelId
     const hasRunOptions = Object.keys(runOptions).length > 0
 
@@ -304,10 +373,23 @@ function onKeydown(event: KeyboardEvent) {
           />
         </div>
         <div v-if="hasAgentSteps" class="field supervise-field">
-          <label class="supervise-checkbox" for="new-run-supervise">
-            <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting" data-testid="supervise" />
-            <span>Supervise this run</span>
-          </label>
+          <div class="supervise-head-row">
+            <label class="supervise-checkbox" for="new-run-supervise">
+              <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting" data-testid="supervise" />
+              <span>Supervise this run</span>
+            </label>
+            <button
+              v-if="supervise"
+              type="button"
+              class="customize-policy-btn"
+              :aria-expanded="customizePolicy"
+              :disabled="submitting"
+              data-testid="new-run-customize-policy"
+              @click="customizePolicy = !customizePolicy"
+            >
+              {{ customizePolicy ? 'Hide policy editor' : 'Configure supervision policy' }}
+            </button>
+          </div>
           <p class="supervise-hint" data-testid="supervise-hint">
             <template v-if="supervise">
               When an agent step fails or warns, {{ workflow.supervisor?.provider || 'Claude' }} reads its reply and
@@ -316,6 +398,43 @@ function onKeydown(event: KeyboardEvent) {
             </template>
             <template v-else>Failed and warning steps wait for you.</template>
           </p>
+
+          <p v-if="inheritedPolicyLoading" aria-busy="true" class="supervise-hint" data-testid="new-run-policy-loading">
+            Loading inherited chat supervision policy…
+          </p>
+          <p v-else-if="inheritedPolicyError" role="alert" class="field-error" data-testid="new-run-policy-error">
+            Could not load chat supervision policy: {{ inheritedPolicyError }}
+          </p>
+          <div
+            v-else-if="supervise && inheritedPolicy"
+            class="inherited-policy-box"
+            data-testid="new-run-inherited-policy"
+          >
+            <label class="supervise-checkbox">
+              <input v-model="useInheritedPolicy" type="checkbox" :disabled="submitting || customizePolicy" data-testid="new-run-use-inherited" />
+              <span>
+                Use chat policy (revision {{ inheritedPolicy.revision }})
+              </span>
+            </label>
+            <p v-if="inheritedPolicy.config.instructions" class="supervise-hint">
+              Instructions: {{ inheritedPolicy.config.instructions }}
+            </p>
+            <p class="supervise-hint">
+              Retries: {{ inheritedPolicy.config.retryPolicy.maxRetries }} ·
+              Rules: {{ inheritedPolicy.config.rules.length }}
+            </p>
+          </div>
+
+          <SupervisionConfigPanel
+            v-if="supervise && customizePolicy"
+            v-model="customPolicyConfig"
+            :workflow-id="workflow.id"
+            :step-ids="runSteps.map((s) => s.id)"
+            :disabled="submitting"
+            :server-errors="policyValidationErrors"
+            :show-workflow-note="false"
+            class="new-run-policy-panel"
+          />
         </div>
         <div v-if="runStepsOf(workflow).some((step) => step.action === 'read_pull_request')" class="field">
           <PullRequestFields v-model="pullRequests" :steps="runStepsOf(workflow)" :repo="githubRepo" :disabled="submitting" />
@@ -883,7 +1002,43 @@ function onKeydown(event: KeyboardEvent) {
 .supervise-field {
   display: flex;
   flex-direction: column;
+  gap: 0.4rem;
+}
+.supervise-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.customize-policy-btn {
+  width: auto;
+  margin: 0;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.45rem;
+  background: var(--app-bg);
+  color: var(--app-text);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: none;
+}
+.customize-policy-btn:hover:not(:disabled) {
+  background: var(--app-surface);
+}
+.inherited-policy-box {
+  display: flex;
+  flex-direction: column;
   gap: 0.25rem;
+  margin-top: 0.25rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.55rem;
+  background: var(--app-surface);
+}
+.new-run-policy-panel {
+  margin-top: 0.35rem;
 }
 .supervise-checkbox {
   display: inline-flex;
