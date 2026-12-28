@@ -1,0 +1,37 @@
+{
+  "$comment": "Shared supervision contract values. Checked by internal/domain/services/supervision_contract_test.go and web/src/api/__tests__/supervisionContractFixture.test.ts; change both sides together.",
+  "fields": {
+    "step.id": "string",
+    "step.status": "string",
+    "step.output": "string",
+    "step.required": "boolean",
+    "error.category": "string",
+    "error.message": "string",
+    "retry.count": "number",
+    "retry.max": "number",
+    "loop.iteration": "number",
+    "pr.number": "number",
+    "pr.reviewDecision": "string",
+    "pr.status": "string",
+    "pr.mergeable": "boolean",
+    "pr.merged": "boolean",
+    "ci.status": "string",
+    "ci.failedChecks": "list"
+  },
+  "enumValues": {
+    "step.status": ["running", "succeeded", "failed", "canceled", "interrupted", "paused"],
+    "pr.status": ["open", "closed", "merged"],
+    "ci.status": ["pending", "success", "failure", "none"]
+  },
+  "operators": ["eq", "ne", "gt", "gte", "lt", "lte", "contains", "startsWith", "endsWith", "in", "exists"],
+  "actions": ["retry", "fix_and_retry", "continue", "wait", "pause", "stop", "refreshChecks"],
+  "capabilities": ["auto_fix", "metadata_fix", "conflict_resolution"],
+  "failureCategories": [
+    "network_timeout", "rate_limited", "server_error", "pr_already_exists", "no_changes", "invalid_pr_metadata",
+    "merge_conflict", "ci_pending", "ci_failed", "approval_required", "permission_denied", "branch_protection",
+    "already_merged", "retry_exhausted", "unknown"
+  ],
+  "retryableCategories": ["network_timeout", "rate_limited", "server_error"],
+  "executionStatuses": ["pending", "running", "retrying", "waiting", "paused", "stopped", "completed", "failed"],
+  "commands": ["stop", "continue", "retry", "resume", "resolve"]
+}
