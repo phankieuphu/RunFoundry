@@ -65,7 +65,7 @@ jobs:
           VER="${{ steps.version.outputs.version }}"
           for target in "darwin arm64" "darwin amd64" "linux arm64" "linux amd64"; do
             set -- $target
-            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/runfoundry ./cmd/server
+            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X runfoundry/config.Version=${VER}" -o dist/runfoundry ./cmd/server
             tar -czf "dist/runfoundry_${VER}_${1}_${2}.tar.gz" -C dist runfoundry
             rm -f dist/runfoundry
           done

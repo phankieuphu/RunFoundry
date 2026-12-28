@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"runfoundry/config"
+	"runfoundry/internal/adapters/updater"
 )
 
 // Exit codes of the lifecycle commands.
@@ -53,6 +54,20 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 			url = DefaultURL
 		}
 		return openSignIn(m.Out, m.Err, url, false)
+	}
+	if cfg.Command == config.CommandUpdate {
+		if _, err := updater.Run(ctx, updater.Options{
+			CurrentVersion: config.Version,
+			TargetVersion:  cfg.UpdateVersion,
+			CheckOnly:      cfg.UpdateCheck,
+			Force:          cfg.UpdateForce,
+			Out:            m.Out,
+			Err:            m.Err,
+		}); err != nil {
+			fmt.Fprintf(m.Err, "error: %v\n", err)
+			return ExitFailed
+		}
+		return ExitOK
 	}
 	if cfg.Command == config.CommandStart && cfg.Foreground {
 		if err := run(ctx, cfg, os.Stdin, m.Out); err != nil {

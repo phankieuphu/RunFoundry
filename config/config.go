@@ -26,6 +26,7 @@ const (
 	CommandProvider       = "provider"        // -provider: one stdin prompt, in the foreground
 	CommandCheckProviders = "check-providers" // -check-providers, in the foreground
 	CommandService        = "service"         // native systemd / launchd management; see ServiceAction
+	CommandUpdate         = "update"          // update the binary via Homebrew or GitHub Releases
 )
 
 // Actions of the service command (runfoundry service <action>).
@@ -107,6 +108,13 @@ type Config struct {
 	// credentials come only from the managed secrets file, never from the
 	// environment, so EffectiveAuthToken and EffectiveDatabase ignore it.
 	Managed bool `json:"managed,omitempty"`
+
+	// UpdateCheck, UpdateVersion, UpdateForce and UpdateNoRestart configure
+	// CommandUpdate.
+	UpdateCheck     bool   `json:"updateCheck,omitempty"`
+	UpdateVersion   string `json:"updateVersion,omitempty"`
+	UpdateForce     bool   `json:"updateForce,omitempty"`
+	UpdateNoRestart bool   `json:"updateNoRestart,omitempty"`
 
 	// Ready, when set, is called with the server's address once it listens
 	// and before it serves. It is set by the service manager, never parsed.
@@ -204,6 +212,8 @@ const usageText = `Usage:
                                     turn starting at login on or off for the installed service
   runfoundry service status         report the registration, the service state and its health
   runfoundry service uninstall      stop and remove the native registration (keeps data and settings)
+  runfoundry update [--check] [--version vX.Y.Z] [--force] [--no-restart]
+                                    update RunFoundry via Homebrew or GitHub Releases
   runfoundry -provider codex < prompt.txt
                                     run one prompt with a provider CLI, in the foreground
   runfoundry -check-providers       report installed provider CLIs and their sign-in status
@@ -233,7 +243,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
 		switch command {
-		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs, CommandOpen:
+		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs, CommandOpen, CommandUpdate:
 			cfg.Command = command
 		case CommandService:
 			cfg.Command = command
@@ -327,6 +337,13 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		flags.IntVar(&cfg.LogLines, "n", DefaultLogLines, "number of recent lines to print")
 		flags.BoolVar(&cfg.Follow, "follow", false, "keep printing new lines until interrupted")
 		flags.BoolVar(&cfg.Follow, "f", false, "short for -follow")
+	case cfg.Command == CommandUpdate:
+		flags.BoolVar(&cfg.UpdateCheck, "check", false, "only check for a newer release without installing it")
+		flags.StringVar(&cfg.UpdateVersion, "version", "", "install a specific release tag (for example v1.2.0)")
+		flags.BoolVar(&cfg.UpdateForce, "force", false, "install even if already on the target version or running a dev build")
+		flags.BoolVar(&cfg.UpdateNoRestart, "no-restart", false, "do not restart a running service after updating")
+		flags.DurationVar(&cfg.ReadyTimeout, "ready-timeout", DefaultReadyTimeout, "how long to wait for the restarted service to become ready")
+		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a running service to shut down")
 	}
 
 	if err := flags.Parse(args); err != nil {
