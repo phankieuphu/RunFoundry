@@ -152,7 +152,7 @@ func (k *keyedLocks) lock(key string) func() {
 // Start recovers executions left by a previous process and starts the
 // scheduler.
 func (s *SupervisedExecutionService) Start(ctx context.Context) error {
-	if err := s.recover(ctx); err != nil {
+	if err := s.recover(ctx, true); err != nil {
 		return err
 	}
 	s.wg.Add(1)
@@ -180,17 +180,26 @@ func (s *SupervisedExecutionService) wake() {
 // restart), restores their checkpoints and follows their runs again.
 // Paused executions keep their interventions; due jobs run on the next
 // scheduler pass.
-func (s *SupervisedExecutionService) recover(ctx context.Context) error {
+// At startup, a run still on hold whose execution was stored (the process
+// stopped between attaching supervision and releasing the run) is released
+// now: its supervision is in place, and no step ran before it.
+func (s *SupervisedExecutionService) recover(ctx context.Context, startup bool) error {
 	claimed, err := s.repo.ClaimExecutions(ctx, s.opts.Owner, s.now(), s.opts.LeaseTTL)
 	if err != nil {
 		return err
 	}
 	for _, execution := range claimed {
-		if _, err := s.runs.Get(execution.RunID); err != nil {
+		run, err := s.runs.Get(execution.RunID)
+		if err != nil {
 			if !errors.Is(err, entity.ErrNotFound) {
 				return err
 			}
 			continue
+		}
+		if startup && execution.Status == entity.ExecutionPending && onHold(run) {
+			if err := s.runs.Resume(run.ID); err != nil && !errors.Is(err, entity.ErrState) {
+				s.log.Warn("could not release a supervised run on hold", "run", run.ID, "error", err)
+			}
 		}
 		s.mu.Lock()
 		known := s.following[execution.RunID]
@@ -218,7 +227,7 @@ func (s *SupervisedExecutionService) schedule() {
 		}
 		if s.now().Sub(lastClaim) >= s.opts.LeaseTTL/3 {
 			lastClaim = s.now()
-			if err := s.recover(s.ctx); err != nil && s.ctx.Err() == nil {
+			if err := s.recover(s.ctx, false); err != nil && s.ctx.Err() == nil {
 				s.log.Warn("could not renew supervised execution leases", "error", err)
 			}
 			if pending, err := s.repo.PendingJobs(s.ctx); err == nil {
@@ -683,6 +692,11 @@ func (p *executionPlan) resolve(decisionID, outcome string) {
 func (s *SupervisedExecutionService) plan(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, external EvalContext) (*executionPlan, error) {
 	now := s.now()
 	next := cloneExecution(execution)
+	if execution.Status == entity.ExecutionPending && onHold(run) {
+		// Created on hold: the run is released once its supervision is
+		// stored, so there is nothing to follow yet.
+		return nil, nil
+	}
 	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
 	syncCheckpoint(&next, run)
 	// A correction is verified once the step it was for succeeds again.
@@ -947,7 +961,10 @@ func (s *SupervisedExecutionService) apply(plan *executionPlan, next *entity.Sup
 		plan.change.Jobs = append(plan.change.Jobs, s.newJob(run.ID, stepID, entity.JobCheck, 0, next.NextActionAt))
 		plan.change.Decisions = append(plan.change.Decisions, s.newDecision(run.ID, stepID, stored.ID, rec, "supervisor", entity.DecisionSucceeded, now))
 	case entity.ActionStop:
-		moveTo(next, entity.ExecutionFailed)
+		// A configured stop (a rule, or the stop fallback once retries run
+		// out) ends the execution exactly like the Stop command: terminal,
+		// with its scheduled work canceled and no automatic retry after it.
+		moveTo(next, entity.ExecutionStopped)
 		next.Intervention, next.NextActionAt = nil, time.Time{}
 		cp.ActiveLoop = ""
 		plan.change.CancelPendingJobs = true

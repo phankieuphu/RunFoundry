@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -398,6 +399,11 @@ func TestStartRunWithChatPolicy(t *testing.T) {
 	if !runs.input.Unsupervised || runs.input.Supervise || fake.attached == nil || fake.attached.Revision != 1 {
 		t.Fatalf("input %+v, attached %+v", runs.input, fake.attached)
 	}
+	// The run is created on hold and released only once supervision is
+	// stored, so no step runs unsupervised.
+	if !runs.input.Hold || !slices.Equal(runs.resumed, []string{"run-1042"}) {
+		t.Fatalf("hold %v, resumed %v", runs.input.Hold, runs.resumed)
+	}
 	if chat, _ := chats.Get(chatID); chat.RunID != "run-1042" {
 		t.Fatalf("chat not linked: %q", chat.RunID)
 	}
@@ -418,10 +424,12 @@ func TestStartRunWithChatPolicy(t *testing.T) {
 	if recorder, body := doJSON(t, inner, http.MethodPost, "/api/runs", start); recorder.Code != http.StatusUnauthorized || body["code"] != codeUnauthorized {
 		t.Fatalf("anonymous supervised start: %d %s", recorder.Code, recorder.Body)
 	}
-	// When the execution cannot start, the run is canceled.
+	// When the execution cannot start, the run on hold is discarded and
+	// never released: zero steps run.
 	fake.attachErr = errors.New("database down")
-	if recorder, _ := doJSON(t, h, http.MethodPost, "/api/runs", start); recorder.Code != http.StatusInternalServerError || runs.canceled != "run-1042" {
-		t.Fatalf("attach failure: %d, canceled %q", recorder.Code, runs.canceled)
+	runs.resumed = nil
+	if recorder, _ := doJSON(t, h, http.MethodPost, "/api/runs", start); recorder.Code != http.StatusInternalServerError || runs.canceled != "run-1042" || len(runs.resumed) != 0 {
+		t.Fatalf("attach failure: %d, canceled %q, resumed %v", recorder.Code, runs.canceled, runs.resumed)
 	}
 }
 
@@ -464,10 +472,17 @@ func TestStartRunWithInlinePolicy(t *testing.T) {
 type cancelRecorder struct {
 	modelStartRecorder
 	canceled string
+	resumed  []string
 }
 
 func (c *cancelRecorder) Cancel(id string) error {
 	c.canceled = id
+	return nil
+}
+
+// Resume records the release of a run started on hold.
+func (c *cancelRecorder) Resume(id string) error {
+	c.resumed = append(c.resumed, id)
 	return nil
 }
 

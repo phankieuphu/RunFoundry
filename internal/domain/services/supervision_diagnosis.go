@@ -31,7 +31,13 @@ func (s *RunService) Diagnose(ctx context.Context, request entity.DiagnosisReque
 		supervisor = *request.Run.Definition.Supervisor
 	}
 	provider := cmp.Or(supervisor.Provider, defaultSupervisorProvider)
-	if s.runner.providers[provider] == nil {
+	// The diagnosis never runs on the steps' runner, which may be full
+	// access: only on the separately constrained diagnosis runner.
+	runner := s.diagnosisRunner
+	if runner == nil {
+		return entity.Diagnosis{}, fmt.Errorf("%w: no constrained diagnosis provider is configured", ErrDiagnosisInconclusive)
+	}
+	if runner.providers[provider] == nil {
 		return entity.Diagnosis{}, fmt.Errorf("%w: provider %s is not available", ErrDiagnosisInconclusive, provider)
 	}
 	ctx, cancel := context.WithTimeout(ctx, supervisorTimeout)
@@ -54,7 +60,7 @@ func (s *RunService) Diagnose(ctx context.Context, request entity.DiagnosisReque
 	var err error
 	for try := 0; try < 2; try++ {
 		var reply string
-		if reply, err = s.runner.RunStep(ctx, provider, prompt); err != nil {
+		if reply, err = runner.RunStep(ctx, provider, prompt); err != nil {
 			break
 		}
 		var diagnosis entity.Diagnosis

@@ -190,16 +190,17 @@ export function ensureDecisionsState(runId: string): DecisionsStoreState {
 
 /**
  * Applies a server Supervision payload to the store.
- * Outdated SSE revisions are ignored unless `force` is true (authoritative REST response).
+ * Older revisions are always ignored; `force` lets an authoritative REST response refresh the same revision.
  */
 export function applySupervision(data: Supervision, options?: { force?: boolean }): boolean {
   const entry = ensureSupervisionState(data.runId)
   const force = options?.force === true
 
-  if (!force && entry.loaded) {
-    if (data.revision < entry.revision) return false
-    if (entry.revision > 0 && data.revision === entry.revision) return false
-  }
+  // Revisions only move forward: a delayed REST response never restores
+  // an older state than an event already applied. `force` only lets an
+  // authoritative response refresh the same revision.
+  if (entry.loaded && typeof data.revision === 'number' && data.revision < entry.revision) return false
+  if (!force && entry.loaded && entry.revision > 0 && data.revision === entry.revision) return false
 
   entry.sessionId = data.sessionId ?? null
   entry.status = data.status
@@ -219,7 +220,7 @@ export function applySupervision(data: Supervision, options?: { force?: boolean 
 
 /**
  * Applies a SupervisedExecution snapshot to the store.
- * Discards duplicate event IDs and stale revisions unless `force` is true.
+ * Discards duplicate event IDs and older revisions from any source; `force` only refreshes the same revision.
  */
 export function applyExecution(
   data: SupervisedExecution,
@@ -229,10 +230,11 @@ export function applyExecution(
   const entry = ensureExecutionState(data.runId)
   const force = options?.force === true
 
-  if (!force && entry.execution) {
-    if (data.revision < entry.execution.revision) return false
-    if (data.revision === entry.execution.revision && entry.loaded) return false
-  }
+  // Revisions only move forward, whatever the source (REST load, command
+  // response or SSE event): a delayed response never restores an older
+  // status or older controls. `force` only refreshes the same revision.
+  if (entry.execution && data.revision < entry.execution.revision) return false
+  if (!force && entry.execution && data.revision === entry.execution.revision && entry.loaded) return false
 
   entry.execution = {
     ...data,

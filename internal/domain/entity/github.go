@@ -33,6 +33,10 @@ type RunInput struct {
 	// off, even when the workflow has one or it is on by default.
 	Supervise    bool
 	Unsupervised bool
+	// Hold stores the run paused before any step starts, instead of
+	// launching it: the caller attaches what must be in place first (a
+	// supervised execution) and then calls Resume, or Cancel to discard it.
+	Hold bool
 	// Model is the validated model chosen for the run; nil keeps each
 	// step's own model or its provider's default.
 	Model *ModelSelection

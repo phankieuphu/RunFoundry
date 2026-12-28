@@ -38,11 +38,14 @@ const partialSaveInterval = time.Second
 const DefaultMaxParallel = 4
 
 type RunService struct {
-	runner      *Runner
-	log         *slog.Logger
-	feed        *feed
-	repository  ports.RunRepository
-	maxParallel int
+	runner *Runner
+	// diagnosisRunner runs supervise mode's AI-assisted diagnosis; see
+	// WithDiagnosisRunner.
+	diagnosisRunner *Runner
+	log             *slog.Logger
+	feed            *feed
+	repository      ports.RunRepository
+	maxParallel     int
 	// retryDelay is how long to wait before automatic retry n (1-based) of
 	// a failed step.
 	retryDelay func(n int) time.Duration
@@ -142,6 +145,16 @@ func WithRunFolders(dir string) RunOption {
 // WithTitler names new runs with short AI-written titles.
 func WithTitler(titler TitleFunc) RunOption {
 	return func(s *RunService) { s.titler = titler }
+}
+
+// WithDiagnosisRunner makes supervise mode's AI-assisted diagnosis use
+// runner instead of the steps' runner. The diagnosis reads untrusted
+// failure evidence, so it must run on providers that are constrained
+// independently of the run (sandboxed, read-only, tools off without a
+// workspace): never on full-access providers. Without this option the
+// diagnosis refuses to run (it is inconclusive and the failure pauses).
+func WithDiagnosisRunner(runner *Runner) RunOption {
+	return func(s *RunService) { s.diagnosisRunner = runner }
 }
 
 // WithMaxParallel limits how many steps of a run call providers at the same
@@ -562,7 +575,15 @@ func (s *RunService) StartWith(def entity.Definition, input entity.RunInput) (st
 		}
 	}
 	run.Definition.Steps = append([]entity.Step(nil), def.Steps...)
-	if err := s.launch(run, nil, nil, nil, nil); err != nil {
+	if input.Hold {
+		// Stored paused with no attempt: nothing runs until Resume.
+		run.State = entity.Paused
+		if err := s.repository.Save(s.withTitle(run)); err != nil {
+			return "", err
+		}
+		s.feed.changed(runKey(run.ID))
+		s.runLog(run).Info("run created on hold", "steps", len(run.Definition.Steps))
+	} else if err := s.launch(run, nil, nil, nil, nil); err != nil {
 		return "", err
 	}
 	if s.titler != nil {
@@ -1010,7 +1031,19 @@ func (s *RunService) Cancel(id string) error {
 	defer s.mu.Unlock()
 	entry, ok := s.active[id]
 	if !ok {
-		return entity.ErrState
+		// A run on hold (StartWith with Hold) never started: canceling it
+		// just records that it will not run.
+		run, err := s.repository.Get(id)
+		if err != nil || !onHold(run) {
+			return entity.ErrState
+		}
+		run.State = entity.Canceled
+		if err := s.repository.Save(s.withTitle(run)); err != nil {
+			return err
+		}
+		s.feed.changed(runKey(run.ID))
+		s.runLog(run).Info("run on hold canceled")
+		return nil
 	}
 	s.log.Info("run cancel requested", "run", id)
 	entry.cancel()
@@ -1019,6 +1052,11 @@ func (s *RunService) Cancel(id string) error {
 
 // resumable reports whether Retry, Retry step and Continue may pick up a run
 // in state.
+// onHold reports whether run was created on hold and has not started.
+func onHold(run entity.Run) bool {
+	return run.State == entity.Paused && len(run.Attempts) == 0
+}
+
 func resumable(state entity.State) bool {
 	return state == entity.Failed || state == entity.Interrupted || state == entity.Paused
 }

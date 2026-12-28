@@ -351,14 +351,92 @@ func startSupervised(t *testing.T, providers map[string]ports.Provider, policy e
 	runs := newRetryService(t, providers)
 	repo := newMemoryExecutions()
 	executions := newExecutions(t, runs, repo)
-	id, err := runs.StartWith(twoSteps(), entity.RunInput{Brief: "x", Unsupervised: true})
+	id, err := runs.StartWith(twoSteps(), entity.RunInput{Brief: "x", Unsupervised: true, Hold: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, created, err := executions.Attach(context.Background(), entity.LocalPrincipal, id, policy); err != nil || !created {
 		t.Fatalf("attach: %v %v", created, err)
 	}
+	if err := runs.Resume(id); err != nil {
+		t.Fatalf("release: %v", err)
+	}
 	return runs, executions, repo, id
+}
+
+func TestSupervisedRunOnHoldRunsNoStepBeforeSupervisionIsStored(t *testing.T) {
+	var calls atomic.Int32
+	step := providerFunc(func(context.Context, string) (string, error) { calls.Add(1); return "ok", nil })
+	runs := newRetryService(t, map[string]ports.Provider{"planner": step, "builder": step})
+	repo := newMemoryExecutions()
+	executions := newExecutions(t, runs, repo)
+
+	// Attaching fails (here: a disabled policy): the run on hold is
+	// discarded without running a single step.
+	id, err := runs.StartWith(twoSteps(), entity.RunInput{Brief: "x", Unsupervised: true, Hold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run, _ := runs.Get(id); run.State != entity.Paused || len(run.Attempts) != 0 {
+		t.Fatalf("on hold = %s with %d attempts", run.State, len(run.Attempts))
+	}
+	disabled := testPolicy(func(c *entity.SupervisionConfig) { c.Enabled = false })
+	if _, _, err := executions.Attach(context.Background(), entity.LocalPrincipal, id, disabled); err == nil {
+		t.Fatal("attach with a disabled policy succeeded")
+	}
+	if err := runs.Cancel(id); err != nil {
+		t.Fatalf("cancel on hold: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if run, _ := runs.Get(id); run.State != entity.Canceled || len(run.Attempts) != 0 || calls.Load() != 0 {
+		t.Fatalf("after attach failure: %s, %d attempts, %d calls", run.State, len(run.Attempts), calls.Load())
+	}
+
+	// Attached: the execution waits for the release, then follows the run.
+	id, err = runs.StartWith(twoSteps(), entity.RunInput{Brief: "x", Unsupervised: true, Hold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := executions.Attach(context.Background(), entity.LocalPrincipal, id, testPolicy(nil)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if execution, _ := executions.Execution(context.Background(), id); execution.Status != entity.ExecutionPending || calls.Load() != 0 {
+		t.Fatalf("before release: %s, %d calls", execution.Status, calls.Load())
+	}
+	if err := runs.Resume(id); err != nil {
+		t.Fatal(err)
+	}
+	waitExecution(t, executions, id, status(entity.ExecutionCompleted))
+}
+
+func TestRecoveryReleasesASupervisedRunLeftOnHold(t *testing.T) {
+	step := providerFunc(func(context.Context, string) (string, error) { return "ok", nil })
+	runs := newRetryService(t, map[string]ports.Provider{"planner": step, "builder": step})
+	repo := newMemoryExecutions()
+	first := NewSupervisedExecutionService(runs, repo, SupervisedExecutionOptions{Owner: "first", PollInterval: time.Hour, LeaseTTL: 50 * time.Millisecond})
+	if err := first.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id, err := runs.StartWith(twoSteps(), entity.RunInput{Brief: "x", Unsupervised: true, Hold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := first.Attach(context.Background(), entity.LocalPrincipal, id, testPolicy(nil)); err != nil {
+		t.Fatal(err)
+	}
+	// The process stops before the run is released.
+	first.Close()
+	time.Sleep(60 * time.Millisecond)
+	if run, _ := runs.Get(id); len(run.Attempts) != 0 {
+		t.Fatalf("a step ran before the release: %d attempts", len(run.Attempts))
+	}
+	second := NewSupervisedExecutionService(runs, repo, SupervisedExecutionOptions{Owner: "second", PollInterval: 2 * time.Millisecond, LeaseTTL: time.Second})
+	if err := second.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(second.Close)
+	waitExecution(t, second, id, status(entity.ExecutionCompleted))
 }
 
 // ---- Tests ----
@@ -424,16 +502,26 @@ func TestSupervisedRetriesAreBoundedThenFallBack(t *testing.T) {
 	}
 }
 
-func TestSupervisedStopFallbackFailsExecution(t *testing.T) {
+func TestSupervisedStopFallbackStopsExecution(t *testing.T) {
 	builder := &failing{failures: 100, message: "i/o timeout"}
 	_, executions, _, id := startSupervised(t, map[string]ports.Provider{
 		"planner": providerFunc(func(context.Context, string) (string, error) { return "p", nil }), "builder": builder,
 	}, testPolicy(func(c *entity.SupervisionConfig) {
 		c.RetryPolicy.MaxRetries, c.RetryPolicy.Fallback = 1, entity.ActionStop
 	}))
-	execution := waitExecution(t, executions, id, status(entity.ExecutionFailed))
-	if builder.calls.Load() != 2 || !slices.Equal(execution.AllowedCommands(), []string{entity.CommandRetry}) {
+	// The stop fallback is terminal like the Stop command: stopped, not
+	// failed, with nothing left to command and no automatic retry.
+	execution := waitExecution(t, executions, id, status(entity.ExecutionStopped))
+	if builder.calls.Load() != 2 || len(execution.AllowedCommands()) != 0 {
 		t.Fatalf("calls %d, commands %v", builder.calls.Load(), execution.AllowedCommands())
+	}
+	time.Sleep(30 * time.Millisecond)
+	if builder.calls.Load() != 2 {
+		t.Fatalf("retried after the stop: %d calls", builder.calls.Load())
+	}
+	decisions := allDecisions(t, executions, id)
+	if last := decisions[len(decisions)-1]; last.Action != entity.ActionStop || last.ErrorCategory != CategoryRetryExhausted {
+		t.Fatalf("decisions = %v", actions(decisions))
 	}
 }
 

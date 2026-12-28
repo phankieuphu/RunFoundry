@@ -345,6 +345,9 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		SignalGroups: request.SignalGroups, SignalAllowWrites: request.SignalAllowWrites,
 		Supervise:    supervise && policy == nil,
 		Unsupervised: (request.Supervise != nil && !*request.Supervise) || policy != nil,
+		// A supervised run is stored on hold: no step may start before its
+		// policy snapshot and checkpoint are stored.
+		Hold: policy != nil,
 	})
 	if err != nil {
 		if isModelError(err) {
@@ -358,13 +361,25 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 	if policy != nil {
 		execution, _, err := h.executions.Attach(r.Context(), principalOf(r), id, *policy)
 		if err != nil {
-			// Never leave a run going without the supervision it was
-			// started with.
+			// The run is still on hold, so no step ran: discard it rather
+			// than run it without the supervision it was started with.
 			if cerr := h.service.Cancel(id); cerr != nil && !errors.Is(cerr, entity.ErrState) {
 				log.Printf("cancel run %s after its supervision failed to start: %v", id, cerr)
 			}
 			apiError(w, err)
 			return
+		}
+		// Supervision is stored: release the run.
+		if err := h.service.Resume(id); err != nil {
+			if run, gerr := h.service.Get(id); gerr != nil || run.State != entity.Running {
+				// Released already counts (startup recovery may have done
+				// it); otherwise stop it so it never runs half set up.
+				if cerr := h.service.Cancel(id); cerr != nil && !errors.Is(cerr, entity.ErrState) {
+					log.Printf("cancel run %s after it could not be released: %v", id, cerr)
+				}
+				actionError(w, err)
+				return
+			}
 		}
 		result := toExecutionJSON(execution)
 		response.Execution = &result

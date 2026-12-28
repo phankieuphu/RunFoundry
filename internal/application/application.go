@@ -119,6 +119,10 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	signalClient := signalPort(cfg)
 	var workflowService *services.WorkflowService
 	runOptions := []services.RunOption{
+		// Supervise mode's AI diagnosis reads untrusted failure evidence:
+		// it always runs on the sandboxed, read-only providers (no workspace,
+		// so Claude has no tools), never on full-access ones.
+		services.WithDiagnosisRunner(services.NewRunner(providers(cfg.Live, false))),
 		services.WithMaxParallel(cfg.MaxParallel), services.WithGitHub(gh), services.WithJira(jiraClient),
 		services.WithSignal(signalClient), services.WithSignalLiveWrites(cfg.Live), services.WithSignalAttachments(cfg.SignalAttachmentsDir),
 		services.WithWorkflows(func(id string) (entity.Definition, bool) { return workflowService.Lookup(id) }),
