@@ -254,7 +254,12 @@ func TestUpdateUpToDateAndCheckOnlyAndDevGuard(t *testing.T) {
 }
 
 func TestUpdateViaHomebrew(t *testing.T) {
-	root := t.TempDir()
+	// Resolve the temp dir: on macOS it lives under /var, a symlink to
+	// /private/var, and the updater reports fully resolved executable paths.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldExe := filepath.Join(root, "Cellar", "runfoundry", "1.1.0", "bin", "runfoundry")
 	newExe := filepath.Join(root, "Cellar", "runfoundry", "1.2.0", "bin", "runfoundry")
 	prefix := filepath.Join(root, "opt", "runfoundry")
