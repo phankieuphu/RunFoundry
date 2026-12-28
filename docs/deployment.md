@@ -59,6 +59,25 @@ It stops the service and removes only the unit or plist RunFoundry wrote, `nativ
 `recovery.json`; settings, `managed-secrets.json`, logs and the database stay, and `runfoundry start`
 runs it standalone again (pass `-auth-token`/`-db` again if the service used them).
 
+## Updating
+```bash
+runfoundry update --check     # check the latest GitHub Release without installing
+runfoundry update             # update via Homebrew or GitHub Releases (SHA-256 verified) and restart
+runfoundry update --no-restart
+runfoundry update --version v1.2.0   # direct binary installs only
+```
+
+- **Homebrew installs** run `brew update` and `brew upgrade phankieuphu/tap/runfoundry`. If a native
+  service is registered and Homebrew moved the binary to a new Cellar path, `update` refreshes the
+  registration via `service install` (keeping existing login, access, and `managed-secrets.json`
+  settings).
+- **Direct binary installs** download the matching release archive and `checksums.txt`, verify the
+  SHA-256 digest before extracting, atomically replace the executable, and restart the running
+  service using the new binary. If a standalone service requires `-auth-token` or a non-default
+  `-db` that is not set in the environment, `update` leaves it running and prints the `restart`
+  command to run manually.
+- Development builds (`Version = "dev"`) are never overwritten unless `--force` is passed.
+
 ## Security & Network Configuration
 By default, RunFoundry binds strictly to `127.0.0.1:7340`.
 

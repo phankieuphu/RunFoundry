@@ -109,6 +109,8 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config, run RunFunc) int {
 		return m.Logs(ctx, cfg.LogLines, cfg.Follow)
 	case config.CommandOpen:
 		return m.Open(ctx, cfg.URL)
+	case config.CommandUpdate:
+		return m.Update(ctx, cfg)
 	}
 	fmt.Fprintf(m.Err, "unsupported command %q\n", cfg.Command)
 	return ExitUsage

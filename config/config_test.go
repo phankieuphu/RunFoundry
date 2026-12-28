@@ -348,3 +348,26 @@ func TestManagedApplySettings(t *testing.T) {
 		t.Fatalf("changed database: %v", err)
 	}
 }
+
+func TestUpdateCommand(t *testing.T) {
+	cfg, err := load(t, "update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Command != CommandUpdate || cfg.UpdateCheck || cfg.UpdateForce || cfg.UpdateNoRestart || cfg.UpdateVersion != "" {
+		t.Fatalf("defaults = %+v", cfg)
+	}
+	cfg, err = load(t, "update", "--check", "--version", "v1.2.0", "--force", "--no-restart", "-stop-timeout", "10s", "-ready-timeout", "20s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.UpdateCheck || cfg.UpdateVersion != "v1.2.0" || !cfg.UpdateForce || !cfg.UpdateNoRestart || cfg.StopTimeout != 10*time.Second || cfg.ReadyTimeout != 20*time.Second {
+		t.Fatalf("flags = %+v", cfg)
+	}
+	if _, err := load(t, "update", "extra"); !errors.Is(err, ErrUsage) {
+		t.Fatalf("extra arg err = %v, want ErrUsage", err)
+	}
+	if _, err := load(t, "update", "-live"); !errors.Is(err, ErrUsage) {
+		t.Fatalf("server flag err = %v, want ErrUsage", err)
+	}
+}

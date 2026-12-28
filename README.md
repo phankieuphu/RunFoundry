@@ -132,6 +132,8 @@ runfoundry restart [flags]          # stop, then start with the previous setting
 runfoundry status                   # running / stopped / unhealthy, URL, PID, mode, full access (exit 0 running, 3 stopped)
 runfoundry logs [-n 100] [--follow] # the service's redacted log; Ctrl+C stops following, not the service
 runfoundry open [-url URL]          # print a sign-in link for your browser (valid 10 minutes)
+runfoundry update [--check] [--version vX.Y.Z] [--force] [--no-restart]
+                                    # update via Homebrew or GitHub Releases (SHA-256 verified) and restart
 runfoundry stop                     # graceful shutdown (-stop-timeout 30s); running steps are saved as interrupted
 ```
 
