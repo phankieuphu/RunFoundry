@@ -635,3 +635,21 @@ func TestDuplicateOperationsPreventedAreCounted(t *testing.T) {
 		t.Fatalf("duplicates = %v, creates %d", m.duplicates, gh.creates)
 	}
 }
+
+func TestHybridWarningOnlyWithoutDiagnoser(t *testing.T) {
+	runs := newRetryService(t, map[string]ports.Provider{"planner": &failing{}})
+	draft := json.RawMessage(`{"enabled":true,"decisionMode":"hybrid"}`)
+	hasWarning := func(s *SupervisedExecutionService) bool {
+		t.Helper()
+		result, err := s.Validate(context.Background(), "", draft)
+		if err != nil || !result.Valid {
+			t.Fatalf("validate: %+v %v", result, err)
+		}
+		return slices.ContainsFunc(result.Warnings, func(i entity.PolicyIssue) bool { return i.Path == "decisionMode" })
+	}
+	without, _ := extendedService(t, runs, SupervisedExecutionOptions{})
+	with, _ := extendedService(t, runs, SupervisedExecutionOptions{Diagnoser: &fakeDiagnoser{}})
+	if !hasWarning(without) || hasWarning(with) {
+		t.Fatalf("hybrid warning: without diagnoser %v, with diagnoser %v", hasWarning(without), hasWarning(with))
+	}
+}

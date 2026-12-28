@@ -301,9 +301,6 @@ func ValidateSupervisionConfig(config entity.SupervisionConfig, bounds Supervisi
 	if config.DecisionMode != entity.DecisionModeRules && config.DecisionMode != entity.DecisionModeHybrid {
 		v.fail("decisionMode", entity.IssueInvalidValue, "Choose rules or hybrid.")
 	}
-	if config.DecisionMode == entity.DecisionModeHybrid {
-		v.warn("decisionMode", entity.IssueInvalidValue, "AI-assisted diagnosis is not available yet; unresolved failures pause for a person.")
-	}
 	v.retryPolicy(config.RetryPolicy)
 	v.limits(config.Limits)
 	for i, capability := range config.RequestedCapabilities {

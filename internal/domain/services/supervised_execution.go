@@ -319,6 +319,10 @@ func (s *SupervisedExecutionService) Validate(_ context.Context, workflowID stri
 	errs, warnings := ValidateSupervisionConfig(config, s.opts.Bounds, steps)
 	result.Errors = append(result.Errors, errs...)
 	result.Warnings = append(result.Warnings, warnings...)
+	if config.DecisionMode == entity.DecisionModeHybrid && s.opts.Diagnoser == nil {
+		result.Warnings = append(result.Warnings, entity.PolicyIssue{Path: "decisionMode", Code: entity.IssueInvalidValue,
+			Message: "AI-assisted diagnosis is not configured on this server; unresolved failures pause for a person."})
+	}
 	result.Valid = len(result.Errors) == 0
 	return result, nil
 }
