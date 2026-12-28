@@ -109,6 +109,14 @@ paths:
                   type: integer
                   minimum: 1
                   description: Optional; must be the chat's current policy revision (409 STALE_REVISION otherwise). Needs chatId and supervise true.
+                supervision:
+                  $ref: "#/components/schemas/SupervisionConfig"
+                  description: >
+                    Optional inline supervision policy for a run without a chat.
+                    Needs supervise true and cannot be combined with chatId. It is
+                    validated against the workflow's steps before the run starts
+                    (422 INVALID_POLICY / UNSAFE_EXPRESSION), must be enabled, and
+                    is snapshotted immutably for the run. Requires a signed-in principal.
       responses:
         "201":
           description: Run started
@@ -127,7 +135,7 @@ paths:
                   supervision: { $ref: "#/components/schemas/Supervision" }
                   execution:
                     $ref: "#/components/schemas/SupervisedExecution"
-                    description: Present when the run was started with a chat's supervision policy.
+                    description: Present when the run was started with a chat's or an inline supervision policy.
         "400": { description: "Invalid request (legacy error body without code; chatId errors use APIError)" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }

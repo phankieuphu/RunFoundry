@@ -425,6 +425,42 @@ func TestStartRunWithChatPolicy(t *testing.T) {
 	}
 }
 
+func TestStartRunWithInlinePolicy(t *testing.T) {
+	fake := &fakeExecutions{execution: entity.SupervisedExecution{Status: entity.ExecutionPending, Revision: 1}}
+	runs := &cancelRecorder{modelStartRecorder: modelStartRecorder{run: entity.Run{ID: "run-7", State: entity.Running, Definition: entity.Definition{ID: "w"}}}}
+	inner := New("127.0.0.1:7340", Options{Runs: runs, Workflows: modelWorkflow{}, Executions: fake, LocalSessionKey: testSessionKey})
+	h := signedIn(inner)
+
+	start := `{"workflow":"feature-implementation","inputs":{"brief":"b"},"supervise":true,"supervision":{"schemaVersion":1,"enabled":true,"retryPolicy":{"maxRetries":2}}}`
+	recorder, body := doJSON(t, h, http.MethodPost, "/api/runs", start)
+	execution, _ := body["execution"].(map[string]any)
+	if recorder.Code != http.StatusCreated || body["id"] != "run-1042" || execution["status"] != "pending" {
+		t.Fatalf("start: %d %s", recorder.Code, recorder.Body)
+	}
+	if !runs.input.Unsupervised || runs.input.Supervise || fake.attached == nil || fake.attached.Config.RetryPolicy.MaxRetries != 2 || fake.attached.ChatID != "" {
+		t.Fatalf("input %+v, attached %+v", runs.input, fake.attached)
+	}
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		code       string
+	}{
+		{"without supervise", `{"workflow":"w","inputs":{"brief":"b"},"supervision":{"enabled":true}}`, http.StatusBadRequest, codeInvalidRequest},
+		{"with chat", `{"workflow":"w","inputs":{"brief":"b"},"supervise":true,"chatId":"c","supervision":{"enabled":true}}`, http.StatusBadRequest, codeInvalidRequest},
+		{"disabled", `{"workflow":"w","inputs":{"brief":"b"},"supervise":true,"supervision":{"enabled":false}}`, http.StatusBadRequest, codeInvalidRequest},
+		{"unknown step", `{"workflow":"w","inputs":{"brief":"b"},"supervise":true,"supervision":{"enabled":true,"rules":[{"id":"r","type":"if","condition":{"field":"steps.nope.status","operator":"eq","value":"failed"},"then":[{"action":"pause"}]}]}}`, http.StatusUnprocessableEntity, codeInvalidPolicy},
+		{"unsafe", `{"workflow":"w","inputs":{"brief":"b"},"supervise":true,"supervision":{"enabled":true,"rules":[{"id":"r","type":"if","condition":{"field":"error.message","operator":"eval","value":"x"},"then":[{"action":"pause"}]}]}}`, http.StatusUnprocessableEntity, ""},
+	} {
+		recorder, body := doJSON(t, h, http.MethodPost, "/api/runs", tc.body)
+		if recorder.Code != tc.status || (tc.code != "" && body["code"] != tc.code) {
+			t.Errorf("%s: %d %s", tc.name, recorder.Code, recorder.Body)
+		}
+	}
+	if recorder, body := doJSON(t, inner, http.MethodPost, "/api/runs", start); recorder.Code != http.StatusUnauthorized || body["code"] != codeUnauthorized {
+		t.Fatalf("anonymous inline start: %d %s", recorder.Code, recorder.Body)
+	}
+}
+
 type cancelRecorder struct {
 	modelStartRecorder
 	canceled string

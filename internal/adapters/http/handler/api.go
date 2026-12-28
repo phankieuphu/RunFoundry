@@ -199,6 +199,11 @@ type startRequest struct {
 	// the chat's current revision) and supervises the run with it.
 	ChatID                    string `json:"chatId"`
 	SupervisionConfigRevision *int64 `json:"supervisionConfigRevision"`
+	// Supervision with Supervise true is an inline supervision policy
+	// (without a chat): it is validated against the workflow before the
+	// run starts and snapshotted for the run. It cannot be combined with
+	// chatId.
+	Supervision json.RawMessage `json:"supervision"`
 }
 
 // startResponse keeps the original {"id"} envelope and adds the run's
@@ -269,6 +274,39 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 	// workflow before the run starts, and replaces the AI supervisor.
 	var policy *entity.StoredSupervisionConfig
 	supervise := request.Supervise != nil && *request.Supervise
+	if present(request.Supervision) {
+		switch {
+		case h.executions == nil:
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervise mode is not available")
+			return
+		case request.ChatID != "" || request.SupervisionConfigRevision != nil:
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "send either chatId or supervision, not both")
+			return
+		case !supervise:
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervision needs supervise: true")
+			return
+		}
+		config, err := h.executions.PrepareChatConfig(r.Context(), principalOf(r), request.Supervision)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if !config.Enabled {
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "the supervision policy is disabled")
+			return
+		}
+		// Check workflow step references before anything runs.
+		validation, err := h.executions.Validate(r.Context(), request.Workflow, request.Supervision)
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		if !validation.Valid {
+			apiError(w, &entity.PolicyError{Issues: validation.Errors})
+			return
+		}
+		policy = &entity.StoredSupervisionConfig{Config: config}
+	}
 	if request.ChatID != "" || request.SupervisionConfigRevision != nil {
 		switch {
 		case h.executions == nil || h.chats == nil:
@@ -330,8 +368,10 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		}
 		result := toExecutionJSON(execution)
 		response.Execution = &result
-		if err := h.chats.LinkRun(request.ChatID, id); err != nil {
-			log.Printf("link chat %s to supervised run %s: %v", request.ChatID, id, err)
+		if request.ChatID != "" && h.chats != nil {
+			if err := h.chats.LinkRun(request.ChatID, id); err != nil {
+				log.Printf("link chat %s to supervised run %s: %v", request.ChatID, id, err)
+			}
 		}
 	}
 	if h.preferences == nil && h.supervision == nil && policy == nil {
