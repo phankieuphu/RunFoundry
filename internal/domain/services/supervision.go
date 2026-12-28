@@ -32,6 +32,20 @@ func AuthenticatedRunManagers(principal string, _ entity.Run) error {
 	return fmt.Errorf("%w: %s may not manage runs", entity.ErrForbidden, principal)
 }
 
+// IndividualRunManagers is the run authorizer of multi-user mode: only
+// individual users manage runs, and their role permissions are checked
+// per operation (the HTTP routes and the services' context principal);
+// legacy principals hold nothing.
+func IndividualRunManagers(principal string, _ entity.Run) error {
+	if err := checkPrincipal(principal); err != nil {
+		return err
+	}
+	if strings.HasPrefix(principal, entity.UserPrincipalPrefix) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s may not manage runs in multi-user mode", entity.ErrForbidden, principal)
+}
+
 // SupervisionService turns the supervisor on for existing runs. A run has
 // at most one session (enforced by the repository); its status follows the
 // run: active while it executes, waiting_for_user once it stops without

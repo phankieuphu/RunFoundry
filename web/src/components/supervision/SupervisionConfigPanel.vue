@@ -11,6 +11,8 @@ import {
   type SupervisionRule,
   type ValidationIssue,
 } from '@/api/supervision'
+import PermissionNotice from '@/components/identity/PermissionNotice.vue'
+import { useAuth } from '@/composables/useAuth'
 import ExecutionLimitsEditor from './ExecutionLimitsEditor.vue'
 import RetryPolicyEditor from './RetryPolicyEditor.vue'
 import SupervisionInstructions from './SupervisionInstructions.vue'
@@ -22,6 +24,7 @@ const props = withDefaults(
     workflowId?: string
     stepIds?: string[]
     disabled?: boolean
+    readOnly?: boolean
     serverErrors?: ValidationIssue[]
     serverWarnings?: ValidationIssue[]
     showWorkflowNote?: boolean
@@ -31,12 +34,16 @@ const props = withDefaults(
     workflowId: undefined,
     stepIds: () => [],
     disabled: false,
+    readOnly: false,
     serverErrors: () => [],
     serverWarnings: () => [],
     showWorkflowNote: true,
     showValidateButton: true,
   },
 )
+
+const { role } = useAuth()
+const isLocked = computed(() => props.disabled || props.readOnly)
 
 const emit = defineEmits<{
   'update:modelValue': [config: SupervisionConfig]
@@ -124,7 +131,7 @@ const fallbackLabel = computed(() =>
 )
 
 async function runServerValidation() {
-  if (validating.value || props.disabled) return
+  if (validating.value || isLocked.value) return
   validateError.value = ''
   lastValidatedOk.value = false
   validating.value = true
@@ -144,13 +151,22 @@ async function runServerValidation() {
 
 <template>
   <div class="supervision-config-panel" data-testid="supervision-config-panel">
+    <PermissionNotice
+      v-if="readOnly"
+      :role="role"
+      message="Supervision policy settings are read-only for your role."
+      required-role-hint="A Supervisor or Administrator can create or modify supervision policies."
+      compact
+      data-testid="supervision-policy-readonly-notice"
+    />
+
     <p v-if="showWorkflowNote" class="workflow-note" data-testid="supervision-workflow-note">
       Workflow supervision begins automatically when a workflow run starts from this chat. Safe defaults are pre-selected—rules are optional.
     </p>
 
     <SupervisionInstructions
       :model-value="modelValue.instructions"
-      :disabled="disabled"
+      :disabled="isLocked"
       :error="instructionsError"
       @update:model-value="updateConfig({ instructions: $event })"
     />
@@ -201,10 +217,10 @@ async function runServerValidation() {
       </button>
 
       <button
-        v-if="showValidateButton"
+        v-if="showValidateButton && !readOnly"
         type="button"
         class="section-toggle validate-btn"
-        :disabled="disabled || validating"
+        :disabled="isLocked || validating"
         :aria-busy="validating ? 'true' : undefined"
         data-testid="validate-supervision-btn"
         @click="runServerValidation"
@@ -218,7 +234,7 @@ async function runServerValidation() {
         :model-value="modelValue.rules"
         :step-ids="stepIds"
         :max-loop-iterations="modelValue.limits.maxLoopIterations"
-        :disabled="disabled"
+        :disabled="isLocked"
         :errors="mergedErrors"
         @update:model-value="updateRules"
       />
@@ -230,7 +246,7 @@ async function runServerValidation() {
         <select
           id="supervision-decision-mode"
           :value="modelValue.decisionMode"
-          :disabled="disabled"
+          :disabled="isLocked"
           class="mode-select"
           data-testid="decision-mode-select"
           @change="updateConfig({ decisionMode: ($event.target as HTMLSelectElement).value as DecisionMode })"
@@ -242,19 +258,19 @@ async function runServerValidation() {
 
       <RetryPolicyEditor
         :model-value="modelValue.retryPolicy"
-        :disabled="disabled"
+        :disabled="isLocked"
         :errors="mergedErrors"
         @update:model-value="updateRetryPolicy"
       />
 
       <ExecutionLimitsEditor
         :model-value="modelValue.limits"
-        :disabled="disabled"
+        :disabled="isLocked"
         :errors="mergedErrors"
         @update:model-value="updateLimits"
       />
 
-      <fieldset class="capabilities-box" :disabled="disabled" data-testid="capabilities-section">
+      <fieldset class="capabilities-box" :disabled="isLocked" data-testid="capabilities-section">
         <legend class="sub-heading">Requested recovery capabilities</legend>
         <p class="cap-hint">
           Requested capabilities express intent. Automatic conflict resolution is disabled, and the server safety guard enforces effective repository permissions.

@@ -1,16 +1,24 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import UserMenu from './components/identity/UserMenu.vue'
 import ProviderIcon from './components/ProviderIcon.vue'
 import RuntimeAccessBanner from './components/RuntimeAccessBanner.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import { useAuth } from './composables/useAuth'
+import { usePermissions } from './composables/usePermissions'
 import { useRuntimeInfo } from './composables/useRuntimeInfo'
 import { recentChats, recentChatsError, recentChatsLoaded, refreshChats } from './stores/chats'
 import { recentRuns as runs, recentRunsError as runsError, recentRunsLoaded as runsLoaded, refreshRuns } from './stores/runs'
 
 const route = useRoute()
+const { state: authState, principal, isMultiUser, isAuthenticated, isSessionExpired, initAuth } = useAuth()
+const { canReadUsers, canManageUsers, canReadSecurityAudit } = usePermissions()
 const { isLive: live, isFullAccess: fullAccess, loadRuntimeInfo } = useRuntimeInfo()
 const settingsOpen = ref(false)
+const hideShell = computed(() => Boolean(route.meta.hideShell))
+const showUsersNav = computed(() => canReadUsers.value || canManageUsers.value)
+const showAuditNav = computed(() => canReadSecurityAudit.value)
 
 // Theme preference: persisted in localStorage, defaults to OS color scheme.
 const THEME_KEY = 'ai-workflow-runner-theme'
@@ -70,13 +78,28 @@ onMounted(async () => {
   applyTheme(theme.value)
   mobileQuery.addEventListener('change', onMediaChange)
   darkQuery.addEventListener('change', onSystemThemeChange)
-  refreshChats()
+  await initAuth()
+  if (isAuthenticated.value) {
+    refreshChats()
+    refreshRuns()
+  }
   await loadRuntimeInfo()
 })
 onBeforeUnmount(() => {
   mobileQuery.removeEventListener('change', onMediaChange)
   darkQuery.removeEventListener('change', onSystemThemeChange)
 })
+
+// Reload user-scoped sidebar history when switching authenticated users.
+watch(
+  () => principal.value?.id,
+  (nextId, prevId) => {
+    if (nextId && nextId !== prevId) {
+      refreshChats()
+      refreshRuns()
+    }
+  },
+)
 
 // On mobile, picking a chat or page closes the overlay.
 watch(
@@ -86,7 +109,13 @@ watch(
   },
 )
 
-watch(() => route.name === 'run' ? route.params.id : undefined, () => refreshRuns(), { immediate: true })
+watch(
+  () => (route.name === 'run' ? route.params.id : undefined),
+  () => {
+    if (isAuthenticated.value) refreshRuns()
+  },
+  { immediate: true },
+)
 
 const history = computed(() => [
   ...recentChats.value.map(chat => ({ ...chat, kind: 'chat' as const })),
@@ -123,7 +152,13 @@ const groupedChats = computed(() => {
 </script>
 
 <template>
-  <div :class="['shell', { 'sidebar-open': sidebarOpen, mobile: isMobile }]">
+  <span class="sr-only" aria-live="polite" data-testid="auth-live-region">{{ authState.liveAnnouncement }}</span>
+
+  <div v-if="hideShell" class="auth-shell" data-testid="auth-shell">
+    <RouterView />
+  </div>
+
+  <div v-else :class="['shell', { 'sidebar-open': sidebarOpen, mobile: isMobile }]">
     <aside class="sidebar" data-testid="sidebar" :aria-hidden="!sidebarOpen" :inert="!sidebarOpen">
       <div class="sidebar-head">
         <RouterLink to="/" class="brand" data-testid="brand-link">
@@ -209,6 +244,22 @@ const groupedChats = computed(() => {
             <polyline points="14 2 14 8 20 8" />
           </svg>
           Artifacts
+        </RouterLink>
+        <RouterLink v-if="showUsersNav" to="/settings/users" class="side-item" active-class="active" data-testid="nav-users">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          Users &amp; Access
+        </RouterLink>
+        <RouterLink v-if="showAuditNav" to="/settings/audit" class="side-item" active-class="active" data-testid="nav-security-audit">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            <path d="M9 12h6M9 16h4" />
+          </svg>
+          Security audit
         </RouterLink>
       </nav>
 
@@ -305,7 +356,23 @@ const groupedChats = computed(() => {
         <!-- Views teleport their title here. -->
         <div id="topbar-title" class="topbar-title"></div>
         <RuntimeAccessBanner compact :auto-load="false" />
+        <UserMenu />
       </header>
+      <div
+        v-if="isMultiUser && isSessionExpired"
+        role="alert"
+        class="session-expired-bar"
+        data-testid="session-expired-banner"
+      >
+        <span>{{ authState.error || 'Your session has expired. Sign in again to continue.' }}</span>
+        <RouterLink
+          :to="{ name: 'login', query: { expired: '1', redirect: route.fullPath } }"
+          class="reauth-link"
+          data-testid="session-expired-signin"
+        >
+          Sign in again
+        </RouterLink>
+      </div>
       <main class="content" data-testid="main-content">
         <RouterView />
       </main>
@@ -510,5 +577,42 @@ const groupedChats = computed(() => {
   flex: 1;
   overflow-y: auto;
   padding: 0;
+}
+.auth-shell {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--app-bg);
+}
+.session-expired-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--app-warning) 45%, var(--app-border));
+  background: var(--app-warning-bg);
+  color: var(--app-warning);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+.reauth-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.28rem 0.7rem;
+  border-radius: 0.45rem;
+  background: var(--pico-primary-background);
+  color: var(--pico-primary-inverse);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 </style>

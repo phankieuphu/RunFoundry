@@ -13,6 +13,10 @@ RunFoundry uses PostgreSQL with schema isolation (`demo` vs. `live`), a schema-s
 | `5` | `supervision_execution` | Creates `workflow_execution_states` (one per supervised run: status, checkpoint JSONB, counters, revision for optimistic concurrency, deadline, intervention and worker lease) and `supervision_jobs` (durable retries, rechecks and deadlines with leases; one pending retry per logical attempt). |
 | `6` | `supervision_audit` | Creates `supervisor_decisions` (with the `(run_id, created_at DESC, id DESC)` history index), the append-only `supervisor_decision_events`, `supervision_operations` (one per logical external write) and `supervision_commands` (request ID deduplication). |
 | `7` | `supervision_diagnosis_jobs` | Widens the `supervision_jobs` kind check to accept `diagnose` (AI-assisted diagnosis runs as a durable job). |
+| `8` | `supervision_chat_policy_foreign_key` | Adds a `NOT VALID` foreign key from chat policies to `chats` (`ON DELETE CASCADE`). |
+| `9` | `identity_accounts` | Creates `users` (fixed role and status checks, lower-case unique usernames, `auth_version` and `revision`) and `user_credentials` (Argon2id hash, failure count, lock). |
+| `10` | `identity_sessions` | Creates `user_sessions`, `personal_access_tokens` (JSONB scopes) and `identity_setup_tokens` (single-use setup and reset secrets). Only SHA-256 digests of secrets are stored, each with a unique index. |
+| `11` | `identity_audit` | Creates the append-only `security_audit_events` (a trigger refuses updates and deletes) with history, actor and resource indexes, and adds `supervisor_decisions.actor_snapshot`, `supervisor_decisions.initiated_by` and `workflow_execution_states.initiated_by`. Existing actors are kept as they are (`local`, `token:…`); nothing is backfilled. |
 
 ### Rolling back version 3
 
@@ -25,6 +29,10 @@ Deleting the data is a separate, explicit administrative operation: `provider.Pu
 ### Rolling back versions 4–7 (supervise mode)
 
 They are additive; existing runs, chats and activation sessions (`run_supervisions`) are untouched. To downgrade, first set `RUNFOUNDRY_SUPERVISE_MODE=off` and restart, so no new supervised work starts while paused and scheduled executions stay stored, then run the older binary. `RollbackMigration` unrecords them newest first (7, 6, 5, then 4; rolling back 7 keeps the wider constraint, which older binaries ignore) without deleting data; upgrading again re-applies them and finds the data in place. `PurgeMigrationData(ctx, db, 6, "supervision_audit")`, then `5` (`supervision_execution`) and `4` (`supervision_policies`), drops the tables after a rollback; it cannot be undone.
+
+### Rolling back versions 9–11 (individual identities)
+
+They are additive and are applied whatever the authentication mode, so a deployment keeps its legacy mode until `-auth-mode multi_user` is set. To downgrade, start the current binary without multi-user mode first (scheduled supervised work keeps running on legacy authority), then run the older binary. `RollbackMigration` unrecords 11, 10, then 9 without deleting data (older binaries ignore the extra columns and tables). `PurgeMigrationData` with `identity_audit`, `identity_sessions` and `identity_accounts` drops them after a rollback; purging `identity_audit` also drops the attribution columns. Purging cannot be undone, and destroys the security audit: export it first.
 
 ## Upgrading from `ai-workflow-runner`
 1. **Existing Database Compatibility**: Point `RUNFOUNDRY_DATABASE_URL` (or `DATABASE_URL`) at your existing `ai_workflow_runner` database, or create a new `runfoundry` database (`make db-create`).

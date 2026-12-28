@@ -124,6 +124,12 @@ func TestSupervisionMigrationsRollBackWithoutDataLoss(t *testing.T) {
 	if err := RollbackMigration(ctx, db, 4); err == nil {
 		t.Fatal("rolled back version 4 while 5 to 8 are applied")
 	}
+	// The identity migrations (9 to 11) come off first.
+	for _, version := range []int{11, 10, 9} {
+		if err := RollbackMigration(ctx, db, version); err != nil {
+			t.Fatalf("roll back %d: %v", version, err)
+		}
+	}
 	// Rolling back version 8 drops the key older binaries cannot satisfy
 	// (they store the policy before its chat).
 	if err := RollbackMigration(ctx, db, 8); err != nil {
@@ -154,7 +160,7 @@ func TestSupervisionMigrationsRollBackWithoutDataLoss(t *testing.T) {
 		t.Fatalf("configs after re-apply = %d", n)
 	}
 	// Purging needs each migration rolled back and its name.
-	for _, version := range []int{8, 7, 6, 5, 4} {
+	for _, version := range []int{11, 10, 9, 8, 7, 6, 5, 4} {
 		if err := RollbackMigration(ctx, db, version); err != nil {
 			t.Fatal(err)
 		}

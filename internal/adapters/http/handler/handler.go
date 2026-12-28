@@ -69,6 +69,29 @@ type Options struct {
 	FullAccess bool
 	// UI holds the built Vue app (index.html and assets/); nil serves only /api.
 	UI fs.FS
+	// Identity, with AuthMode multi_user, replaces the legacy credentials
+	// with individual users and personal tokens and enforces the route
+	// permissions (see routeRules). Nil keeps the legacy modes.
+	Identity ports.IdentityService
+	// AuthMode is reported by GET /api/auth/mode in the legacy modes.
+	AuthMode entity.AuthMode
+}
+
+// routeMux records the patterns it serves, so the route permission
+// inventory can be checked against them.
+type routeMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *routeMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.HandleFunc(pattern, handler)
+}
+
+func (m *routeMux) Handle(pattern string, handler http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, handler)
 }
 
 type handler struct {
@@ -90,10 +113,19 @@ type handler struct {
 	providerStatus func(context.Context) []ports.ProviderStatus
 	profiles       ProfileManager
 	profileCheck   profileCheck
+	identity       ports.IdentityService
+	mode           entity.AuthMode
+	// routes are the registered patterns.
+	routes []string
 }
 
 // New returns the app handler. Requests must use host as their Host header.
 func New(host string, options Options) http.Handler {
+	_, served := newHandler(host, options)
+	return served
+}
+
+func newHandler(host string, options Options) (*handler, http.Handler) {
 	h := &handler{
 		draftAgent:     options.DraftAgent,
 		service:        options.Runs,
@@ -113,9 +145,42 @@ func New(host string, options Options) http.Handler {
 		providerStatus: options.ProviderStatus,
 		profiles:       options.Profiles,
 		profileCheck:   options.ProfileStatus,
+		mode:           options.AuthMode,
+	}
+	multiUser := options.Identity != nil && options.Identity.Mode() == entity.AuthModeMultiUser
+	if multiUser {
+		h.identity = options.Identity
+	}
+	if h.mode == "" {
+		h.mode = entity.AuthModeLocal
+		if options.AuthToken != "" {
+			h.mode = entity.AuthModeSharedToken
+		}
 	}
 
-	mux := http.NewServeMux()
+	mux := &routeMux{ServeMux: http.NewServeMux()}
+	mux.HandleFunc("GET /api/auth/mode", h.getAuthMode)
+	mux.HandleFunc("GET /api/auth/me", h.getMe)
+	if multiUser {
+		mux.HandleFunc("POST /api/auth/login", h.login)
+		mux.HandleFunc("POST /api/auth/logout", h.logout)
+		mux.HandleFunc("POST /api/auth/setup", h.completeSetup)
+		mux.HandleFunc("POST /api/auth/reset", h.completeSetup)
+		mux.HandleFunc("PUT /api/auth/password", h.changePassword)
+		mux.HandleFunc("GET /api/auth/sessions", h.listSessions)
+		mux.HandleFunc("DELETE /api/auth/sessions/{id}", h.revokeSession)
+		mux.HandleFunc("GET /api/auth/tokens", h.listTokens)
+		mux.HandleFunc("POST /api/auth/tokens", h.createToken)
+		mux.HandleFunc("DELETE /api/auth/tokens/{id}", h.revokeToken)
+		mux.HandleFunc("GET /api/users", h.listUsers)
+		mux.HandleFunc("POST /api/users", h.createUser)
+		mux.HandleFunc("GET /api/users/{id}", h.getUser)
+		mux.HandleFunc("PATCH /api/users/{id}", h.updateUser)
+		mux.HandleFunc("POST /api/users/{id}/password-reset", h.issuePasswordReset)
+		mux.HandleFunc("POST /api/users/{id}/revoke-sessions", h.revokeUserSessions)
+		mux.HandleFunc("GET /api/roles", listRoles)
+		mux.HandleFunc("GET /api/security/audit", h.listAudit)
+	}
 	mux.HandleFunc("GET /api/info", h.info)
 	mux.HandleFunc("GET /api/providers", h.listProviders)
 	mux.HandleFunc("GET /api/agent-setup/detect", h.detectAgentSetup)
@@ -226,11 +291,20 @@ func New(host string, options Options) http.Handler {
 
 	// Browser-initiated mutations must come from the app's own origin; the
 	// principal is derived only after the token is checked.
-	if options.AuthToken == "" && len(options.LocalSessionKey) > 0 {
-		mux.HandleFunc("GET "+localsession.LoginPath, localLogin(options.LocalSessionKey, time.Now))
+	var protected http.Handler
+	if multiUser {
+		// Legacy credentials grant nothing here: no shared token, no
+		// local session sign-in.
+		protected = http.NewCrossOriginProtection().Handler(h.withIdentity(mux.ServeMux))
+	} else {
+		if options.AuthToken == "" && len(options.LocalSessionKey) > 0 {
+			mux.HandleFunc("GET "+localsession.LoginPath, localLogin(options.LocalSessionKey, time.Now))
+		}
+		protected = http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken,
+			withPrincipal(options.AuthToken, options.LocalSessionKey, withLegacyPrincipal(mux.ServeMux))))
 	}
-	protected := http.NewCrossOriginProtection().Handler(requireAuthToken(options.AuthToken, withPrincipal(options.AuthToken, options.LocalSessionKey, mux)))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h.routes = mux.patterns
+	return h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			http.Error(w, "unexpected host", http.StatusForbidden)
 			return

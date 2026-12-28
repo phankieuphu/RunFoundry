@@ -1,9 +1,80 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, type NavigationGuardReturn, type RouteLocationNormalized } from 'vue-router'
+import type { Permission } from './api/auth'
+import { authState, initAuth } from './stores/auth'
 import ChatsView from './views/ChatsView.vue'
+
+declare module 'vue-router' {
+  interface RouteMeta {
+    public?: boolean
+    hideShell?: boolean
+    requiresAuth?: boolean
+    permission?: Permission
+  }
+}
+
+export async function authNavigationGuard(to: RouteLocationNormalized): Promise<NavigationGuardReturn> {
+  await initAuth()
+
+  if (authState.mode !== 'multi_user') {
+    return true
+  }
+
+  const isPublic = Boolean(to.meta.public)
+  if (!authState.principal && !isPublic) {
+    const query: Record<string, string> = {}
+    if (to.fullPath && to.fullPath !== '/') query.redirect = to.fullPath
+    if (authState.sessionExpired) query.expired = '1'
+    return { name: 'login', query }
+  }
+
+  if (authState.principal && to.name === 'login') {
+    return { path: '/' }
+  }
+
+  return true
+}
 
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    // Public authentication routes (multi-user mode).
+    {
+      path: '/login',
+      name: 'login',
+      component: () => import('./views/LoginView.vue'),
+      meta: { public: true, hideShell: true },
+    },
+    {
+      path: '/setup',
+      name: 'account-setup',
+      component: () => import('./views/AccountSetupView.vue'),
+      meta: { public: true, hideShell: true },
+    },
+    {
+      path: '/reset',
+      name: 'password-reset',
+      component: () => import('./views/AccountSetupView.vue'),
+      meta: { public: true, hideShell: true },
+    },
+    // Personal account and administration routes.
+    {
+      path: '/account',
+      name: 'account',
+      component: () => import('./views/AccountView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/settings/users',
+      name: 'users',
+      component: () => import('./views/UsersView.vue'),
+      meta: { requiresAuth: true, permission: 'users.read' },
+    },
+    {
+      path: '/settings/audit',
+      name: 'security-audit',
+      component: () => import('./views/SecurityAuditView.vue'),
+      meta: { requiresAuth: true, permission: 'security.audit.read' },
+    },
     // Chat is the default screen; its Workflow dropdown can also start a run.
     { path: '/', name: 'home', component: ChatsView },
     { path: '/dashboard', name: 'dashboard', component: () => import('./views/DashboardView.vue') },
@@ -46,6 +117,8 @@ router.onError((error: unknown, to) => {
   }
   window.location.assign(to.fullPath)
 })
+
+router.beforeEach(authNavigationGuard)
 
 router.afterEach(() => {
   try {

@@ -92,6 +92,10 @@ type ExecutionCheckpoint struct {
 	// PendingCorrections maps a step to the correction its scheduled retry
 	// carries out.
 	PendingCorrections map[string]PendingCorrection `json:"pendingCorrections,omitempty"`
+	// Initiator is the principal on whose authority scheduled work runs:
+	// who started the execution, or the person who last resumed, retried
+	// or continued it. Empty for executions started before identities.
+	Initiator string `json:"initiator,omitempty"`
 	// Diagnosing is set while an AI diagnosis of LastFailure is pending.
 	Diagnosing bool `json:"diagnosing,omitempty"`
 	// VerifyingCorrections maps a step to the decision of a correction that
@@ -237,8 +241,14 @@ type SupervisorDecision struct {
 	Explanation   string
 	Outcome       string
 	Actor         string
-	CreatedAt     time.Time
-	ResolvedAt    time.Time
+	// ActorSnapshot is the acting person as they were at the time; nil
+	// for system and historical decisions.
+	ActorSnapshot *AuditActor
+	// InitiatedBy is the principal on whose authority the execution ran
+	// when the supervisor decided; empty for historical decisions.
+	InitiatedBy string
+	CreatedAt   time.Time
+	ResolvedAt  time.Time
 }
 
 // ExecutionCommandRequest is a command a person sends.

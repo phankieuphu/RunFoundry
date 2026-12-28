@@ -351,6 +351,161 @@ ALTER TABLE supervision_configs ADD CONSTRAINT supervision_configs_chat_fk
 		reversible: true,
 		down:       `ALTER TABLE supervision_configs DROP CONSTRAINT IF EXISTS supervision_configs_chat_fk;`,
 	},
+	{
+		// Individual accounts. Credentials live in their own table so no
+		// account query can serialize a password hash by accident. Roles are
+		// fixed; their permissions are defined in Go (entity.UserRole).
+		version: 9,
+		name:    "identity_accounts",
+		sql: `
+CREATE TABLE IF NOT EXISTS users (
+    id UUID PRIMARY KEY,
+    username TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    email TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    role TEXT NOT NULL,
+    auth_version BIGINT NOT NULL DEFAULT 1,
+    revision BIGINT NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_login_at TIMESTAMPTZ,
+    disabled_at TIMESTAMPTZ,
+    CONSTRAINT valid_user_status CHECK (status IN ('pending', 'active', 'disabled', 'locked')),
+    CONSTRAINT valid_user_role CHECK (role IN ('viewer', 'operator', 'supervisor', 'admin')),
+    CONSTRAINT valid_user_versions CHECK (auth_version > 0 AND revision > 0),
+    CONSTRAINT valid_username CHECK (length(trim(username)) > 0 AND username = lower(username)),
+    CONSTRAINT valid_display_name CHECK (length(trim(display_name)) > 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_normalized_idx ON users (lower(username));
+CREATE INDEX IF NOT EXISTS users_status_role_idx ON users (status, role);
+
+CREATE TABLE IF NOT EXISTS user_credentials (
+    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    password_hash TEXT NOT NULL,
+    password_changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT valid_failed_attempts CHECK (failed_attempts >= 0)
+);
+`,
+		reversible: true,
+		purge: `
+DROP TABLE IF EXISTS user_credentials;
+DROP TABLE IF EXISTS users CASCADE;
+`,
+	},
+	{
+		// Browser sessions, personal access tokens and single-use setup and
+		// reset secrets. Only SHA-256 digests of secrets are stored.
+		version: 10,
+		name:    "identity_sessions",
+		sql: `
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    secret_digest BYTEA NOT NULL,
+    auth_version BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    client_summary TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_sessions_digest_idx ON user_sessions (secret_digest);
+CREATE INDEX IF NOT EXISTS user_sessions_active_idx ON user_sessions (user_id, expires_at) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS personal_access_tokens (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    token_digest BYTEA NOT NULL,
+    token_prefix TEXT NOT NULL,
+    scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    last_used_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    CONSTRAINT valid_token_scopes CHECK (jsonb_typeof(scopes) = 'array')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS personal_access_tokens_digest_idx ON personal_access_tokens (token_digest);
+CREATE INDEX IF NOT EXISTS personal_access_tokens_owner_idx ON personal_access_tokens (user_id, expires_at) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS identity_setup_tokens (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL,
+    secret_digest BYTEA NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    CONSTRAINT valid_setup_purpose CHECK (purpose IN ('setup', 'reset'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS identity_setup_tokens_digest_idx ON identity_setup_tokens (secret_digest);
+CREATE INDEX IF NOT EXISTS identity_setup_tokens_user_idx ON identity_setup_tokens (user_id) WHERE consumed_at IS NULL;
+`,
+		reversible: true,
+		purge: `
+DROP TABLE IF EXISTS identity_setup_tokens;
+DROP TABLE IF EXISTS personal_access_tokens;
+DROP TABLE IF EXISTS user_sessions;
+`,
+	},
+	{
+		// Append-only security audit, plus individual attribution of
+		// supervision: who a decision was made by (as they were then) and on
+		// whose authority scheduled work runs. Existing actor columns and
+		// rows are kept as they are; legacy actors are never rewritten.
+		version: 11,
+		name:    "identity_audit",
+		sql: `
+CREATE TABLE IF NOT EXISTS security_audit_events (
+    id UUID PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    actor_type TEXT NOT NULL,
+    actor_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    initiated_by JSONB,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL DEFAULT '',
+    resource_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    reason_code TEXT NOT NULL DEFAULT '',
+    request_id TEXT NOT NULL DEFAULT '',
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT valid_audit_outcome CHECK (outcome IN ('allowed', 'denied', 'failed')),
+    CONSTRAINT valid_audit_actor_type CHECK (actor_type IN ('user', 'personal_token', 'local', 'shared_token', 'system'))
+);
+CREATE INDEX IF NOT EXISTS security_audit_history_idx ON security_audit_events (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS security_audit_actor_idx ON security_audit_events (actor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS security_audit_resource_idx ON security_audit_events (resource_type, resource_id, created_at DESC);
+
+-- Audit rows are append-only: updates and deletes are refused.
+CREATE OR REPLACE FUNCTION security_audit_append_only() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'security_audit_events is append-only';
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS security_audit_append_only ON security_audit_events;
+CREATE TRIGGER security_audit_append_only BEFORE UPDATE OR DELETE ON security_audit_events
+    FOR EACH ROW EXECUTE FUNCTION security_audit_append_only();
+
+ALTER TABLE supervisor_decisions ADD COLUMN IF NOT EXISTS actor_snapshot JSONB;
+ALTER TABLE supervisor_decisions ADD COLUMN IF NOT EXISTS initiated_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE workflow_execution_states ADD COLUMN IF NOT EXISTS initiated_by TEXT NOT NULL DEFAULT '';
+`,
+		reversible: true,
+		purge: `
+DROP TABLE IF EXISTS security_audit_events;
+DROP FUNCTION IF EXISTS security_audit_append_only();
+ALTER TABLE supervisor_decisions DROP COLUMN IF EXISTS actor_snapshot;
+ALTER TABLE supervisor_decisions DROP COLUMN IF EXISTS initiated_by;
+ALTER TABLE workflow_execution_states DROP COLUMN IF EXISTS initiated_by;
+`,
+	},
 }
 
 // runMigrations applies any pending versioned SQL migrations inside transactions.

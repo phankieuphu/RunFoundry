@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { formatRoleLabel } from '@/api/auth'
 import { formatFailureCategory, type ExecutionCommand } from '@/api/supervision'
+import PermissionNotice from '@/components/identity/PermissionNotice.vue'
+import { useAuth } from '@/composables/useAuth'
+import { usePermissions } from '@/composables/usePermissions'
 import { useSupervision } from '@/composables/useSupervision'
 import StopExecutionDialog from './StopExecutionDialog.vue'
 
@@ -9,6 +13,8 @@ const props = defineProps<{
 }>()
 
 const { getExecutionState, submitCommand } = useSupervision()
+const { isMultiUser, role } = useAuth()
+const { canAuthorizeRemediation } = usePermissions()
 
 const state = computed(() => getExecutionState(props.runId))
 const execution = computed(() => state.value.execution)
@@ -27,6 +33,9 @@ const RESOLUTION_LABELS: Record<string, string> = {
   acknowledge_and_continue: 'Acknowledge and continue',
   retry_step: 'Retry failed step',
   resume: 'Resume execution',
+  authorize_remediation: 'Authorize corrective action',
+  authorize_fix: 'Authorize automated fix',
+  assume_responsibility: 'Assume responsibility and resume',
 }
 
 function labelForResolution(code: string): string {
@@ -73,6 +82,34 @@ const deadlineLabel = computed(() => {
 const canResolve = computed(
   () => allowedCommands.value.has('resolve') || allowedCommands.value.has('resume'),
 )
+
+const hasAnyAction = computed(() => allowedCommands.value.size > 0)
+
+const isRemediationIntervention = computed(() => {
+  const reason = intervention.value?.reason ?? ''
+  return (
+    reason === 'authorization_revoked' ||
+    reason === 'remediation_authorization_required' ||
+    (intervention.value?.availableResolutions ?? []).some(
+      (r) => r === 'authorize_remediation' || r === 'authorize_fix' || r === 'assume_responsibility',
+    )
+  )
+})
+
+const roleRestrictionMessage = computed(() => {
+  const roleName = formatRoleLabel(role.value)
+  if (isRemediationIntervention.value && !canAuthorizeRemediation.value) {
+    return `Your ${roleName} role cannot authorize corrective actions or assume responsibility for revoked operations.`
+  }
+  return `Your ${roleName} role allows you to inspect this run.`
+})
+
+const roleRestrictionHint = computed(() => {
+  if (isRemediationIntervention.value) {
+    return 'A Supervisor or Administrator can review and authorize this pause.'
+  }
+  return 'An Operator or Supervisor can resolve the pause.'
+})
 
 async function handleResolution(resolution: string) {
   if (!intervention.value || isBusy.value) return
@@ -165,7 +202,7 @@ async function handleConfirmStop(reason: string) {
       </div>
     </dl>
 
-    <div class="note-row">
+    <div v-if="hasAnyAction" class="note-row">
       <label class="note-label" :for="`intervention-note-${intervention.id}`">
         Resolution note (optional)
       </label>
@@ -179,6 +216,15 @@ async function handleConfirmStop(reason: string) {
         data-testid="intervention-note-input"
       />
     </div>
+
+    <PermissionNotice
+      v-if="isMultiUser && !canResolve && !allowedCommands.has('retry') && !allowedCommands.has('continue')"
+      :role="role"
+      :message="roleRestrictionMessage"
+      :required-role-hint="roleRestrictionHint"
+      compact
+      data-testid="intervention-permission-notice"
+    />
 
     <div class="action-bar" role="group" aria-label="Intervention actions" data-testid="intervention-actions">
       <a
@@ -253,7 +299,7 @@ async function handleConfirmStop(reason: string) {
       </button>
     </div>
 
-    <p v-if="!canResolve && !allowedCommands.has('retry') && !allowedCommands.has('continue')" class="unavailable-note" data-testid="intervention-unavailable-note">
+    <p v-if="!isMultiUser && !canResolve && !allowedCommands.has('retry') && !allowedCommands.has('continue')" class="unavailable-note" data-testid="intervention-unavailable-note">
       Resuming is currently unavailable until the blocking condition is resolved or required permissions are granted.
     </p>
 

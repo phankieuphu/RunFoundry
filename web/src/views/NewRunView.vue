@@ -20,6 +20,7 @@ import {
 } from '@/api/client'
 import { cloneSupervisionConfig, createDefaultSupervisionConfig, validateSupervisionConfigLocally } from '@/api/supervision'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
+import PermissionNotice from '@/components/identity/PermissionNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
@@ -30,6 +31,7 @@ import SignalFields from '@/components/SignalFields.vue'
 import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
+import { usePermissions } from '@/composables/usePermissions'
 import { loadChatSupervision } from '@/stores/chats'
 import { parallelGroups } from '@/lib/parallel'
 import {
@@ -43,6 +45,16 @@ import {
 const props = defineProps<{ id: string; chatId?: string }>()
 const router = useRouter()
 const { effectiveModelId } = useModelPreferences()
+const {
+  isMultiUser,
+  role,
+  canStartRuns,
+  canActivateSupervision,
+  canEditSupervisionPolicy,
+} = usePermissions()
+const startBlockedByRole = computed(() => isMultiUser.value && !canStartRuns.value)
+const canToggleSupervise = computed(() => !isMultiUser.value || canActivateSupervision.value)
+const policyReadOnly = computed(() => isMultiUser.value && !canEditSupervisionPolicy.value)
 
 const resolvedChatId = computed(() => {
   if (props.chatId?.trim()) return props.chatId.trim()
@@ -98,6 +110,7 @@ const submitting = ref(false)
 const canStart = computed(
   () =>
     !submitting.value &&
+    !startBlockedByRole.value &&
     (brief.value.trim() !== '' || attachedFiles.value.length > 0) &&
     hasRequiredSignalGroups.value,
 )
@@ -245,9 +258,9 @@ async function start() {
       supervisionConfigRevision?: number
       supervision?: SupervisionConfig
     } = {}
-    if (!supervise.value) {
-      runOptions.supervise = false
-    } else if (customizePolicy.value) {
+    if (!supervise.value || !canToggleSupervise.value) {
+      if (!supervise.value) runOptions.supervise = false
+    } else if (customizePolicy.value && !policyReadOnly.value) {
       const check = validateSupervisionConfigLocally(
         customPolicyConfig.value,
         runSteps.value.map((s) => s.id),
@@ -314,6 +327,17 @@ function onKeydown(event: KeyboardEvent) {
     <template v-else>
       <RuntimeAccessBanner class="banner-row" />
 
+      <PermissionNotice
+        v-if="startBlockedByRole"
+        :role="role"
+        title="Read-only access"
+        message="Your current role allows you to inspect workflows and runs, but cannot start new workflow runs."
+        required-role-hint="An Operator, Supervisor, or Administrator can start supervised runs."
+        variant="warning"
+        class="banner-row"
+        data-testid="new-run-permission-notice"
+      />
+
       <header class="page-head">
         <div class="title-row">
           <span class="wf-logo" aria-hidden="true">
@@ -372,10 +396,10 @@ function onKeydown(event: KeyboardEvent) {
             :disabled="submitting"
           />
         </div>
-        <div v-if="hasAgentSteps" class="field supervise-field">
+        <div v-if="hasAgentSteps && canToggleSupervise" class="field supervise-field">
           <div class="supervise-head-row">
             <label class="supervise-checkbox" for="new-run-supervise">
-              <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting" data-testid="supervise" />
+              <input id="new-run-supervise" v-model="supervise" type="checkbox" :disabled="submitting || startBlockedByRole" data-testid="supervise" />
               <span>Supervise this run</span>
             </label>
             <button
@@ -387,7 +411,13 @@ function onKeydown(event: KeyboardEvent) {
               data-testid="new-run-customize-policy"
               @click="customizePolicy = !customizePolicy"
             >
-              {{ customizePolicy ? 'Hide policy editor' : 'Configure supervision policy' }}
+              {{
+                customizePolicy
+                  ? 'Hide policy editor'
+                  : policyReadOnly
+                    ? 'View supervision policy'
+                    : 'Configure supervision policy'
+              }}
             </button>
           </div>
           <p class="supervise-hint" data-testid="supervise-hint">
@@ -431,6 +461,7 @@ function onKeydown(event: KeyboardEvent) {
             :workflow-id="workflow.id"
             :step-ids="runSteps.map((s) => s.id)"
             :disabled="submitting"
+            :read-only="policyReadOnly"
             :server-errors="policyValidationErrors"
             :show-workflow-note="false"
             class="new-run-policy-panel"

@@ -19,6 +19,7 @@ import {
 } from '@/api/client'
 import { createDefaultSupervisionConfig, validateSupervisionConfigLocally } from '@/api/supervision'
 import GitHubWriteNotice from '@/components/GitHubWriteNotice.vue'
+import PermissionNotice from '@/components/identity/PermissionNotice.vue'
 import JiraFields from '@/components/JiraFields.vue'
 import ChatComposer from '@/components/ChatComposer.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
@@ -30,13 +31,26 @@ import SuperviseToggle from '@/components/supervision/SuperviseToggle.vue'
 import SupervisionConfigPanel from '@/components/supervision/SupervisionConfigPanel.vue'
 import WorkspacePicker from '@/components/WorkspacePicker.vue'
 import { useModelPreferences } from '@/composables/useModelPreferences'
+import { usePermissions } from '@/composables/usePermissions'
 import { useRuntimeInfo } from '@/composables/useRuntimeInfo'
 import { pickProvider, settings } from '@/stores/settings'
 import { refreshChats, setChatSupervisionSummary } from '@/stores/chats'
 
 const router = useRouter()
 const { effectiveModelId } = useModelPreferences()
+const {
+  isMultiUser,
+  role,
+  canStartRuns,
+  canActivateSupervision,
+  canEditSupervisionPolicy,
+} = usePermissions()
 const { state: runtimeState, loadRuntimeInfo } = useRuntimeInfo()
+const showSuperviseControls = computed(() => !isMultiUser.value || canActivateSupervision.value)
+const policyReadOnly = computed(() => isMultiUser.value && !canEditSupervisionPolicy.value)
+const workflowStartBlocked = computed(
+  () => Boolean(workflow.value) && isMultiUser.value && !canStartRuns.value,
+)
 const providers = ref<string[]>([])
 const provider = ref('')
 const workflows = ref<Workflow[]>([])
@@ -147,6 +161,10 @@ async function send(content: string) {
 
     const chosenModelId = effectiveModelId.value ?? undefined
     if (workflow.value) {
+      if (workflowStartBlocked.value) {
+        sendError.value = 'Your current role does not allow starting workflow runs.'
+        return
+      }
       const missingSignalStep = requiredSignalGroupSteps.value.find((step) => !signalGroups.value[step.id])
       if (missingSignalStep) {
         sendError.value = `Select a Signal group for step "${missingSignalStep.id}" before starting this workflow.`
@@ -163,9 +181,11 @@ async function send(content: string) {
         : undefined
       const runOptions: { modelId?: string; supervise?: boolean; supervision?: SupervisionConfig } = {}
       if (chosenModelId) runOptions.modelId = chosenModelId
-      if (supervisionConfig.value.enabled) {
+      if (supervisionConfig.value.enabled && showSuperviseControls.value) {
         runOptions.supervise = true
-        runOptions.supervision = supervisionConfig.value
+        if (!policyReadOnly.value) {
+          runOptions.supervision = supervisionConfig.value
+        }
       }
       const hasRunOptions = Object.keys(runOptions).length > 0
       const { id } = hasRunOptions
@@ -195,9 +215,10 @@ async function send(content: string) {
           )
       await router.push({ name: 'run', params: { id } })
     } else {
-      const created = supervisionConfig.value.enabled
-        ? await api.createChat(provider.value, content, supervisionConfig.value)
-        : await api.createChat(provider.value, content)
+      const created =
+        supervisionConfig.value.enabled && showSuperviseControls.value && !policyReadOnly.value
+          ? await api.createChat(provider.value, content, supervisionConfig.value)
+          : await api.createChat(provider.value, content)
       if (created.supervision) {
         setChatSupervisionSummary(created.id, created.supervision)
       }
@@ -271,14 +292,23 @@ async function send(content: string) {
           :disabled="sending"
           class="workspace-row"
         />
+        <PermissionNotice
+          v-if="workflowStartBlocked"
+          :role="role"
+          message="Your current role allows you to inspect runs, not start new workflow runs."
+          required-role-hint="An Operator, Supervisor, or Administrator can start supervised runs."
+          compact
+          class="workspace-row"
+          data-testid="chats-run-permission-notice"
+        />
         <ChatComposer
           ref="composer"
           v-model="message"
-          :busy="sending"
+          :busy="sending || workflowStartBlocked"
           :placeholder="workflow ? `Describe the brief for ${workflow.id}…` : 'Ask anything'"
           :submit-label="workflow ? 'Run workflow' : 'Start chat'"
-          :show-supervise-toggle="true"
-          :supervise-enabled="supervisionConfig.enabled"
+          :show-supervise-toggle="showSuperviseControls"
+          :supervise-enabled="showSuperviseControls && supervisionConfig.enabled"
           @update:supervise-enabled="setSuperviseEnabled"
           @send="send"
         >
@@ -303,7 +333,12 @@ async function send(content: string) {
           </template>
         </ChatComposer>
 
-        <section class="supervise-card" aria-label="Supervise mode" data-testid="chats-supervision-section">
+        <section
+          v-if="showSuperviseControls"
+          class="supervise-card"
+          aria-label="Supervise mode"
+          data-testid="chats-supervision-section"
+        >
           <SuperviseToggle
             :model-value="supervisionConfig.enabled"
             :disabled="sending"
@@ -316,6 +351,7 @@ async function send(content: string) {
             :workflow-id="workflow?.id"
             :step-ids="workflowStepIds"
             :disabled="sending"
+            :read-only="policyReadOnly"
             :server-errors="supervisionErrors"
             :server-warnings="supervisionWarnings"
             class="supervise-panel-inner"

@@ -1,18 +1,32 @@
 openapi: 3.1.0
 info:
   title: RunFoundry model selection and supervision API
-  version: 1.3.0
+  version: 1.4.0
   description: >
     Contract for the model catalog, model preferences, run model snapshots,
     run supervision, supervise mode (chat supervision policies, supervised
     execution, decisions and commands) and runtime info endpoints. Other RunFoundry endpoints are
     described in docs/api.md. All responses use Cache-Control no-store. All
     timestamps are UTC RFC 3339. Model identifiers are opaque.
+
+    Identity (1.4.0): with -auth-mode multi_user every /api route needs an
+    individual principal - a session cookie (runfoundry_session, HttpOnly,
+    SameSite=Strict; browser mutations also send X-CSRF-Token) or a personal
+    access token (Authorization: Bearer rfp_...) - and the permission listed
+    in its x-permission. Routes without a rule are refused (deny by
+    default). The shared token and the local sign-in link grant nothing in
+    that mode. In the local and shared_token modes every principal keeps
+    every permission, as before. Supervision commands additionally need the
+    permission of the command against the execution's current state
+    (supervision.remediation.authorize to continue past a refused correction
+    or an authorization_revoked intervention), and allowedCommands and
+    availableResolutions list only what the caller may send.
 servers:
   - url: http://127.0.0.1:7340
 security:
   - {}
   - bearer: []
+  - session: []
 paths:
   /api/info:
     get:
@@ -459,18 +473,343 @@ paths:
         SupervisorDecision), each wrapped in a SupervisionEvent envelope.
         Decisions that existed when the stream opened are not sent: fetch the
         execution and decisions after (re)connecting, drop stale revisions and
-        deduplicate by eventId.
+        deduplicate by eventId. In multi_user mode the stream checks the
+        caller every few seconds: identity.permissions.updated (data: role and
+        permissions; refetch the execution, its controls changed even if its
+        revision did not) and, ending the stream, identity.session.revoked or
+        identity.account.disabled. Each identity event is
+        {eventId, userId, reason, occurredAt, data}. The chat stream sends the
+        same identity events.
       responses:
         "200":
           description: text/event-stream
           content:
             text/event-stream:
               schema: { type: string }
+  /api/auth/mode:
+    get:
+      summary: The authentication mode (public)
+      security: [{}]
+      responses:
+        "200":
+          description: Mode and the password and token policy (multi_user only)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mode]
+                properties:
+                  mode: { $ref: "#/components/schemas/AuthMode" }
+                  minPasswordLength: { type: integer }
+                  maxTokenLifetimeDays: { type: integer }
+  /api/auth/login:
+    post:
+      summary: Sign in (multi_user). Sets the session cookie; the secret is never in the body.
+      security: [{}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrincipalResponse" }
+        "401": { description: "INVALID_CREDENTIALS (the same for unknown users, wrong passwords and inactive accounts)" }
+        "429": { description: "AUTH_RATE_LIMITED, with Retry-After and details.retryAfterSeconds" }
+        "503": { description: AUTH_UNAVAILABLE }
+  /api/auth/logout:
+    post:
+      summary: Revoke the current session and clear the cookie
+      x-permission: authenticated
+      responses:
+        "204": { description: Signed out }
+  /api/auth/me:
+    get:
+      summary: The current principal and its permissions (all modes)
+      x-permission: authenticated
+      responses:
+        "200":
+          description: Principal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PrincipalResponse" }
+        "401": { description: "UNAUTHORIZED, or SESSION_EXPIRED (cookie cleared)" }
+  /api/auth/setup:
+    post:
+      summary: Complete initial setup with the one-time secret and choose a password
+      security: [{}]
+      requestBody: { $ref: "#/components/requestBodies/SetPassword" }
+      responses:
+        "204": { description: The account is active; earlier sessions and tokens are revoked }
+        "400": { description: "INVALID_REQUEST: invalid, used or expired secret, or a password policy violation" }
+  /api/auth/reset:
+    post:
+      summary: Consume a password-reset secret (same body and behavior as setup)
+      security: [{}]
+      requestBody: { $ref: "#/components/requestBodies/SetPassword" }
+      responses:
+        "204": { description: Password set; every session and token of the account is revoked }
+        "400": { description: INVALID_REQUEST }
+  /api/auth/password:
+    put:
+      summary: Change the caller's password (session principals only); other sessions end
+      x-permission: credentials.self.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string, format: password }
+                newPassword: { type: string, format: password, minLength: 15 }
+      responses:
+        "204": { description: Changed }
+        "401": { description: "INVALID_CREDENTIALS: the current password is wrong" }
+  /api/auth/sessions:
+    get:
+      summary: The caller's active sessions
+      x-permission: credentials.self.manage
+      responses:
+        "200":
+          description: Sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/UserSession" } }
+  /api/auth/sessions/{id}:
+    delete:
+      summary: Revoke one of the caller's sessions
+      x-permission: credentials.self.manage
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Revoked }
+        "404": { description: RUN_NOT_FOUND (no such active session) }
+  /api/auth/tokens:
+    get:
+      summary: The caller's active personal access tokens
+      x-permission: credentials.self.manage
+      responses:
+        "200":
+          description: Tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/PersonalAccessToken" } }
+    post:
+      summary: Create a scoped token (session principals only). The secret is returned once.
+      x-permission: credentials.self.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name: { type: string, maxLength: 100 }
+                scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/Permission" } }
+                expiresAt: { type: string, format: date-time, description: "At most 90 days away; default 90 days" }
+                expiresInDays: { type: integer, minimum: 1, maximum: 90, description: "Send expiresAt or expiresInDays, not both (400 otherwise)" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, secret]
+                properties:
+                  token: { $ref: "#/components/schemas/PersonalAccessToken" }
+                  secret: { type: string, description: "rfp_...; shown only now" }
+        "422": { description: "INVALID_TOKEN_SCOPE: a scope the caller's role does not grant" }
+  /api/auth/tokens/{id}:
+    delete:
+      summary: Revoke one of the caller's tokens
+      x-permission: credentials.self.manage
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Revoked }
+  /api/users:
+    get:
+      summary: Search users (keyset pagination on username)
+      x-permission: users.read
+      parameters:
+        - { name: q, in: query, description: "Matches part of the username, display name or email, or an exact user ID", schema: { type: string } }
+        - { name: role, in: query, schema: { $ref: "#/components/schemas/UserRole" } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/UserStatus" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of users
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/User" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      summary: Provision a pending account; returns its one-time setup secret (30 minutes)
+      x-permission: users.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, displayName, role]
+              properties:
+                username: { type: string, pattern: "^[a-z0-9][a-z0-9._-]{1,63}$", description: "Case-insensitive; stored lower-case" }
+                displayName: { type: string, maxLength: 100 }
+                email: { type: [string, "null"] }
+                role: { $ref: "#/components/schemas/UserRole" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user, setup]
+                properties:
+                  user: { $ref: "#/components/schemas/User" }
+                  setup: { $ref: "#/components/schemas/SetupSecret" }
+        "409": { description: USERNAME_EXISTS }
+        "422": { description: INVALID_ROLE }
+  /api/users/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+    get:
+      summary: One account
+      x-permission: users.read
+      responses:
+        "200":
+          description: User
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "404": { description: USER_NOT_FOUND }
+    patch:
+      summary: Change profile, role or status. Disabling or locking revokes sessions and tokens.
+      x-permission: users.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedRevision]
+              properties:
+                displayName: { type: string }
+                email: { type: [string, "null"], description: "null clears it" }
+                role: { $ref: "#/components/schemas/UserRole" }
+                status: { type: string, enum: [active, disabled, locked], description: "A pending account becomes active only through setup" }
+                expectedRevision: { type: integer, minimum: 1 }
+                reason: { type: string, maxLength: 500, description: "Recorded in the security audit" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "409": { description: "STALE_REVISION, or LAST_ADMIN_REQUIRED (the change would leave no active administrator)" }
+        "422": { description: INVALID_ROLE }
+  /api/users/{id}/password-reset:
+    post:
+      summary: Issue a one-time reset secret (a setup secret for a pending account)
+      x-permission: users.manage
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "201":
+          description: Issued; earlier unconsumed secrets of the same purpose stop working
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SetupSecret" }
+  /api/users/{id}/revoke-sessions:
+    post:
+      summary: Revoke every session of the user
+      x-permission: sessions.manage
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "204": { description: Revoked }
+  /api/roles:
+    get:
+      summary: The fixed roles and their permissions
+      x-permission: authenticated
+      responses:
+        "200":
+          description: Roles
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/RoleDefinition" } }
+  /api/security/audit:
+    get:
+      summary: Security audit events, newest first (stable cursor pagination)
+      x-permission: security.audit.read
+      parameters:
+        - { name: actorId, in: query, schema: { type: string } }
+        - { name: action, in: query, schema: { type: string } }
+        - { name: resourceType, in: query, schema: { type: string } }
+        - { name: resourceId, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { type: string, enum: [allowed, denied, failed] } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/SecurityAuditEvent" } }
+                  nextCursor: { type: [string, "null"] }
 components:
   securitySchemes:
     bearer:
       type: http
       scheme: bearer
+      description: The shared token (shared_token mode) or a personal access token (multi_user mode)
+    session:
+      type: apiKey
+      in: cookie
+      name: runfoundry_session
+      description: Multi-user browser session; mutations also need the X-CSRF-Token header from login or /api/auth/me
+  requestBodies:
+    SetPassword:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [secret, password]
+            properties:
+              secret: { type: string }
+              password: { type: string, format: password, minLength: 15 }
   responses:
     Error:
       description: Error
@@ -771,6 +1110,12 @@ components:
         errorCategory: { type: [string, "null"] }
         outcome: { type: string, enum: [pending, succeeded, failed, blocked] }
         createdAt: { type: string, format: date-time }
+        actor:
+          $ref: "#/components/schemas/AuditActor"
+          description: Who decided - a person as they were then, a legacy principal, or the supervisor
+        initiatedBy:
+          $ref: "#/components/schemas/AuditActor"
+          description: The person on whose authority the execution ran, when it differs from actor
     SuperviseResponse:
       allOf:
         - $ref: "#/components/schemas/Supervision"
@@ -807,9 +1152,127 @@ components:
           type: string
           enum: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, RUN_NOT_FOUND, CHAT_NOT_FOUND, RUN_NOT_ELIGIBLE, STALE_REVISION,
             INVALID_MODEL, MODEL_UNAVAILABLE, MODEL_INCOMPATIBLE, PROVIDER_UNAVAILABLE, INTERNAL_ERROR,
-            ACTION_FORBIDDEN, INVALID_TRANSITION, IDEMPOTENCY_CONFLICT, INVALID_POLICY, UNSAFE_EXPRESSION, SUPERVISION_NOT_FOUND]
+            ACTION_FORBIDDEN, INVALID_TRANSITION, IDEMPOTENCY_CONFLICT, INVALID_POLICY, UNSAFE_EXPRESSION, SUPERVISION_NOT_FOUND,
+            INVALID_CREDENTIALS, SESSION_EXPIRED, CSRF_INVALID, USER_NOT_FOUND, USERNAME_EXISTS, LAST_ADMIN_REQUIRED,
+            INVALID_ROLE, INVALID_TOKEN_SCOPE, AUTH_RATE_LIMITED, AUTH_UNAVAILABLE]
         requestId: { type: string }
         details:
-          type: array
-          items: { $ref: "#/components/schemas/PolicyIssue" }
-          description: Validation findings for INVALID_POLICY and UNSAFE_EXPRESSION.
+          oneOf:
+            - type: array
+              items: { $ref: "#/components/schemas/PolicyIssue" }
+            - type: object
+              properties:
+                retryAfterSeconds: { type: integer }
+          description: Validation findings for INVALID_POLICY and UNSAFE_EXPRESSION; {retryAfterSeconds} for AUTH_RATE_LIMITED.
+    AuthMode:
+      type: string
+      enum: [local, shared_token, multi_user]
+    UserRole:
+      type: string
+      enum: [viewer, operator, supervisor, admin]
+    UserStatus:
+      type: string
+      enum: [pending, active, disabled, locked]
+    PrincipalKind:
+      type: string
+      enum: [user, personal_token, local, shared_token, system]
+    Permission:
+      type: string
+      description: Stable permission identifiers; the role mapping is in RoleDefinition (GET /api/roles).
+      enum: [runs.read, runs.start, supervision.read, supervision.activate, supervision.stop, supervision.resume,
+        supervision.retry, supervision.continue, supervision.resolve, supervision.policy.read, supervision.policy.write,
+        supervision.remediation.authorize, users.read, users.manage, sessions.manage, security.audit.read,
+        credentials.self.manage]
+    CurrentPrincipal:
+      type: object
+      required: [id, kind, displayName, role, permissions, authMode, sessionExpiresAt]
+      properties:
+        id: { type: string, description: "user:<uuid>, local, token:<fingerprint>" }
+        kind: { $ref: "#/components/schemas/PrincipalKind" }
+        displayName: { type: string }
+        role:
+          oneOf: [{ $ref: "#/components/schemas/UserRole" }, { type: "null" }]
+        permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        authMode: { $ref: "#/components/schemas/AuthMode" }
+        sessionExpiresAt: { type: [string, "null"], format: date-time }
+    PrincipalResponse:
+      type: object
+      required: [principal, csrfToken]
+      properties:
+        principal: { $ref: "#/components/schemas/CurrentPrincipal" }
+        csrfToken: { type: [string, "null"], description: "Send as X-CSRF-Token on cookie-authenticated mutations" }
+    User:
+      type: object
+      required: [id, username, displayName, email, role, status, revision, createdAt, updatedAt, lastLoginAt, disabledAt]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        displayName: { type: string }
+        email: { type: [string, "null"] }
+        role: { $ref: "#/components/schemas/UserRole" }
+        status: { $ref: "#/components/schemas/UserStatus" }
+        revision: { type: integer, minimum: 1 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        lastLoginAt: { type: [string, "null"], format: date-time }
+        disabledAt: { type: [string, "null"], format: date-time }
+    SetupSecret:
+      type: object
+      required: [secret, expiresAt]
+      properties:
+        secret: { type: string, description: "rfu_...; shown only once, never logged or audited" }
+        expiresAt: { type: string, format: date-time }
+    UserSession:
+      type: object
+      required: [id, clientSummary, createdAt, lastSeenAt, expiresAt, current]
+      properties:
+        id: { type: string }
+        clientSummary: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: "Absolute end; idle sessions end after 30 minutes" }
+        current: { type: boolean }
+    PersonalAccessToken:
+      type: object
+      required: [id, name, prefix, scopes, createdAt, expiresAt, lastUsedAt]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "The first characters of the secret, for recognition" }
+        scopes: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+    RoleDefinition:
+      type: object
+      required: [id, name, description, permissions]
+      properties:
+        id: { $ref: "#/components/schemas/UserRole" }
+        name: { type: string }
+        description: { type: string }
+        permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+    AuditActor:
+      type: object
+      required: [id, type, displayName, role]
+      properties:
+        id: { type: string }
+        type: { $ref: "#/components/schemas/PrincipalKind" }
+        displayName: { type: string }
+        role:
+          oneOf: [{ $ref: "#/components/schemas/UserRole" }, { type: "null" }]
+    SecurityAuditEvent:
+      type: object
+      required: [id, actor, initiatedBy, action, resourceType, resourceId, outcome, reasonCode, requestId, details, createdAt]
+      properties:
+        id: { type: string }
+        actor: { $ref: "#/components/schemas/AuditActor" }
+        initiatedBy:
+          oneOf: [{ $ref: "#/components/schemas/AuditActor" }, { type: "null" }]
+        action: { type: string, description: "For example auth.login, user.update, token.create, or a denied permission such as supervision.stop" }
+        resourceType: { type: string }
+        resourceId: { type: [string, "null"] }
+        outcome: { type: string, enum: [allowed, denied, failed] }
+        reasonCode: { type: [string, "null"] }
+        requestId: { type: [string, "null"] }
+        details: { type: object, additionalProperties: { type: string }, description: "Allowlisted, never secrets" }
+        createdAt: { type: string, format: date-time }

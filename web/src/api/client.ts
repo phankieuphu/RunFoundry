@@ -1,5 +1,31 @@
 // Typed client for the Go JSON API under /api.
 
+import {
+  changePassword,
+  completeAccountSetup,
+  createPersonalToken,
+  getAuthMode,
+  getCurrentPrincipal,
+  listOwnSessions,
+  listPersonalTokens,
+  login,
+  logout,
+  resetPassword,
+  revokeOwnSession,
+  revokePersonalToken,
+  type IdentitySSEEvent,
+  type IdentitySSEEventType,
+} from './auth'
+import { listSecurityAuditEvents } from './securityAudit'
+import {
+  createUser,
+  getRoles,
+  getUser,
+  issuePasswordReset,
+  listUsers,
+  revokeUserSessions,
+  updateUser,
+} from './users'
 import { clearModelPreference, getModelPreference, getModels, setModelPreference } from './models'
 import {
   getChatSupervision,
@@ -26,6 +52,45 @@ import {
 } from './supervision'
 
 export type { AIModel, ModelPreference, ModelsResponse } from './models'
+export type {
+  AuditActor,
+  AuthMode,
+  AuthModeResponse,
+  ChangePasswordRequest,
+  CreatePersonalTokenRequest,
+  CreatePersonalTokenResponse,
+  CurrentPrincipal,
+  IdentitySSEEvent,
+  IdentitySSEEventType,
+  LoginRequest,
+  LoginResponse,
+  Permission,
+  PermissionMeta,
+  PersonalAccessToken,
+  PrincipalKind,
+  ResetPasswordRequest,
+  SetupAccountRequest,
+  UserRole,
+  UserSession,
+  UserStatus,
+} from './auth'
+export type {
+  CreateUserRequest,
+  CreateUserResponse,
+  ListUsersParams,
+  PasswordResetResponse,
+  RoleDefinition,
+  SetupSecretInfo,
+  UpdateUserRequest,
+  User,
+  UserPage,
+} from './users'
+export type {
+  SecurityAuditEvent,
+  SecurityAuditFilter,
+  SecurityAuditOutcome,
+  SecurityAuditPage,
+} from './securityAudit'
 export type {
   BackoffStrategy,
   CapabilityMeta,
@@ -635,15 +700,39 @@ export class ApiError extends Error {
   }
 }
 
+let csrfToken: string | null = null
+
+export function setCsrfToken(token: string | null): void {
+  csrfToken = token && token.trim() ? token.trim() : null
+}
+
+export function getCsrfToken(): string | null {
+  return csrfToken
+}
+
+type AuthFailureHandler = (error: ApiError, path: string) => void
+let authFailureHandler: AuthFailureHandler | null = null
+
+export function registerAuthFailureHandler(handler: AuthFailureHandler | null): void {
+  authFailureHandler = handler
+}
+
 export async function apiRequest<T>(
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
+  const isMutation = method !== 'GET'
+  let headers: Record<string, string> | undefined
+  if (body !== undefined || (isMutation && csrfToken)) {
+    headers = {}
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    if (isMutation && csrfToken) headers['X-CSRF-Token'] = csrfToken
+  }
   const init: RequestInit = {
     method,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   }
   if (signal !== undefined) init.signal = signal
@@ -663,7 +752,15 @@ export async function apiRequest<T>(
     } catch {
       // Not a JSON error body; keep the status text.
     }
-    throw new ApiError(response.status, message, code, requestId, details)
+    const err = new ApiError(response.status, message, code, requestId, details)
+    if (
+      authFailureHandler &&
+      ((response.status === 401 && code === 'SESSION_EXPIRED') ||
+        (response.status === 403 && code === 'CSRF_INVALID'))
+    ) {
+      authFailureHandler(err, path)
+    }
+    throw err
   }
   if (response.status === 204) {
     return undefined as T
@@ -699,6 +796,26 @@ export interface AgentSetupDetect {
 }
 
 export const api = {
+  authMode: getAuthMode,
+  login,
+  logout,
+  currentPrincipal: getCurrentPrincipal,
+  completeAccountSetup,
+  resetPassword,
+  changePassword,
+  ownSessions: listOwnSessions,
+  revokeOwnSession,
+  personalTokens: listPersonalTokens,
+  createPersonalToken,
+  revokePersonalToken,
+  users: listUsers,
+  createUser,
+  user: getUser,
+  updateUser,
+  issuePasswordReset,
+  revokeUserSessions,
+  roles: getRoles,
+  securityAudit: listSecurityAuditEvents,
   info: (signal?: AbortSignal) => request<Info>('GET', '/info', undefined, signal),
   models: (signal?: AbortSignal) => getModels(signal),
   modelPreference: (signal?: AbortSignal) => getModelPreference(signal),
@@ -1016,6 +1133,8 @@ export interface WatchHandlers<T> {
   supervision?: (value: Supervision) => void
   /** Live supervised execution and decision updates pushed over the run SSE stream. */
   supervisionEvent?: (type: SupervisionSSEEventType, envelope: SupervisionEventEnvelope) => void
+  /** Live identity/authorization updates pushed over an SSE stream. */
+  identityEvent?: (event: IdentitySSEEvent) => void
   /** Invoked when EventSource enters a transient disconnect state. */
   disconnected?: () => void
   /** Invoked when EventSource reconnects after a disconnect so the view can reconcile state. */
@@ -1031,6 +1150,34 @@ const SUPERVISION_SSE_EVENTS: SupervisionSSEEventType[] = [
   'supervision.intervention.resolved',
 ]
 
+const IDENTITY_SSE_EVENTS: IdentitySSEEventType[] = [
+  'identity.permissions.updated',
+  'identity.session.revoked',
+  'identity.account.disabled',
+]
+
+type IdentityEventListener = (event: IdentitySSEEvent) => void
+const identityListeners = new Set<IdentityEventListener>()
+const activeEventSources = new Set<EventSource>()
+
+export function subscribeIdentityEvents(listener: IdentityEventListener): () => void {
+  identityListeners.add(listener)
+  return () => {
+    identityListeners.delete(listener)
+  }
+}
+
+export function closeAllEventSources(): void {
+  for (const source of Array.from(activeEventSources)) {
+    try {
+      source.close()
+    } catch {
+      // Ignore close errors.
+    }
+    activeEventSources.delete(source)
+  }
+}
+
 /**
  * Follows a server-sent event stream. EventSource reconnects by itself after
  * a dropped connection and the server starts again with a snapshot. Returns a
@@ -1038,6 +1185,7 @@ const SUPERVISION_SSE_EVENTS: SupervisionSSEEventType[] = [
  */
 function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
   const source = new EventSource(`/api${path}`)
+  activeEventSources.add(source)
   let sawDisconnect = false
   source.addEventListener('open', () => {
     if (sawDisconnect) {
@@ -1067,16 +1215,47 @@ function watch<T>(path: string, handlers: WatchHandlers<T>): () => void {
       }
     })
   }
+  for (const eventType of IDENTITY_SSE_EVENTS) {
+    source.addEventListener(eventType, (event) => {
+      let parsed: Record<string, unknown> = {}
+      try {
+        const raw = (event as MessageEvent<string>).data
+        if (raw) parsed = JSON.parse(raw) as Record<string, unknown>
+      } catch {
+        // Ignore malformed payload body; event type itself is authoritative.
+      }
+      const identityEvent: IdentitySSEEvent = {
+        type: eventType,
+        eventId: typeof parsed.eventId === 'string' ? parsed.eventId : undefined,
+        userId: typeof parsed.userId === 'string' ? parsed.userId : undefined,
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+        occurredAt: typeof parsed.occurredAt === 'string' ? parsed.occurredAt : undefined,
+        data: parsed,
+      }
+      if (eventType === 'identity.session.revoked' || eventType === 'identity.account.disabled') {
+        activeEventSources.delete(source)
+        source.close()
+      }
+      handlers.identityEvent?.(identityEvent)
+      for (const listener of identityListeners) {
+        listener(identityEvent)
+      }
+    })
+  }
   source.addEventListener('error', () => {
     // CLOSED means the browser gave up (an HTTP error, not a dropped connection).
     if (source.readyState === EventSource.CLOSED) {
+      activeEventSources.delete(source)
       handlers.failed()
     } else {
       sawDisconnect = true
       handlers.disconnected?.()
     }
   })
-  return () => source.close()
+  return () => {
+    activeEventSources.delete(source)
+    source.close()
+  }
 }
 
 export function errorMessage(error: unknown): string {

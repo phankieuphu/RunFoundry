@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { formatActorLabel } from '@/api/auth'
 import { formatFailureCategory, type SupervisorDecision } from '@/api/supervision'
+import RoleBadge from '@/components/identity/RoleBadge.vue'
 
 const props = defineProps<{
   decision: SupervisorDecision
 }>()
+
+const actorLabel = computed(() => (props.decision.actor ? formatActorLabel(props.decision.actor) : ''))
+const initiatedByLabel = computed(() => {
+  if (!props.decision.initiatedBy) return ''
+  if (props.decision.actor && props.decision.actor.id === props.decision.initiatedBy.id) return ''
+  return formatActorLabel(props.decision.initiatedBy)
+})
 
 const SOURCE_LABELS: Record<SupervisorDecision['source'], string> = {
   rule: 'Rule',
@@ -54,6 +63,17 @@ const formattedTime = computed(() => {
       </span>
       <span :class="['outcome-pill', decision.outcome]" data-testid="decision-outcome">
         {{ OUTCOME_LABELS[decision.outcome] ?? decision.outcome }}
+      </span>
+    </div>
+    <div v-if="decision.actor || decision.initiatedBy" class="item-attribution" data-testid="decision-attribution">
+      <span v-if="decision.actor" class="actor-chip" data-testid="decision-actor">
+        <span class="attr-label">By</span>
+        <strong>{{ actorLabel }}</strong>
+        <RoleBadge v-if="decision.actor.role" :role="decision.actor.role" compact />
+      </span>
+      <span v-if="initiatedByLabel" class="actor-chip initiated" data-testid="decision-initiated-by">
+        <span class="attr-label">Initiated by</span>
+        <strong>{{ initiatedByLabel }}</strong>
       </span>
     </div>
     <p class="item-explanation" data-testid="decision-explanation">{{ decision.explanation }}</p>
@@ -155,5 +175,25 @@ const formattedTime = computed(() => {
   font-size: 0.82rem;
   line-height: 1.45;
   color: var(--app-text);
+}
+.item-attribution {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.74rem;
+  color: var(--app-muted);
+}
+.actor-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.actor-chip strong {
+  color: var(--app-text);
+  font-weight: 600;
+}
+.attr-label {
+  color: var(--app-muted);
 }
 </style>

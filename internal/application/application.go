@@ -43,6 +43,8 @@ const shutdownTimeout = 5 * time.Second
 // Run executes the mode selected by cfg until it finishes or ctx is canceled.
 func Run(ctx context.Context, cfg config.Config, stdin io.Reader, stdout io.Writer) error {
 	switch {
+	case cfg.Command == config.CommandUsers:
+		return usersCommand(ctx, cfg, stdin, stdout)
 	case cfg.CheckProviders:
 		return checkProviders(ctx, stdout)
 	case cfg.Provider != "":
@@ -92,6 +94,23 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, database.Close()) }()
+
+	// Authentication mode. Multi-user mode never falls back to the legacy
+	// credentials, whatever happens to the database or configuration.
+	authToken := cfg.EffectiveAuthToken()
+	authMode, err := cfg.ResolvedAuthMode(authToken)
+	if err != nil {
+		return err
+	}
+	var identity *services.IdentityService
+	if authMode == config.AuthModeMultiUser {
+		if identity, err = newIdentityService(repository.NewIdentityRepository(database.DB)); err != nil {
+			return err
+		}
+		if authToken != "" {
+			slog.Warn("multi-user mode ignores the shared auth token; use personal access tokens instead")
+		}
+	}
 
 	// repository & service
 	runRepository := repository.NewRunRepository(database.DB)
@@ -171,7 +190,11 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, chatService.Close()) }()
-	features, err := newModelFeatures(ctx, database.DB, configDir, cfg.Live, runService)
+	runManagers := services.AuthenticatedRunManagers
+	if identity != nil {
+		runManagers = services.IndividualRunManagers
+	}
+	features, err := newModelFeatures(ctx, database.DB, configDir, cfg.Live, runService, runManagers)
 	if err != nil {
 		return err
 	}
@@ -184,7 +207,11 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	if superviseModeEnabled() {
 		options := services.SupervisedExecutionOptions{Workflow: workflowService.Get, Logger: slog.Default(),
 			Capabilities: supervisionCapabilities(cfg.Live, cfg.FullAccess, os.Getenv(EnvSupervisionCapabilities)),
-			Metrics:      supervisionMetrics}
+			Metrics:      supervisionMetrics, Authorize: runManagers}
+		if identity != nil {
+			// Scheduled retries run only while their initiator may retry.
+			options.Reauthorize = identity.AuthorizeInitiator
+		}
 		// Hybrid policies diagnose with the AI supervisor's provider.
 		if diagnoser, ok := runService.(ports.FailureDiagnoser); ok {
 			options.Diagnoser = diagnoser
@@ -202,15 +229,19 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 	}
 
 	// The natively managed service takes its token only from its secrets
-	// file; otherwise -auth-token, then RUNFOUNDRY_AUTH_TOKEN.
-	authToken := cfg.EffectiveAuthToken()
-	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, authToken); err != nil {
+	// file; otherwise -auth-token, then RUNFOUNDRY_AUTH_TOKEN. Multi-user
+	// mode authenticates every request itself.
+	exposureCredential := authToken
+	if identity != nil {
+		exposureCredential = "individual accounts"
+	}
+	if err := config.CheckExposure(cfg.Bind, cfg.Live, cfg.FullAccess, exposureCredential); err != nil {
 		return err
 	}
 	// Without a token, the local OS user's browser signs in with a key only
 	// they can read (runfoundry open prints the link).
 	var sessionKey []byte
-	if authToken == "" {
+	if authToken == "" && identity == nil {
 		keyPath, err := localsession.KeyPath()
 		if err != nil {
 			return err
@@ -219,16 +250,23 @@ func serve(ctx context.Context, cfg config.Config, out io.Writer) (err error) {
 			return fmt.Errorf("local session key: %w", err)
 		}
 	}
-	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" {
+	if identity != nil && !config.IsLoopback(cfg.Bind) {
+		slog.Warn("multi-user mode on a non-loopback address: serve it behind HTTPS (session cookies are Secure for remote clients)", "bind", cfg.Bind)
+	}
+	if cfg.Bind != "" && cfg.Bind != "127.0.0.1" && cfg.Bind != "localhost" && authToken == "" && identity == nil {
 		slog.Warn("RunFoundry is binding to a non-loopback address without an auth token; set -auth-token or RUNFOUNDRY_AUTH_TOKEN", "bind", cfg.Bind)
 	}
 
 	// HTTP server
+	var identityPort ports.IdentityService // a nil *IdentityService must stay a nil interface
+	if identity != nil {
+		identityPort = identity
+	}
 	httpServer, err := apphttp.NewServerOn(cfg.Bind, cfg.Port, handler.Options{
 		Runs: runService, Workflows: workflowService, DraftAgent: runner.RunStep, Chats: chatService, Library: skillsAndScripts, GitHub: gh, Jira: jiraClient, Signal: signalClient, Live: cfg.Live, AuthToken: authToken, LocalSessionKey: sessionKey, UI: web.Dist(),
 		Profiles: profileService,
 		Models:   features.catalog, Preferences: features.preferences, Supervision: features.supervision, Executions: executions,
-		SupervisionMetrics: supervisionMetrics, Metrics: supervisionMetrics.Handler(),
+		SupervisionMetrics: supervisionMetrics, Metrics: supervisionMetrics.Handler(), AuthMode: entity.AuthMode(authMode), Identity: identityPort,
 		FullAccess: cfg.Live && cfg.FullAccess,
 		ProfileStatus: func(ctx context.Context, profile entity.ProviderProfile) ports.ProfileStatus {
 			return aiprovider.CheckProfile(ctx, profile, cfg.Live)

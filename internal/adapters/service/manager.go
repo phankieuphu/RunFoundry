@@ -188,7 +188,7 @@ func (m *Manager) lifecycle(ctx context.Context) (*fileLock, bool) {
 func (m *Manager) Foreground(ctx context.Context, cfg config.Config, run RunFunc) int {
 	err := runInstance(ctx, m.Dir, cfg, run, m.Out, func(message readyMessage) {
 		if message.OK && message.Metadata != nil {
-			printSignIn(m.Out, message.Metadata.URL(), cfg.EffectiveAuthToken() != "")
+			printSignIn(m.Out, message.Metadata.URL(), noLocalSignIn(cfg))
 		}
 	})
 	if errors.Is(err, errAlreadyRunning) {
@@ -237,7 +237,7 @@ func (m *Manager) start(ctx context.Context, cfg config.Config) int {
 	meta := message.Metadata
 	fmt.Fprintf(m.Out, "RunFoundry started successfully.\n\n")
 	m.printDetails(*meta, false)
-	printSignIn(m.Out, meta.URL(), cfg.EffectiveAuthToken() != "")
+	printSignIn(m.Out, meta.URL(), noLocalSignIn(cfg))
 	if meta.FullAccess {
 		fmt.Fprint(m.Out, "\nWarning: AI providers can edit files and execute commands\nwithout sandbox or permission checks.\n\n"+
 			"Disable with runfoundry restart --no-full-access\n")
@@ -453,12 +453,22 @@ func (m *Manager) probe(ctx context.Context) (string, *Metadata) {
 	return StateRunning, meta
 }
 
+// noLocalSignIn reports that the service accepts no local sign-in link:
+// it requires a bearer token or individual accounts.
+func noLocalSignIn(cfg config.Config) bool {
+	return cfg.EffectiveAuthToken() != "" || cfg.AuthMode == config.AuthModeMultiUser
+}
+
 // Open prints a sign-in link for the running service, or for url when
 // given.
 func (m *Manager) Open(ctx context.Context, url string) int {
 	authRequired := false
 	if settings, _ := LoadSettings(m.Dir); settings != nil {
 		authRequired = settings.AuthRequired
+		if settings.AuthMode == config.AuthModeMultiUser {
+			fmt.Fprintln(m.Err, "This RunFoundry uses individual accounts (-auth-mode multi_user): sign in on its web page with your username and password.")
+			return ExitUsage
+		}
 	}
 	if url == "" {
 		state, meta := m.probe(ctx)
