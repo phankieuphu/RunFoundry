@@ -396,6 +396,29 @@ func (s *SupervisedExecutionService) SaveChatConfig(ctx context.Context, princip
 	return stored, err
 }
 
+// CreateChatConfig implements ports.SupervisedExecutionService.
+func (s *SupervisedExecutionService) CreateChatConfig(ctx context.Context, principal string, chat entity.Chat, config entity.SupervisionConfig) (entity.StoredSupervisionConfig, error) {
+	createdBy := principal
+	if config.Enabled || principal != "" {
+		if err := checkPrincipal(principal); err != nil {
+			return entity.StoredSupervisionConfig{}, err
+		}
+	} else {
+		createdBy = "anonymous"
+	}
+	if strings.TrimSpace(chat.ID) == "" {
+		return entity.StoredSupervisionConfig{}, fmt.Errorf("%w: chat ID is required", entity.ErrInvalid)
+	}
+	if err := s.check(config, nil); err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	stored, err := s.repo.CreateChatWithConfig(ctx, chat, config, createdBy)
+	if err == nil {
+		s.log.Info("supervised chat created", "chat", chat.ID, "revision", stored.Revision, "enabled", config.Enabled, "principal", principal)
+	}
+	return stored, err
+}
+
 // ChatConfig implements ports.SupervisedExecutionService.
 func (s *SupervisedExecutionService) ChatConfig(ctx context.Context, chatID string) (entity.StoredSupervisionConfig, error) {
 	stored, found, err := s.repo.ChatConfig(ctx, chatID, 0)
@@ -612,11 +635,19 @@ func (s *SupervisedExecutionService) observe(ctx context.Context, snapshot entit
 	fetch := func(run entity.Run) {
 		fetched = true
 		if stored, err := s.config(ctx, run.ID); err == nil {
-			external = s.externalContext(ctx, run, stored.Config)
+			external = s.externalContext(ctx, run, stored.Config, failureNeedsVerification(run))
 		}
 	}
 	if snapshot.State == entity.Failed || snapshot.State == entity.Interrupted {
 		fetch(snapshot)
+	} else if snapshot.State == entity.Running {
+		// Success rules that read pr.* or ci.* need them only when a step
+		// newly succeeded.
+		if stored, err := s.config(ctx, snapshot.ID); err == nil && len(successRules(stored.Config)) > 0 && policyReadsExternal(stored.Config) {
+			if current, found, err := s.repo.GetExecution(ctx, snapshot.ID); err == nil && found && pendingSuccess(snapshot, current.Checkpoint) {
+				fetch(snapshot)
+			}
+		}
 	}
 	unlock := s.locks.lock(snapshot.ID)
 	defer func() { unlock() }()
@@ -712,6 +743,9 @@ func (s *SupervisedExecutionService) plan(run entity.Run, execution entity.Super
 	}
 	switch run.State {
 	case entity.Succeeded:
+		// The last steps' successes are still evaluated, for the record:
+		// the workflow already finished, so there is nothing to stop.
+		s.decideSuccess(plan, &next, run, stored, external, now)
 		moveTo(&next, entity.ExecutionCompleted)
 		next.Intervention, next.NextActionAt = nil, time.Time{}
 		plan.change.CancelPendingJobs = true
@@ -743,13 +777,18 @@ func (s *SupervisedExecutionService) plan(run entity.Run, execution entity.Super
 				Category: "execution_timeout", Explanation: "The execution reached its time limit; a person must decide how to continue."}, now)
 			plan.pauseRun = true
 		}
+		if next.Status == entity.ExecutionRunning {
+			s.decideSuccess(plan, &next, run, stored, external, now)
+		}
 	case entity.Paused:
 		if next.Status != entity.ExecutionPaused && next.Status != entity.ExecutionRetrying {
 			s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceHuman,
 				Category: "run_paused", Explanation: "The run was paused through the run controls."}, now)
 		}
 	case entity.Failed, entity.Interrupted:
-		if next.Status == entity.ExecutionRunning {
+		// Steps that succeeded before the failure are evaluated first: a
+		// success rule that stops or pauses decides.
+		if next.Status == entity.ExecutionRunning && !s.decideSuccess(plan, &next, run, stored, external, now) {
 			s.decideFailure(plan, &next, run, stored, external, now)
 		}
 	}
@@ -848,6 +887,7 @@ func (s *SupervisedExecutionService) decideFailure(plan *executionPlan, next *en
 			Config: stored.Config, StepID: step.ID, Failure: failure, RetryCount: cp.StepRetries[step.ID],
 			Context: withExternal(evalContext(run, i, attempt, failure, cp.StepRetries[step.ID], stored.Config, *cp), external), Checkpoint: *cp,
 			Now: now, Deadline: next.ExecutionDeadline, Capabilities: s.effectiveCapabilities(stored.Config), Jitter: s.opts.Jitter,
+			StepOptional: step.Optional,
 		})
 		plan.mode, plan.evaluation = "deterministic", time.Since(started)
 		if s.needsDiagnosis(stored.Config, rec) {
@@ -861,6 +901,84 @@ func (s *SupervisedExecutionService) decideFailure(plan *executionPlan, next *en
 	// because steps are blocked: a person decides.
 	s.pauseFor(plan, next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceDefault,
 		Category: CategoryUnknown, Explanation: "The run stopped without a new failure to recover from; a person must decide."}, now)
+}
+
+// successRules are the policy's rules evaluated after a step succeeds.
+func successRules(config entity.SupervisionConfig) []entity.SupervisionRule {
+	var rules []entity.SupervisionRule
+	for _, rule := range config.Rules {
+		if rule.Trigger() == entity.TriggerSuccess {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
+}
+
+// pendingSuccess reports whether a step succeeded that the success rules
+// have not evaluated yet.
+func pendingSuccess(run entity.Run, cp entity.ExecutionCheckpoint) bool {
+	for i, a := range latestAttempts(run) {
+		if a >= 0 && run.Attempts[a].State == entity.Succeeded && cp.SuccessHandled[run.Definition.Steps[i].ID] < attemptCount(run, i) {
+			return true
+		}
+	}
+	return false
+}
+
+// decideSuccess evaluates the success rules, in order, for every step that
+// succeeded since the last observation: the conditional control flow of a
+// workflow that is going well. The first rule that matches decides for
+// the step: continue lets the workflow go on, stop ends it before any
+// later step starts, and pause asks a person. It reports whether the
+// execution stopped or paused.
+func (s *SupervisedExecutionService) decideSuccess(plan *executionPlan, next *entity.SupervisedExecution, run entity.Run, stored entity.StoredSupervisionConfig, external EvalContext, now time.Time) bool {
+	rules := successRules(stored.Config)
+	if len(rules) == 0 {
+		return false
+	}
+	latest := latestAttempts(run)
+	cp := &next.Checkpoint
+	for i, step := range run.Definition.Steps {
+		a := latest[i]
+		if a < 0 || run.Attempts[a].State != entity.Succeeded {
+			continue
+		}
+		count := attemptCount(run, i)
+		if cp.SuccessHandled[step.ID] >= count {
+			continue
+		}
+		cp.SuccessHandled = setCount(cp.SuccessHandled, step.ID, count)
+		values := withExternal(evalContext(run, i, run.Attempts[a], Failure{}, cp.StepRetries[step.ID], stored.Config, *cp), external)
+		for _, rule := range rules {
+			rec, matched := applyRule(rule, DecisionInput{Config: stored.Config, StepID: step.ID, Context: values, Checkpoint: *cp, Now: now})
+			if !matched {
+				continue
+			}
+			rec.Category = "rule_" + rec.Action
+			rec.Explanation = fmt.Sprintf("After step %s succeeded: %s", step.ID, rec.Explanation)
+			next.CurrentStepID = step.ID
+			if run.State == entity.Succeeded && rec.Action != entity.ActionContinue {
+				rec.Explanation += " The workflow had already finished, so nothing was left to " + rec.Action + "."
+				plan.change.Decisions = append(plan.change.Decisions,
+					s.newDecision(run.ID, step.ID, stored.ID, rec, "supervisor", entity.DecisionBlocked, now))
+				break
+			}
+			switch rec.Action {
+			case entity.ActionStop:
+				s.apply(plan, next, run, step.ID, stored, rec, now)
+				return true
+			case entity.ActionPause:
+				s.pauseFor(plan, next, run, stored, rec, now)
+				plan.pauseRun = run.State == entity.Running
+				return true
+			default: // continue: the workflow goes on as planned
+				plan.change.Decisions = append(plan.change.Decisions,
+					s.newDecision(run.ID, step.ID, stored.ID, rec, "supervisor", entity.DecisionSucceeded, now))
+			}
+			break
+		}
+	}
+	return false
 }
 
 func setCount(m map[string]int, key string, value int) map[string]int {
@@ -878,7 +996,7 @@ func evalContext(run entity.Run, stepIndex int, attempt entity.Attempt, failure 
 		"step.id":        step.ID,
 		"step.status":    string(attempt.State),
 		"step.output":    truncateRunes(attempt.Output, 4096),
-		"step.required":  true, // workflows have no optional steps
+		"step.required":  !step.Optional,
 		"error.category": failure.Category,
 		"error.message":  failure.Message,
 		"retry.count":    float64(retries),
@@ -942,7 +1060,13 @@ func (s *SupervisedExecutionService) apply(plan *executionPlan, next *entity.Sup
 		if op, ok := operationFor(run, stepID, rec.Category, now); ok {
 			plan.change.Operations = append(plan.change.Operations, op)
 		}
-	case entity.ActionWait, entity.ActionContinue:
+	case entity.ActionContinue, entity.ActionWait:
+		if rec.Action == entity.ActionContinue && rec.LoopID == "" && cp.ActiveLoop == "" {
+			// Outside a loop, continue completes the step without running
+			// it: a verified outcome, or an optional step's failure.
+			s.completeFor(plan, next, run, stepID, stored, rec, now)
+			return
+		}
 		if rec.LoopID != "" {
 			if cp.LoopStarted == nil {
 				cp.LoopStarted = make(map[string]time.Time)
@@ -988,6 +1112,7 @@ func (s *SupervisedExecutionService) retryFor(plan *executionPlan, next *entity.
 	next.RetryCount = cp.StepRetries[stepID]
 	moveTo(next, entity.ExecutionRetrying)
 	next.Intervention = nil
+	cp.SkippableStep = ""
 	next.NextActionAt = now.Add(wait)
 	next.CurrentStepID = stepID
 	decision := s.newDecision(runID, stepID, stored.ID, rec, "supervisor", entity.DecisionPending, now)
@@ -1009,6 +1134,44 @@ func (s *SupervisedExecutionService) retryFor(plan *executionPlan, next *entity.
 	plan.retries = append(plan.retries, kind)
 }
 
+// completeFor schedules completing stepID without running it: the
+// engine records rec.Output (a verified outcome) or a skip note (an
+// optional step) as its result, then runs the steps that need it. It uses
+// the same durable dispatch as a retry, without the retry budget.
+func (s *SupervisedExecutionService) completeFor(plan *executionPlan, next *entity.SupervisedExecution, run entity.Run, stepID string, stored entity.StoredSupervisionConfig, rec Recommendation, now time.Time) {
+	output := rec.Output
+	if !rec.Verified {
+		if !stepOptional(run, stepID) {
+			// The guard and the command checks prevent this; never skip a
+			// required step.
+			s.pauseFor(plan, next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
+				Category: rec.Category, Explanation: "Continuing would skip a required step, which would leave its dependents without their prerequisite."}, now)
+			return
+		}
+		category := CategoryUnknown
+		if failure := next.Checkpoint.LastFailure; failure != nil && failure.StepID == stepID {
+			category = failure.Category
+		}
+		output = fmt.Sprintf("Skipped by supervise mode: the optional step %s failed (%s) and does not block the workflow, so it was not run again.", stepID, category)
+	}
+	s.retryFor(plan, next, run.ID, stepID, stored, rec, 0, false, now)
+	plan.retries = plan.retries[:len(plan.retries)-1] // not a retry
+	if next.Checkpoint.PendingCompletions == nil {
+		next.Checkpoint.PendingCompletions = make(map[string]string)
+	}
+	next.Checkpoint.PendingCompletions[stepID] = output
+}
+
+// stepOptional reports whether the run's step is optional.
+func stepOptional(run entity.Run, stepID string) bool {
+	for _, step := range run.Definition.Steps {
+		if step.ID == stepID {
+			return step.Optional
+		}
+	}
+	return false
+}
+
 // pauseFor asks a person to intervene.
 func (s *SupervisedExecutionService) pauseFor(plan *executionPlan, next *entity.SupervisedExecution, run entity.Run, stored entity.StoredSupervisionConfig, rec Recommendation, now time.Time) {
 	id, _ := newUUID()
@@ -1019,8 +1182,14 @@ func (s *SupervisedExecutionService) pauseFor(plan *executionPlan, next *entity.
 	}
 	intervention := &entity.Intervention{ID: id, Reason: reason, Message: rec.Explanation,
 		AvailableResolutions: resolutionsFor(reason), DeadlineAt: deadline, CreatedAt: now}
+	next.Checkpoint.SkippableStep = ""
 	if failure := next.Checkpoint.LastFailure; failure != nil && failure.StepID == next.CurrentStepID {
 		intervention.Details = map[string]string{"stepId": failure.StepID, "errorCategory": failure.Category, "error": failure.Message}
+		if stepOptional(run, failure.StepID) && !slices.Contains(next.Checkpoint.CompletedSteps, failure.StepID) {
+			// An optional step's failure does not block: a person may
+			// continue past it.
+			next.Checkpoint.SkippableStep = failure.StepID
+		}
 	}
 	moveTo(next, entity.ExecutionPaused)
 	next.Intervention = intervention
@@ -1168,6 +1337,12 @@ func cloneExecution(e entity.SupervisedExecution) entity.SupervisedExecution {
 	cp.PendingCorrections = maps.Clone(e.Checkpoint.PendingCorrections)
 	cp.VerifyingCorrections = maps.Clone(e.Checkpoint.VerifyingCorrections)
 	cp.VerifyingTargets = maps.Clone(e.Checkpoint.VerifyingTargets)
+	cp.PendingCompletions = maps.Clone(e.Checkpoint.PendingCompletions)
+	cp.SuccessHandled = maps.Clone(e.Checkpoint.SuccessHandled)
+	if e.Checkpoint.Dispatch != nil {
+		intent := *e.Checkpoint.Dispatch
+		cp.Dispatch = &intent
+	}
 	cp.CompletedSteps = slices.Clone(e.Checkpoint.CompletedSteps)
 	cp.ActiveSteps = slices.Clone(e.Checkpoint.ActiveSteps)
 	if e.Checkpoint.LastFailure != nil {
@@ -1238,10 +1413,12 @@ func (s *SupervisedExecutionService) runJob(ctx context.Context, job entity.Supe
 	}
 	var external EvalContext
 	if job.Kind == entity.JobCheck {
-		// Read pull request and check state before taking the lock.
+		// Read pull request and check state before taking the lock; a
+		// wait for checks always rereads them.
 		if run, err := s.runs.Get(job.RunID); err == nil {
 			if stored, err := s.config(ctx, job.RunID); err == nil {
-				external = s.externalContext(ctx, run, stored.Config)
+				current, _, _ := s.repo.GetExecution(ctx, job.RunID)
+				external = s.externalContext(ctx, run, stored.Config, executionNeedsVerification(current))
 			}
 		}
 	}
@@ -1269,18 +1446,19 @@ func (s *SupervisedExecutionService) runJob(ctx context.Context, job entity.Supe
 		return err
 	}
 	var plan *executionPlan
-	var dispatch func() error
+	dispatchStep, dispatch := "", false
 	switch job.Kind {
 	case entity.JobRetry:
 		if execution.Status != entity.ExecutionRetrying {
 			break
 		}
-		plan, dispatch = s.planDispatch(run, execution, job.StepID)
+		dispatchStep, dispatch = job.StepID, true
 	case entity.JobCheck:
 		if execution.Status != entity.ExecutionWaiting {
 			break
 		}
 		plan, dispatch = s.planCheck(run, execution, stored, job, external)
+		dispatchStep = job.StepID
 	case entity.JobInterventionDeadline:
 		if execution.Status != entity.ExecutionPaused || execution.Intervention == nil || execution.Intervention.ID != job.OperationKey {
 			break
@@ -1309,6 +1487,12 @@ func (s *SupervisedExecutionService) runJob(ctx context.Context, job entity.Supe
 			plan.pauseRun = run.State == entity.Running
 		}
 	}
+	if dispatch {
+		// Dispatch and record its outcome under the run's lock, so no
+		// observation or command decides on the run in between.
+		defer unlock()
+		return s.dispatchJob(ctx, job, run, execution, dispatchStep)
+	}
 	if plan == nil {
 		unlock()
 		return s.repo.FinishJob(ctx, job.ID, s.opts.Owner, entity.JobCanceled)
@@ -1331,27 +1515,62 @@ func (s *SupervisedExecutionService) runJob(ctx context.Context, job entity.Supe
 		}
 	}
 	s.afterCommit(run, execution, updated, plan)
-	defer unlock()
-	if dispatch != nil {
-		// Dispatch and record its outcome under the run's lock, so no
-		// observation decides on the run in between.
-		return dispatch()
-	}
+	unlock()
 	return nil
 }
 
-// planDispatch stores the execution as running before the engine is asked
-// to run the step, so a stop that wins the race leaves nothing to dispatch.
-func (s *SupervisedExecutionService) planDispatch(run entity.Run, execution entity.SupervisedExecution, stepID string) (*executionPlan, func() error) {
-	next := cloneExecution(execution)
-	next.Status, next.NextActionAt = entity.ExecutionRunning, time.Time{}
-	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision, Execution: next}}
-	return plan, func() error { return s.dispatch(run.ID, stepID) }
+// dispatchJob carries out a job's engine dispatch crash-safely; the caller
+// holds the run's lock. The intent (with the run's attempt count) is
+// stored before the engine is called and the job stays claimed until the
+// outcome is stored, so a restart at any point either finds that the
+// dispatch never happened (no new attempt: it dispatches) or that it did
+// (a new attempt: it only records it), and never loses the retry.
+func (s *SupervisedExecutionService) dispatchJob(ctx context.Context, job entity.SupervisionJob, run entity.Run, execution entity.SupervisedExecution, stepID string) error {
+	if intent := execution.Checkpoint.Dispatch; intent != nil && intent.StepID == stepID {
+		if dispatched(run, *intent) {
+			s.log.Info("supervised dispatch reconciled after an interruption", "run", run.ID, "step", stepID)
+			return s.recordDispatch(ctx, job, stepID, nil)
+		}
+		// Stored but never carried out: dispatch it now.
+	} else {
+		next := cloneExecution(execution)
+		next.Checkpoint.Dispatch = &entity.DispatchIntent{JobID: job.ID, StepID: stepID, Attempts: dispatchAttempts(run, stepID),
+			RunState: run.State, At: s.now()}
+		if _, err := s.repo.Apply(ctx, ports.ExecutionChange{ExpectedRevision: execution.Revision, Execution: next}); err != nil {
+			if errors.Is(err, entity.ErrStaleRevision) {
+				return nil // changed first (a stop wins); reconsidered after the lease
+			}
+			return err
+		}
+	}
+	return s.recordDispatch(ctx, job, stepID, s.callEngine(run.ID, stepID))
 }
 
-// dispatch asks the engine to run the step ("" resumes the whole run from
-// its checkpoint) and records the outcome.
-func (s *SupervisedExecutionService) dispatch(runID, stepID string) error {
+// dispatchAttempts counts the attempts a dispatch of stepID adds to: the
+// step's, or the whole run's for "".
+func dispatchAttempts(run entity.Run, stepID string) int {
+	if stepID == "" {
+		return len(run.Attempts)
+	}
+	for i, step := range run.Definition.Steps {
+		if step.ID == stepID {
+			return attemptCount(run, i)
+		}
+	}
+	return 0
+}
+
+// dispatched reports whether the engine carried out intent: the run is
+// running again or has attempts it did not have before. A run whose call
+// was accepted but had not started a step yet when the process stopped
+// shows neither, and dispatching it again is harmless.
+func dispatched(run entity.Run, intent entity.DispatchIntent) bool {
+	return run.State == entity.Running || dispatchAttempts(run, intent.StepID) > intent.Attempts
+}
+
+// callEngine asks the engine to run the step ("" resumes the whole run
+// from its checkpoint), complete it without running it, or correct it.
+func (s *SupervisedExecutionService) callEngine(runID, stepID string) error {
 	run, err := s.runs.Get(runID)
 	if err != nil {
 		return err
@@ -1362,7 +1581,13 @@ func (s *SupervisedExecutionService) dispatch(runID, stepID string) error {
 	case stepID == "":
 		err = s.runs.Retry(runID)
 	default:
-		if correction, ok := s.pendingCorrection(runID, stepID); ok {
+		execution, _, gerr := s.repo.GetExecution(s.ctx, runID)
+		if gerr != nil {
+			return gerr
+		}
+		if output, ok := execution.Checkpoint.PendingCompletions[stepID]; ok {
+			err = s.runs.CompleteStep(runID, stepID, output)
+		} else if correction, ok := execution.Checkpoint.PendingCorrections[stepID]; ok {
 			// The constrained executor: the authorized instruction goes
 			// to the authorized agent step, nothing else.
 			err = s.runs.CorrectStep(runID, correction.TargetStepID, correction.Instruction)
@@ -1375,17 +1600,17 @@ func (s *SupervisedExecutionService) dispatch(runID, stepID string) error {
 			err = nil // already running again, for example resumed elsewhere
 		}
 	}
-	return s.recordDispatch(runID, stepID, err)
+	return err
 }
 
-// recordDispatch stores a dispatch's outcome; the caller holds the run's
-// lock.
-func (s *SupervisedExecutionService) recordDispatch(runID, stepID string, dispatchErr error) error {
-	ctx := s.ctx
-	execution, found, err := s.repo.GetExecution(ctx, runID)
+// recordDispatch stores a dispatch's outcome and finishes its job; the
+// caller holds the run's lock.
+func (s *SupervisedExecutionService) recordDispatch(ctx context.Context, job entity.SupervisionJob, stepID string, dispatchErr error) error {
+	execution, found, err := s.repo.GetExecution(ctx, job.RunID)
 	if err != nil || !found {
 		return err
 	}
+	runID := job.RunID
 	stored, err := s.config(ctx, runID)
 	if err != nil {
 		return err
@@ -1396,39 +1621,46 @@ func (s *SupervisedExecutionService) recordDispatch(runID, stepID string, dispat
 	}
 	now := s.now()
 	next := cloneExecution(execution)
+	next.Checkpoint.Dispatch = nil
 	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
 	decisionID := next.Checkpoint.PendingDecisions[stepID]
 	if decisionID != "" {
 		delete(next.Checkpoint.PendingDecisions, stepID)
 	}
+	busy := errors.Is(dispatchErr, entity.ErrBusy)
 	correction, corrective := next.Checkpoint.PendingCorrections[stepID]
-	if corrective && !errors.Is(dispatchErr, entity.ErrBusy) {
+	if corrective && !busy {
 		delete(next.Checkpoint.PendingCorrections, stepID)
 	}
+	if _, completing := next.Checkpoint.PendingCompletions[stepID]; completing && !busy {
+		delete(next.Checkpoint.PendingCompletions, stepID)
+	}
 	switch {
-	case dispatchErr == nil && corrective && decisionID != "":
-		// The correction ran; it is verified when the step succeeds.
-		if next.Checkpoint.VerifyingCorrections == nil {
-			next.Checkpoint.VerifyingCorrections = make(map[string]string)
-			next.Checkpoint.VerifyingTargets = make(map[string]string)
-		}
-		next.Checkpoint.VerifyingCorrections[stepID] = decisionID
-		next.Checkpoint.VerifyingTargets[stepID] = correction.TargetStepID
 	case dispatchErr == nil:
-		if decisionID != "" {
+		moveTo(&next, entity.ExecutionRunning)
+		next.NextActionAt = time.Time{}
+		if corrective && decisionID != "" {
+			// The correction ran; it is verified when the step succeeds.
+			if next.Checkpoint.VerifyingCorrections == nil {
+				next.Checkpoint.VerifyingCorrections = make(map[string]string)
+				next.Checkpoint.VerifyingTargets = make(map[string]string)
+			}
+			next.Checkpoint.VerifyingCorrections[stepID] = decisionID
+			next.Checkpoint.VerifyingTargets[stepID] = correction.TargetStepID
+		} else if decisionID != "" {
 			plan.change.ResolveDecisions = map[string]string{decisionID: entity.DecisionSucceeded}
 		}
-	case errors.Is(dispatchErr, entity.ErrBusy):
-		// The engine runs one run at a time: wait for capacity without
-		// using the retry budget, keeping the pending decision.
+	case busy:
+		// The engine has no capacity for this run now: wait without using
+		// the retry budget, keeping the pending decision.
 		if decisionID != "" {
 			next.Checkpoint.PendingDecisions[stepID] = decisionID
 		}
 		moveTo(&next, entity.ExecutionRetrying)
 		next.NextActionAt = now.Add(s.opts.BusyDelay)
 		plan.change.CancelPendingJobs = true
-		job := s.newJob(runID, stepID, entity.JobRetry, next.Checkpoint.StepRetries[stepID]+next.Checkpoint.ManualRetries[stepID], next.NextActionAt)
-		plan.change.Jobs = append(plan.change.Jobs, job)
+		retry := s.newJob(runID, stepID, entity.JobRetry, next.Checkpoint.StepRetries[stepID]+next.Checkpoint.ManualRetries[stepID], next.NextActionAt)
+		plan.change.Jobs = append(plan.change.Jobs, retry)
 		s.log.Info("supervised retry waits for engine capacity", "run", runID, "step", stepID, "code", entity.ErrorCodeEngineBusy)
 	default:
 		if decisionID != "" {
@@ -1440,7 +1672,12 @@ func (s *SupervisedExecutionService) recordDispatch(runID, stepID string, dispat
 	plan.change.Execution = next
 	updated, err := s.repo.Apply(ctx, plan.change)
 	if err != nil {
-		return err
+		return err // the job stays claimed and is reconciled after its lease
+	}
+	if !plan.change.CancelPendingJobs {
+		if err := s.repo.FinishJob(ctx, job.ID, s.opts.Owner, entity.JobCompleted); err != nil {
+			s.log.Warn("could not finish supervision job", "job", job.ID, "error", err)
+		}
 	}
 	s.afterCommit(run, execution, updated, plan)
 	if dispatchErr == nil {
@@ -1451,15 +1688,21 @@ func (s *SupervisedExecutionService) recordDispatch(runID, stepID string, dispat
 	return nil
 }
 
-// planCheck handles a recheck: inside a loop the rules are evaluated
-// again; otherwise the step runs again to reread external state, which
-// does not use the retry budget.
-func (s *SupervisedExecutionService) planCheck(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, job entity.SupervisionJob, external EvalContext) (*executionPlan, func() error) {
+// planCheck handles a recheck. Inside a loop the rules are evaluated
+// again. Waiting for checks (ci_pending) rereads them, independently of
+// any rule: still pending waits again (within the loop budget), passed
+// runs the step that waited for them, failed decides about a CI failure,
+// and unreadable pauses. Other waits run the step again, which does not
+// use the retry budget. dispatch asks the caller to run job.StepID.
+func (s *SupervisedExecutionService) planCheck(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, job entity.SupervisionJob, external EvalContext) (*executionPlan, bool) {
 	now := s.now()
 	next := cloneExecution(execution)
 	cp := &next.Checkpoint
+	if cp.ActiveLoop == "" && cp.LastFailure != nil && cp.LastFailure.Category == CategoryCIPending {
+		return s.planCIRecheck(run, execution, stored, external, now)
+	}
 	if cp.ActiveLoop == "" || cp.LastFailure == nil {
-		return s.planDispatch(run, execution, job.StepID)
+		return nil, true
 	}
 	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
 	failure := Failure{Category: cp.LastFailure.Category, Message: cp.LastFailure.Message,
@@ -1474,7 +1717,7 @@ func (s *SupervisedExecutionService) planCheck(run entity.Run, execution entity.
 		s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
 			Category: CategoryUnknown, Explanation: "The step the loop watched no longer exists."}, now)
 		plan.change.Execution = next
-		return plan, nil
+		return plan, false
 	}
 	latest := latestAttempts(run)
 	attempt := entity.Attempt{State: entity.Failed}
@@ -1486,13 +1729,71 @@ func (s *SupervisedExecutionService) planCheck(run entity.Run, execution entity.
 		Config: stored.Config, StepID: cp.LastFailure.StepID, Failure: failure, RetryCount: cp.StepRetries[cp.LastFailure.StepID],
 		Context:    withExternal(evalContext(run, stepIndex, attempt, failure, cp.StepRetries[cp.LastFailure.StepID], stored.Config, *cp), external),
 		Checkpoint: *cp, Now: now, Deadline: next.ExecutionDeadline, Capabilities: s.effectiveCapabilities(stored.Config), Jitter: s.opts.Jitter,
+		StepOptional: run.Definition.Steps[stepIndex].Optional,
 	})
 	if rec.LoopID == "" {
 		cp.ActiveLoop = ""
 	}
 	s.apply(plan, &next, run, cp.LastFailure.StepID, stored, rec, now)
 	plan.change.Execution = next
-	return plan, nil
+	return plan, false
+}
+
+// planCIRecheck rereads the checks a step waited for.
+func (s *SupervisedExecutionService) planCIRecheck(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, external EvalContext, now time.Time) (*executionPlan, bool) {
+	next := cloneExecution(execution)
+	cp := &next.Checkpoint
+	stepID := cp.LastFailure.StepID
+	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
+	finish := func() (*executionPlan, bool) {
+		plan.change.Execution = next
+		return plan, false
+	}
+	status, readable := external["ci.status"].(string)
+	switch {
+	case !readable:
+		s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
+			Category: CategoryCIPending, Explanation: "The checks could not be read from GitHub, so the supervisor paused instead of running the step again."}, now)
+		return finish()
+	case status == entity.CIPending:
+		next.Status = entity.ExecutionRunning
+		if cp.TotalIterations >= stored.Config.Limits.MaxLoopIterations {
+			s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
+				Category: "loop_limit", Explanation: fmt.Sprintf("The checks were still pending after %d rechecks, the execution's loop budget; a person must decide.", cp.TotalIterations)}, now)
+			return finish()
+		}
+		cp.TotalIterations++
+		s.apply(plan, &next, run, stepID, stored, Recommendation{Action: entity.ActionWait, Source: entity.DecisionSourceDefault,
+			Category: CategoryCIPending, Wait: defaultCIWait, Explanation: "GitHub reports the checks are still running; the supervisor checks again later."}, now)
+		return finish()
+	case status == entity.CIFailure:
+		next.Status = entity.ExecutionRunning
+		failure := Failure{Category: CategoryCIFailed, Message: "GitHub reports failed checks."}
+		if failed, ok := external["ci.failedChecks"].([]string); ok && len(failed) > 0 {
+			failure.Message = "GitHub reports failed checks: " + strings.Join(failed, ", ")
+		}
+		cp.LastFailure = &entity.FailureRecord{StepID: stepID, Category: failure.Category, Message: failure.Message}
+		index := slices.IndexFunc(run.Definition.Steps, func(step entity.Step) bool { return step.ID == stepID })
+		if index < 0 {
+			s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
+				Category: CategoryUnknown, Explanation: "The step that waited for the checks no longer exists."}, now)
+			return finish()
+		}
+		attempt := entity.Attempt{State: entity.Failed}
+		if a := latestAttempts(run)[index]; a >= 0 {
+			attempt = run.Attempts[a]
+		}
+		rec := Decide(DecisionInput{
+			Config: stored.Config, StepID: stepID, Failure: failure, RetryCount: cp.StepRetries[stepID],
+			Context:    withExternal(evalContext(run, index, attempt, failure, cp.StepRetries[stepID], stored.Config, *cp), external),
+			Checkpoint: *cp, Now: now, Deadline: next.ExecutionDeadline, Capabilities: s.effectiveCapabilities(stored.Config), Jitter: s.opts.Jitter,
+			StepOptional: run.Definition.Steps[index].Optional,
+		})
+		s.apply(plan, &next, run, stepID, stored, rec, now)
+		return finish()
+	}
+	// The checks passed (or there are none): run the step that waited.
+	return nil, true
 }
 
 // ---- Commands ----
@@ -1517,6 +1818,17 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	if err != nil {
 		return ports.SupervisionCommandResult{}, err
 	}
+	// Resuming after an intervention about checks, approvals, conflicts
+	// or a merge needs that state verified on GitHub; it is read before
+	// taking the lock, so a slow call never delays a stop.
+	var external EvalContext
+	if request.Command != entity.CommandStop {
+		if current, found, err := s.repo.GetExecution(ctx, runID); err == nil && found && executionNeedsVerification(current) {
+			if stored, err := s.config(ctx, runID); err == nil {
+				external = s.externalContext(ctx, run, stored.Config, true)
+			}
+		}
+	}
 	unlock := s.locks.lock(runID)
 	defer unlock()
 	fingerprint := commandFingerprint(request)
@@ -1537,7 +1849,7 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	if err != nil {
 		return ports.SupervisionCommandResult{}, err
 	}
-	plan, err := s.planCommand(run, execution, stored, principal, request)
+	plan, err := s.planCommand(run, execution, stored, principal, request, external)
 	if err != nil {
 		return ports.SupervisionCommandResult{}, err
 	}
@@ -1634,7 +1946,7 @@ func (s *SupervisedExecutionService) repeated(ctx context.Context, runID, reques
 
 // planCommand validates a command against the execution's state and the
 // run, and computes its change.
-func (s *SupervisedExecutionService) planCommand(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, principal string, request entity.ExecutionCommandRequest) (*executionPlan, error) {
+func (s *SupervisedExecutionService) planCommand(run entity.Run, execution entity.SupervisedExecution, stored entity.StoredSupervisionConfig, principal string, request entity.ExecutionCommandRequest, external EvalContext) (*executionPlan, error) {
 	now := s.now()
 	command := request.Command
 	if command == entity.CommandResolve {
@@ -1645,8 +1957,9 @@ func (s *SupervisedExecutionService) planCommand(run entity.Run, execution entit
 			return nil, fmt.Errorf("%w: resolution %q is not available for this intervention", entity.ErrActionForbidden, request.Resolution)
 		}
 	}
-	if command == entity.CommandContinue && execution.Checkpoint.ActiveLoop == "" && !execution.Status.Terminal() {
-		return nil, fmt.Errorf("%w: every workflow step is required, so continuing past it would skip a prerequisite of later steps", entity.ErrActionForbidden)
+	if command == entity.CommandContinue && execution.Checkpoint.ActiveLoop == "" && !execution.Status.Terminal() &&
+		!(execution.Status == entity.ExecutionPaused && execution.Checkpoint.SkippableStep != "") {
+		return nil, fmt.Errorf("%w: the step is required, so continuing past it would skip a prerequisite of later steps", entity.ErrActionForbidden)
 	}
 	if !slices.Contains(execution.AllowedCommands(), command) {
 		return nil, fmt.Errorf("%w: %s is not available while the execution is %s", entity.ErrInvalidTransition, command, execution.Status)
@@ -1669,6 +1982,17 @@ func (s *SupervisedExecutionService) planCommand(run entity.Run, execution entit
 			return nil, fmt.Errorf("%w: resolution %q is not supported", entity.ErrActionForbidden, request.Resolution)
 		}
 	}
+	if (command == entity.CommandRetry || command == entity.CommandResume) && execution.Intervention != nil {
+		reason := execution.Intervention.Reason
+		// A retry after failed checks runs the step again to fix them;
+		// everything else resumes only once GitHub confirms the blocking
+		// condition is gone. Approvals and protections are never bypassed.
+		if !(command == entity.CommandRetry && reason == CategoryCIFailed) {
+			if why := blockingCondition(reason, external); why != "" {
+				return nil, fmt.Errorf("%w: the workflow cannot resume yet: %s", entity.ErrActionForbidden, why)
+			}
+		}
+	}
 	next := cloneExecution(execution)
 	plan := &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
 	human := func(action, text string) Recommendation {
@@ -1684,6 +2008,16 @@ func (s *SupervisedExecutionService) planCommand(run entity.Run, execution entit
 		d := s.newDecision(run.ID, next.CurrentStepID, stored.ID, human(entity.ActionStop, explanation("Stopped by a person.")), principal, entity.DecisionSucceeded, now)
 		plan.change.Decisions = append(plan.change.Decisions, d)
 	case entity.CommandContinue:
+		if execution.Status == entity.ExecutionPaused {
+			// Continue past the optional step's failure: the step is
+			// completed with a skip note and the steps after it run.
+			step := execution.Checkpoint.SkippableStep
+			if step == "" || !stepOptional(run, step) {
+				return nil, fmt.Errorf("%w: the step is required, so continuing past it would skip a prerequisite of later steps", entity.ErrActionForbidden)
+			}
+			s.completeFor(plan, &next, run, step, stored, human(entity.ActionContinue, explanation("Continued past the optional step's failure by a person.")), now)
+			break
+		}
 		// Skip the rest of the loop iteration and evaluate the loop again.
 		next.Status = entity.ExecutionWaiting
 		next.NextActionAt = now
@@ -1781,6 +2115,21 @@ func (s *SupervisedExecutionService) GuardRunControl(ctx context.Context, princi
 			// The supervisor gave up: route through a manual retry so the
 			// execution follows the run again.
 			request.Command = entity.CommandRetry
+		case entity.ExecutionPaused:
+			if !executionNeedsVerification(execution) {
+				return false, nil
+			}
+			// Paused for checks, an approval, a conflict or a merge: the run
+			// controls go through the same verification as the supervision
+			// commands, so they cannot skip it.
+			switch action {
+			case "retry":
+				request.Command = entity.CommandRetry
+			case "revise":
+				return false, fmt.Errorf("%w: resolve the supervision intervention first", entity.ErrInvalidTransition)
+			default:
+				request.Command = entity.CommandResume
+			}
 		default:
 			return false, nil
 		}
@@ -1788,7 +2137,7 @@ func (s *SupervisedExecutionService) GuardRunControl(ctx context.Context, princi
 		return false, nil
 	}
 	_, err = s.Command(ctx, principal, runID, request)
-	if errors.Is(err, entity.ErrInvalid) && request.Command == entity.CommandRetry {
+	if errors.Is(err, entity.ErrInvalid) && request.Command == entity.CommandRetry && execution.Status == entity.ExecutionFailed {
 		return false, nil
 	}
 	return err == nil, err

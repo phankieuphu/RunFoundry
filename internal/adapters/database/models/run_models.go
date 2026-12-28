@@ -79,6 +79,7 @@ type Step struct {
 	Profile       string `json:",omitempty"`
 	GitHubAccount string `json:",omitempty"`
 	OnWarning     string `json:",omitempty"`
+	Optional      bool   `json:",omitempty"`
 	// The GitHub fields are omitted for agent steps. They must stay in the
 	// order of entity.Step, which the repository converts directly.
 	Action string   `json:",omitempty"`

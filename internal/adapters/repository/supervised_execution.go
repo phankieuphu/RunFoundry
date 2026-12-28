@@ -80,6 +80,44 @@ func (r *SupervisedExecutionRepository) SaveChatConfig(ctx context.Context, chat
 	return stored, tx.Commit()
 }
 
+// CreateChatWithConfig implements ports.SupervisedExecutionRepository:
+// the chat and the first revision of its policy are inserted in one
+// transaction, so neither exists without the other.
+func (r *SupervisedExecutionRepository) CreateChatWithConfig(ctx context.Context, chat entity.Chat, config entity.SupervisionConfig, createdBy string) (entity.StoredSupervisionConfig, error) {
+	chatJSON, err := chatData(chat)
+	if err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	data, err := json.Marshal(config)
+	if err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	id, err := newID()
+	if err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chats (id, provider, title, created, updated, data) VALUES ($1, $2, $3, $4, $5, $6)`,
+		chat.ID, chat.Provider, chat.Title, chat.Created, chat.Updated, chatJSON); err != nil {
+		if isUniqueViolation(err) {
+			return entity.StoredSupervisionConfig{}, fmt.Errorf("%w: chat %s already exists", entity.ErrInvalid, chat.ID)
+		}
+		return entity.StoredSupervisionConfig{}, err
+	}
+	stored, err := scanConfig(tx.QueryRowContext(ctx, `
+        INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
+        VALUES ($1::uuid, $2, 1, $3, $4, $5, $6)
+        RETURNING `+configColumns, id, chat.ID, config.SchemaVersion, config.Enabled, data, createdBy))
+	if err != nil {
+		return entity.StoredSupervisionConfig{}, err
+	}
+	return stored, tx.Commit()
+}
+
 // ChatConfig implements ports.SupervisedExecutionRepository.
 func (r *SupervisedExecutionRepository) ChatConfig(ctx context.Context, chatID string, revision int64) (entity.StoredSupervisionConfig, bool, error) {
 	query := `SELECT ` + configColumns + ` FROM supervision_configs WHERE chat_id = $1 AND ($2 = 0 OR revision = $2)

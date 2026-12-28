@@ -814,6 +814,50 @@ func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 	return s.launch(run, nil, only, nil, sentSignals(run, index))
 }
 
+// CompleteStep implements ports.RunService.
+func (s *RunService) CompleteStep(id, step, output string) error {
+	if strings.TrimSpace(output) == "" || len(output) > entity.MaxPromptBytes {
+		return fmt.Errorf("%w: a completed step needs a non-empty output", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if !resumable(run.State) {
+		return entity.ErrState
+	}
+	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
+	if index < 0 {
+		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
+	}
+	outputs := run.Outputs()
+	if _, done := outputs[step]; done {
+		return fmt.Errorf("%w: step %q already succeeded", entity.ErrState, step)
+	}
+	for _, need := range run.Definition.Prerequisites(index) {
+		if _, done := outputs[need]; !done {
+			return fmt.Errorf("%w: step %q needs %q, which has not succeeded", entity.ErrState, step, need)
+		}
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	run.Attempts = append(run.Attempts, entity.Attempt{Step: index, State: entity.Succeeded, Output: output,
+		StartedAt: now, FinishedAt: now, Logs: []entity.LogEntry{{Time: now, Level: "info",
+			Message: "Completed by supervise mode without running the step."}}})
+	// Only the steps that need it run; the step itself stays done.
+	only := downstream(run.Definition, index)
+	delete(only, index)
+	if err := uncertainError(signalUncertain(run, only, -1)); err != nil {
+		return err
+	}
+	s.runLog(run).Info("step completed without running", "step", step)
+	return s.launch(run, nil, only, nil, sentSignals(run, -1))
+}
+
 // CorrectStep implements ports.RunService: it runs an agent step of a
 // stopped run again with a correction instruction, the same way the AI
 // supervisor's retry does, then every step that needs it.

@@ -23,6 +23,9 @@ func TestSupervisionMigrationsUpgradeAndConstrain(t *testing.T) {
 		VALUES ('r1', gen_random_uuid(), 'local', 'active')`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`INSERT INTO chats (id, provider, title, created, updated, data) VALUES ('c', 'claude', 't', NOW(), NOW(), '{}')`); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := runMigrations(ctx, db); err != nil {
 			t.Fatal(err)
@@ -57,6 +60,8 @@ func TestSupervisionMigrationsUpgradeAndConstrain(t *testing.T) {
 		VALUES (gen_random_uuid(), 1, 1, true, '{}', 'local')`)
 	reject("zero revision", `INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
 		VALUES (gen_random_uuid(), 'c', 0, 1, true, '{}', 'local')`)
+	reject("policy of a chat that does not exist", `INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
+		VALUES (gen_random_uuid(), 'no-such-chat', 1, 1, true, '{}', 'local')`)
 	accept(`INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
 		VALUES ('00000000-0000-4000-8000-000000000001', 'c', 1, 1, true, '{}', 'local')`)
 	reject("duplicate chat revision", `INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
@@ -109,12 +114,27 @@ func TestSupervisionMigrationsRollBackWithoutDataLoss(t *testing.T) {
 	if err := runMigrations(ctx, db); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`INSERT INTO chats (id, provider, title, created, updated, data) VALUES ('c', 'claude', 't', NOW(), NOW(), '{}')`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
 		VALUES (gen_random_uuid(), 'c', 1, 1, true, '{"enabled":true}', 'local')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := RollbackMigration(ctx, db, 4); err == nil {
-		t.Fatal("rolled back version 4 while 5 to 7 are applied")
+		t.Fatal("rolled back version 4 while 5 to 8 are applied")
+	}
+	// Rolling back version 8 drops the key older binaries cannot satisfy
+	// (they store the policy before its chat).
+	if err := RollbackMigration(ctx, db, 8); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO supervision_configs (id, chat_id, revision, schema_version, enabled, config, created_by)
+		VALUES (gen_random_uuid(), 'written-before-its-chat', 1, 1, true, '{}', 'local')`); err != nil {
+		t.Fatalf("version 7 schema refused a policy written before its chat: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM supervision_configs WHERE chat_id = 'written-before-its-chat'`); err != nil {
+		t.Fatal(err)
 	}
 	for _, version := range []int{7, 6, 5, 4} {
 		if err := RollbackMigration(ctx, db, version); err != nil {
@@ -134,7 +154,7 @@ func TestSupervisionMigrationsRollBackWithoutDataLoss(t *testing.T) {
 		t.Fatalf("configs after re-apply = %d", n)
 	}
 	// Purging needs each migration rolled back and its name.
-	for _, version := range []int{7, 6, 5, 4} {
+	for _, version := range []int{8, 7, 6, 5, 4} {
 		if err := RollbackMigration(ctx, db, version); err != nil {
 			t.Fatal(err)
 		}
@@ -158,8 +178,8 @@ func TestDiagnosisJobMigration(t *testing.T) {
 	all := migrations
 	migrations = all[:6]
 	err := runMigrations(ctx, db)
-	migrations = all
 	if err != nil {
+		migrations = all
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO runs (id, created, data) VALUES ('r1', NOW(), '{}')`); err != nil {
@@ -169,7 +189,10 @@ func TestDiagnosisJobMigration(t *testing.T) {
 	if _, err := db.Exec(insert); err == nil {
 		t.Fatal("version 6 accepted a diagnose job")
 	}
-	if err := runMigrations(ctx, db); err != nil {
+	migrations = all[:7]
+	err = runMigrations(ctx, db)
+	migrations = all
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(insert); err != nil {

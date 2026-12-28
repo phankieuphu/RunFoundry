@@ -126,6 +126,8 @@ export interface Step {
    * fails the step; "pass" lets it succeed. Empty uses the workflow's.
    */
   onWarning?: OnWarning
+  /** Set when supervise mode may continue past the step's failure. */
+  optional?: boolean
   /**
    * IDs of the steps this one waits for. A step without explicit needs waits
    * for the step before it, and the server spells that out here.

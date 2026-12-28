@@ -17,11 +17,13 @@ import (
 // ---- Pull request and CI state (pr.*, ci.*) ----
 
 // externalContext reads the run's pull request and its checks when the
-// policy's rules use them. Without an adapter, a pull request or a
-// successful read, it returns nil: the fields stay unavailable and rules
-// that read them pause instead of guessing.
-func (s *SupervisedExecutionService) externalContext(ctx context.Context, run entity.Run, config entity.SupervisionConfig) EvalContext {
-	if s.opts.PullRequests == nil || !policyReadsExternal(config) {
+// policy's rules use them, or always with force: recovering from a failure
+// about checks, approvals, conflicts or a merge requires verifying that
+// state whatever the rules say. Without an adapter, a pull request or a
+// successful read, it returns nil: the fields stay unavailable, and rules
+// and recoveries that need them pause instead of guessing.
+func (s *SupervisedExecutionService) externalContext(ctx context.Context, run entity.Run, config entity.SupervisionConfig, force bool) EvalContext {
+	if s.opts.PullRequests == nil || !(force || policyReadsExternal(config)) {
 		return nil
 	}
 	repo, number, ok := pullRequestOf(run)
@@ -51,6 +53,69 @@ func (s *SupervisedExecutionService) externalContext(ctx context.Context, run en
 		"ci.status":         state.CIStatus,
 		"ci.failedChecks":   failed,
 	}
+}
+
+// verifiedCategories are failures whose recovery depends on the pull
+// request's state on GitHub, which is read before deciding, rechecking or
+// resuming.
+var verifiedCategories = []string{CategoryCIPending, CategoryCIFailed, CategoryApprovalRequired, CategoryMergeConflict, CategoryAlreadyMerged}
+
+// failureNeedsVerification reports whether one of run's newest failed
+// attempts is about state only GitHub can confirm.
+func failureNeedsVerification(run entity.Run) bool {
+	for _, a := range latestAttempts(run) {
+		if a < 0 {
+			continue
+		}
+		attempt := run.Attempts[a]
+		if attempt.State == entity.Failed && slices.Contains(verifiedCategories, ClassifyFailure(attempt.Error).Category) {
+			return true
+		}
+	}
+	return false
+}
+
+// executionNeedsVerification reports whether the execution waits on, or
+// paused for, state only GitHub can confirm.
+func executionNeedsVerification(execution entity.SupervisedExecution) bool {
+	if execution.Intervention != nil && slices.Contains(verifiedCategories, execution.Intervention.Reason) {
+		return true
+	}
+	failure := execution.Checkpoint.LastFailure
+	return failure != nil && slices.Contains(verifiedCategories, failure.Category)
+}
+
+// blockingCondition explains why GitHub still blocks resuming after an
+// intervention for reason, or "" when it no longer does. Unreadable
+// state blocks: resuming must never rely on a condition nobody checked.
+func blockingCondition(reason string, external EvalContext) string {
+	if !slices.Contains(verifiedCategories, reason) {
+		return ""
+	}
+	if external == nil {
+		return "the pull request's state could not be read from GitHub to confirm the blocking condition is resolved"
+	}
+	switch reason {
+	case CategoryApprovalRequired:
+		if decision, _ := external["pr.reviewDecision"].(string); decision != "APPROVED" {
+			return "GitHub still reports the required approval missing (review decision " + cmp.Or(decision, "none") + ")"
+		}
+	case CategoryMergeConflict:
+		if mergeable, _ := external["pr.mergeable"].(bool); !mergeable {
+			if merged, _ := external["pr.merged"].(bool); !merged {
+				return "GitHub still reports the pull request is not mergeable (conflicts unresolved)"
+			}
+		}
+	case CategoryCIPending, CategoryCIFailed:
+		if status, _ := external["ci.status"].(string); status != entity.CISuccess && status != entity.CINone {
+			return "GitHub reports the checks as " + cmp.Or(status, "unknown")
+		}
+	case CategoryAlreadyMerged:
+		if merged, _ := external["pr.merged"].(bool); !merged {
+			return "GitHub does not report the pull request as merged"
+		}
+	}
+	return ""
 }
 
 // policyReadsExternal reports whether any rule reads pr.* or ci.*.
@@ -285,17 +350,6 @@ func recommendationFromDiagnosis(d entity.Diagnosis, err error, failure Failure)
 }
 
 // ---- Corrections ----
-
-// pendingCorrection returns the correction a step's scheduled retry
-// carries out; the caller holds the run's lock.
-func (s *SupervisedExecutionService) pendingCorrection(runID, stepID string) (entity.PendingCorrection, bool) {
-	execution, found, err := s.repo.GetExecution(s.ctx, runID)
-	if err != nil || !found {
-		return entity.PendingCorrection{}, false
-	}
-	correction, ok := execution.Checkpoint.PendingCorrections[stepID]
-	return correction, ok
-}
 
 // correctedTarget is the agent step a verifying correction changed.
 func correctedTarget(cp *entity.ExecutionCheckpoint, step string) string {

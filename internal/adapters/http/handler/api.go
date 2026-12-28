@@ -46,6 +46,8 @@ type stepJSON struct {
 	GitHubAccount string `json:"githubAccount,omitempty"`
 	// OnWarning is an agent step's own on_warning ("fail" or "pass").
 	OnWarning string `json:"onWarning,omitempty"`
+	// Optional marks a step supervise mode may continue past when it fails.
+	Optional bool `json:"optional,omitempty"`
 	// The GitHub fields describe a GitHub step (provider "github") and are
 	// omitted for agent steps. read_pull_request with number 0 asks for one
 	// at run start.
@@ -535,7 +537,7 @@ func toStepsJSON(definition entity.Definition) []stepJSON {
 		result[i] = stepJSON{
 			ID: step.ID, Provider: step.Provider, Timeout: step.Timeout, Needs: definition.Prerequisites(i),
 			Retries: step.Retries, Model: step.Model, Effort: step.Effort, Skills: step.Skills, Scripts: step.Scripts,
-			Check: step.Check, Profile: step.Profile, GitHubAccount: step.GitHubAccount, OnWarning: step.OnWarning,
+			Check: step.Check, Profile: step.Profile, GitHubAccount: step.GitHubAccount, OnWarning: step.OnWarning, Optional: step.Optional,
 			Action: step.Action, Repo: step.Repo, Number: step.Number, Title: step.Title, Body: step.Body,
 			Labels: step.Labels, Head: step.Head, Base: step.Base, Draft: step.Draft, Reason: step.Reason,
 			Project: step.Project, Issue: step.Issue, IssueType: step.IssueType,

@@ -2,6 +2,7 @@ package repository_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -15,6 +16,58 @@ import (
 )
 
 func uuid(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+
+// saveChat stores a chat, which a chat policy needs.
+func saveChat(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	now := time.Now().UTC()
+	if err := repository.NewChatRepository(db).Save(entity.Chat{ID: id, Provider: "claude", Title: "t", Created: now, Updated: now}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChatAndPolicyAreCreatedAtomically(t *testing.T) {
+	store := testStore(t)
+	repo := repository.NewSupervisedExecutionRepository(store.DB)
+	chats := repository.NewChatRepository(store.DB)
+	ctx := context.Background()
+	config := services.DefaultSupervisionConfig()
+	config.Enabled = true
+	now := time.Now().UTC()
+	chat := entity.Chat{ID: "chat-atomic", Provider: "claude", Title: "Add search", Created: now, Updated: now,
+		Messages: []entity.Message{{Role: entity.User, Content: "Add search", State: entity.Succeeded, Created: now}}}
+	stored, err := repo.CreateChatWithConfig(ctx, chat, config, "local")
+	if err != nil || stored.ChatID != chat.ID || stored.Revision != 1 {
+		t.Fatalf("create: %+v %v", stored, err)
+	}
+	if saved, err := chats.Get(chat.ID); err != nil || len(saved.Messages) != 1 {
+		t.Fatalf("chat: %+v %v", saved, err)
+	}
+	// The policy insert fails (created_by must not be blank): the chat is
+	// rolled back with it.
+	failing := chat
+	failing.ID = "chat-rolled-back"
+	if _, err := repo.CreateChatWithConfig(ctx, failing, config, " "); err == nil {
+		t.Fatal("blank creator accepted")
+	}
+	if _, err := chats.Get(failing.ID); !errors.Is(err, entity.ErrChatNotFound) {
+		t.Fatalf("chat left without its policy: %v", err)
+	}
+	if _, found, _ := repo.ChatConfig(ctx, failing.ID, 0); found {
+		t.Fatal("policy left without its chat")
+	}
+	// An existing chat is never overwritten, and gets no second policy.
+	if _, err := repo.CreateChatWithConfig(ctx, chat, config, "local"); !errors.Is(err, entity.ErrInvalid) {
+		t.Fatalf("duplicate chat: %v", err)
+	}
+	if latest, _, _ := repo.ChatConfig(ctx, chat.ID, 0); latest.Revision != 1 {
+		t.Fatalf("revision after a duplicate = %d", latest.Revision)
+	}
+	// The key keeps policies from existing without their chat.
+	if _, err := repo.SaveChatConfig(ctx, "no-such-chat", config, "local", 0); err == nil {
+		t.Fatal("policy stored for a chat that does not exist")
+	}
+}
 
 func startedExecution(t *testing.T, repo ports.SupervisedExecutionRepository, runID string, n int) entity.SupervisedExecution {
 	t.Helper()
@@ -37,6 +90,7 @@ func TestSupervisionConfigRevisions(t *testing.T) {
 	config := services.DefaultSupervisionConfig()
 	config.Enabled = true
 	config.Instructions = "Pause when an approval is missing."
+	saveChat(t, store.DB, "chat-1")
 	first, err := repo.SaveChatConfig(ctx, "chat-1", config, "local", 0)
 	if err != nil || first.Revision != 1 {
 		t.Fatalf("first: %+v %v", first, err)
@@ -361,6 +415,7 @@ func TestSupervisedExecutionServiceOnPostgres(t *testing.T) {
 	config := services.DefaultSupervisionConfig()
 	config.Enabled = true
 	config.RetryPolicy.InitialDelaySeconds, config.RetryPolicy.MaxDelaySeconds = 0, 0
+	saveChat(t, store.DB, "chat-1")
 	if _, err := executions.SaveChatConfig(ctx, entity.LocalPrincipal, "chat-1", config, 0); err != nil {
 		t.Fatal(err)
 	}

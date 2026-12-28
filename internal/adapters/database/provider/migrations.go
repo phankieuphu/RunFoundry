@@ -149,9 +149,8 @@ DROP TABLE IF EXISTS user_model_preferences;
 	{
 		// Chat policies (chat_id set, one row per revision) and the
 		// immutable snapshot each supervised run executes with (run_id set).
-		// chat_id has no foreign key: the policy is written before the chat
-		// it belongs to, so a failed chat save leaves an unreachable policy
-		// rather than a chat without its policy. Snapshots carry the chat
+		// chat_id gets its foreign key in version 8, once the chat and its
+		// first policy are written in one transaction. Snapshots carry the chat
 		// they came from without a key, so no chat change affects them.
 		version: 4,
 		name:    "supervision_policies",
@@ -332,6 +331,25 @@ ALTER TABLE supervision_jobs ADD CONSTRAINT valid_job_kind
     CHECK (kind IN ('retry', 'check', 'intervention_deadline', 'execution_deadline', 'diagnose'));
 `,
 		reversible: true,
+	},
+	{
+		// A chat and its first policy are now stored in one transaction, so
+		// chat policies get a foreign key: no new policy without its chat,
+		// and deleting a chat deletes its policy revisions. NOT VALID keeps
+		// the migration additive: rows an earlier policy-first write left
+		// behind are not checked or deleted. Run snapshots (run_id set,
+		// chat_id NULL) keep only source_chat_id, without a key, so no chat
+		// change ever affects a run's snapshot. Rollback drops the key,
+		// because older binaries store the policy before its chat.
+		version: 8,
+		name:    "supervision_chat_policy_foreign_key",
+		sql: `
+ALTER TABLE supervision_configs DROP CONSTRAINT IF EXISTS supervision_configs_chat_fk;
+ALTER TABLE supervision_configs ADD CONSTRAINT supervision_configs_chat_fk
+    FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE NOT VALID;
+`,
+		reversible: true,
+		down:       `ALTER TABLE supervision_configs DROP CONSTRAINT IF EXISTS supervision_configs_chat_fk;`,
 	},
 }
 

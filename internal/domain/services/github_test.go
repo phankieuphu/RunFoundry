@@ -32,6 +32,27 @@ type fakeGitHub struct {
 	lostReply int
 	// accounts records the gh account each call ran as ("" for the active one).
 	accounts []string
+	// lostPullReply makes this many CreatePullRequest calls open the pull
+	// request and then fail, like a timeout after GitHub received it.
+	lostPullReply int
+	// findPullErr makes FindOpenPullRequest fail; finds counts its calls.
+	findPullErr error
+	finds       int
+}
+
+func (f *fakeGitHub) FindOpenPullRequest(_ context.Context, repo, head, base string) (entity.Created, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finds++
+	if f.findPullErr != nil {
+		return entity.Created{}, false, f.findPullErr
+	}
+	for i, pull := range f.pulls {
+		if pull.Head == head && (base == "" || pull.Base == base) {
+			return entity.Created{Number: 9 + i, URL: fmt.Sprintf("https://github.com/%s/pull/%d", repo, 9+i)}, true, nil
+		}
+	}
+	return entity.Created{}, false, nil
 }
 
 func (f *fakeGitHub) Accounts(context.Context) ([]entity.GitHubAccount, error) {
@@ -74,7 +95,12 @@ func (f *fakeGitHub) CreatePullRequest(_ context.Context, repo string, pr entity
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pulls = append(f.pulls, pr)
-	return entity.Created{Number: 9, URL: "https://github.com/" + repo + "/pull/9"}, nil
+	if f.lostPullReply > 0 {
+		f.lostPullReply--
+		return entity.Created{}, errors.New("gh: Post https://api.github.com/graphql: net/http: request canceled (Client.Timeout exceeded)")
+	}
+	number := 8 + len(f.pulls)
+	return entity.Created{Number: number, URL: fmt.Sprintf("https://github.com/%s/pull/%d", repo, number)}, nil
 }
 
 func (f *fakeGitHub) CloseIssue(_ context.Context, repo string, issue entity.Created, reason string) (entity.Created, error) {

@@ -53,6 +53,12 @@ func (m *memoryExecutions) SaveChatConfig(_ context.Context, chatID string, conf
 	return stored, nil
 }
 
+// CreateChatWithConfig stores only the policy: the chat lives in the
+// chat service's own store in these tests.
+func (m *memoryExecutions) CreateChatWithConfig(ctx context.Context, chat entity.Chat, config entity.SupervisionConfig, createdBy string) (entity.StoredSupervisionConfig, error) {
+	return m.SaveChatConfig(ctx, chat.ID, config, createdBy, 0)
+}
+
 func (m *memoryExecutions) ChatConfig(_ context.Context, chatID string, revision int64) (entity.StoredSupervisionConfig, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

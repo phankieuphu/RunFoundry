@@ -24,6 +24,9 @@ type DecisionInput struct {
 	// Capabilities are the effective (granted) capabilities.
 	Capabilities []string
 	Jitter       func() float64
+	// StepOptional is set when the failed step is optional: continuing
+	// past its failure does not leave a required prerequisite unmet.
+	StepOptional bool
 }
 
 // Recommendation is a decision the engine proposes and the safety guard
@@ -42,12 +45,17 @@ type Recommendation struct {
 	Blocked *Recommendation
 	// Fix is the diagnosed correction instruction for fix_and_retry.
 	Fix string
+	// Verified is set on a continue whose outcome the supervisor verified
+	// itself (a pull request GitHub reports merged); Output is then the
+	// step's result.
+	Verified bool
+	Output   string
 	// actor is the principal of a human decision.
 	actor string
 }
 
 // defaultCIWait is how long the default policy waits for pending checks.
-const defaultCIWait = 30 * time.Second
+var defaultCIWait = 30 * time.Second
 
 // Decide picks the action for a failure. Precedence: mandatory safety
 // restrictions, then the user's rules in order, then the default recovery
@@ -71,6 +79,9 @@ func propose(input DecisionInput) Recommendation {
 		return base
 	}
 	for _, rule := range input.Config.Rules {
+		if rule.Trigger() != entity.TriggerFailure {
+			continue // evaluated after steps succeed, not on failures
+		}
 		if rec, matched := applyRule(rule, input); matched {
 			rec.Category = category
 			return rec
@@ -180,9 +191,24 @@ func defaultRecovery(input DecisionInput) Recommendation {
 	switch {
 	case slices.Contains(input.Config.RetryPolicy.EligibleErrors, category):
 		rec.Action, rec.Explanation = entity.ActionRetry, fmt.Sprintf("The step failed with a transient error (%s).", category)
-	case category == CategoryPRAlreadyExists || category == CategoryAlreadyMerged:
+	case category == CategoryPRAlreadyExists:
+		// The step's retry first looks the pull request up on GitHub and
+		// reuses it; it writes only when none is open.
 		rec.Action = entity.ActionRetry
-		rec.Explanation = "The pull request already exists; running the step again verifies and reuses it instead of opening another."
+		rec.Explanation = "The pull request already exists; the retry first verifies it on GitHub and reuses it instead of opening another."
+	case category == CategoryAlreadyMerged:
+		// Never retried: the merge is verified on GitHub and its outcome
+		// reused, or a person checks it.
+		merged, verified := input.Context["pr.merged"].(bool)
+		number, _ := input.Context["pr.number"].(float64)
+		if verified && merged {
+			rec.Action, rec.Verified = entity.ActionContinue, true
+			rec.Output = fmt.Sprintf("Supervise mode verified on GitHub that pull request #%d is merged, so the step was not run again.", int(number))
+			rec.Explanation = fmt.Sprintf("GitHub confirms pull request #%d is merged; the step's outcome is reused without running it again.", int(number))
+		} else {
+			rec.Action = entity.ActionPause
+			rec.Explanation = "The step reports that the pull request is already merged, but GitHub did not confirm it. A person must verify the merge."
+		}
 	case category == CategoryCIPending:
 		rec.Action, rec.Wait = entity.ActionWait, defaultCIWait
 		rec.Explanation = "Checks are still running; the supervisor checks again later."
@@ -232,7 +258,7 @@ func guard(rec Recommendation, input DecisionInput) Recommendation {
 		rec.Wait = RetryDelay(policy, input.RetryCount+1, input.Failure.RetryAfter, input.Jitter)
 		rec.Explanation += fmt.Sprintf(" Retry %d of %d in %s.", input.RetryCount+1, policy.MaxRetries, rec.Wait.Round(time.Second))
 	case entity.ActionContinue:
-		if rec.LoopID == "" && input.Checkpoint.ActiveLoop == "" {
+		if rec.LoopID == "" && input.Checkpoint.ActiveLoop == "" && !rec.Verified && !input.StepOptional {
 			return block(entity.ActionPause, "Continuing would skip a required step, which would leave its dependents without their prerequisite.")
 		}
 	case entity.ActionWait:

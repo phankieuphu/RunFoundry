@@ -44,6 +44,9 @@ type SupervisedExecutionRepository interface {
 	// expectedRevision is the chat's current revision (0: none yet); a
 	// mismatch returns entity.ErrStaleRevision.
 	SaveChatConfig(ctx context.Context, chatID string, config entity.SupervisionConfig, createdBy string, expectedRevision int64) (entity.StoredSupervisionConfig, error)
+	// CreateChatWithConfig stores a new chat and the first revision of its
+	// policy in one transaction: either both exist afterwards or neither.
+	CreateChatWithConfig(ctx context.Context, chat entity.Chat, config entity.SupervisionConfig, createdBy string) (entity.StoredSupervisionConfig, error)
 	// ChatConfig returns a chat policy revision; revision 0 is the newest.
 	ChatConfig(ctx context.Context, chatID string, revision int64) (entity.StoredSupervisionConfig, bool, error)
 	// RunConfig returns the snapshot a run executes with.
@@ -102,6 +105,9 @@ type SupervisedExecutionService interface {
 	PrepareChatConfig(ctx context.Context, principal string, draft json.RawMessage) (entity.SupervisionConfig, error)
 	// SaveChatConfig stores the next revision of a chat's policy.
 	SaveChatConfig(ctx context.Context, principal, chatID string, config entity.SupervisionConfig, expectedRevision int64) (entity.StoredSupervisionConfig, error)
+	// CreateChatConfig stores a new chat together with its first policy
+	// revision, atomically.
+	CreateChatConfig(ctx context.Context, principal string, chat entity.Chat, config entity.SupervisionConfig) (entity.StoredSupervisionConfig, error)
 	// ChatConfig returns the chat's newest policy, or
 	// entity.ErrSupervisionConfigNotFound.
 	ChatConfig(ctx context.Context, chatID string) (entity.StoredSupervisionConfig, error)

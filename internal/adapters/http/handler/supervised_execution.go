@@ -173,8 +173,8 @@ func present(raw json.RawMessage) bool {
 }
 
 // createSupervisedChat creates a chat with its policy: the policy is
-// validated first and stored before the chat, so a chat never exists
-// without the policy it was created with.
+// validated first, then the chat and the policy are stored in one
+// transaction, so neither exists without the other.
 func (h *handler) createSupervisedChat(w http.ResponseWriter, r *http.Request, request createChatRequest) {
 	if h.executions == nil {
 		writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervise mode is not available")
@@ -187,8 +187,8 @@ func (h *handler) createSupervisedChat(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	var stored entity.StoredSupervisionConfig
-	id, err := h.chats.CreateWith(request.Provider, request.Content, func(chatID string) error {
-		saved, err := h.executions.SaveChatConfig(r.Context(), principal, chatID, config, 0)
+	id, err := h.chats.CreateWith(request.Provider, request.Content, func(chat entity.Chat) error {
+		saved, err := h.executions.CreateChatConfig(r.Context(), principal, chat, config)
 		stored = saved
 		return err
 	})

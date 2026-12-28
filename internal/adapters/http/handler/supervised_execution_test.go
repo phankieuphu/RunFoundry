@@ -34,6 +34,22 @@ type fakeExecutions struct {
 	attachErr  error
 	guardErr   error
 	guarded    []string
+	// chats is where CreateChatConfig stores the chat, as the real
+	// repository does in the same transaction as the policy.
+	chats ports.ChatRepository
+}
+
+func (f *fakeExecutions) CreateChatConfig(ctx context.Context, principal string, chat entity.Chat, config entity.SupervisionConfig) (entity.StoredSupervisionConfig, error) {
+	stored, err := f.SaveChatConfig(ctx, principal, chat.ID, config, 0)
+	if err != nil {
+		return stored, err // neither the chat nor the policy is stored
+	}
+	if f.chats != nil {
+		if err := f.chats.Save(chat); err != nil {
+			return entity.StoredSupervisionConfig{}, err
+		}
+	}
+	return stored, nil
 }
 
 var _ ports.SupervisedExecutionService = (*fakeExecutions)(nil)
@@ -169,8 +185,9 @@ var paused = entity.SupervisedExecution{RunID: "run_123", Status: entity.Executi
 
 func executionHandler(t *testing.T, fake *fakeExecutions) (http.Handler, http.Handler, ports.ChatService) {
 	t.Helper()
-	chats, err := services.NewChatService(services.NewRunner(map[string]ports.Provider{"claude": echoProvider{}}),
-		&chatStore{chats: make(map[string]entity.Chat)})
+	store := &chatStore{chats: make(map[string]entity.Chat)}
+	fake.chats = store
+	chats, err := services.NewChatService(services.NewRunner(map[string]ports.Provider{"claude": echoProvider{}}), store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +395,9 @@ func TestExecutionCommands(t *testing.T) {
 
 func TestStartRunWithChatPolicy(t *testing.T) {
 	fake := &fakeExecutions{execution: entity.SupervisedExecution{Status: entity.ExecutionPending, Revision: 1}}
-	chats, err := services.NewChatService(services.NewRunner(map[string]ports.Provider{"claude": echoProvider{}}), &chatStore{chats: make(map[string]entity.Chat)})
+	store := &chatStore{chats: make(map[string]entity.Chat)}
+	fake.chats = store
+	chats, err := services.NewChatService(services.NewRunner(map[string]ports.Provider{"claude": echoProvider{}}), store)
 	if err != nil {
 		t.Fatal(err)
 	}

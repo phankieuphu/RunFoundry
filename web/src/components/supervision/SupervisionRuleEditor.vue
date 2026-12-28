@@ -70,6 +70,13 @@ function addWhileRule() {
   emit('update:modelValue', [...props.modelValue, rule])
 }
 
+function updateTrigger(index: number, rule: ConditionalRule, on: string) {
+  const next: ConditionalRule = { ...rule }
+  if (on === 'success') next.on = 'success'
+  else delete next.on
+  replaceRule(index, next)
+}
+
 function replaceRule(index: number, next: SupervisionRule) {
   const copy = [...props.modelValue]
   copy.splice(index, 1, next)
@@ -257,6 +264,19 @@ function rulePreview(rule: ConditionalRule): string {
         </div>
 
         <template v-if="rule.type === 'if'">
+          <label class="trigger-row">
+            <span>Evaluate</span>
+            <select
+              :value="rule.on ?? 'failure'"
+              aria-label="When the rule is evaluated"
+              :disabled="disabled"
+              :data-testid="`rule-trigger-${idx}`"
+              @change="updateTrigger(idx, rule, ($event.target as HTMLSelectElement).value)"
+            >
+              <option value="failure">When a step fails</option>
+              <option value="success">After a step succeeds (stop, pause or continue only)</option>
+            </select>
+          </label>
           <div class="clause-block">
             <span class="clause-tag">IF</span>
             <ConditionBuilder
@@ -557,6 +577,17 @@ function rulePreview(rule: ConditionalRule): string {
   font-size: 0.7rem;
   font-weight: 700;
   letter-spacing: 0.04em;
+}
+.trigger-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.5rem;
+  font-size: 0.85rem;
+}
+.trigger-row select {
+  width: auto;
+  margin: 0;
 }
 .then-row {
   display: flex;

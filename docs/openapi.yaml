@@ -385,9 +385,15 @@ paths:
         and a unique requestId. Repeating an identical request returns the
         original result; reusing a requestId with other content is refused
         with IDEMPOTENCY_CONFLICT. resolve needs interventionId and one of the
-        intervention's availableResolutions. continue is only available inside
-        a while loop: workflow steps are all required, so it never skips one.
-        Manual retries do not use the automatic retry budget.
+        intervention's availableResolutions. continue skips the rest of a
+        while loop's iteration, or, while paused on a failed step marked
+        optional, completes that step with a skip note and runs the steps
+        after it; it never skips a required step. retry and resume after an
+        intervention about checks, a required approval, a merge conflict or
+        a merge are refused with ACTION_FORBIDDEN until GitHub confirms the
+        blocking condition is resolved (a retry after failed checks is
+        allowed, to fix them). Manual retries do not use the automatic retry
+        budget.
       requestBody:
         required: true
         content:
@@ -584,6 +590,13 @@ components:
       properties:
         id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
         type: { type: string, const: if }
+        on:
+          type: string
+          enum: [failure, success]
+          default: failure
+          description: >-
+            When the rule is evaluated. failure rules decide how to recover from a failed step;
+            success rules run after each step succeeds and may only stop, pause or continue.
         condition: { $ref: "#/components/schemas/Expression" }
         then: { $ref: "#/components/schemas/RuleActions" }
         elseIf:

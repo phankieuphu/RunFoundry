@@ -35,6 +35,10 @@ type GitHub interface {
 	// FindOpenIssue returns an open issue by the signed-in user with exactly
 	// this title, so a retried step does not open the same issue twice.
 	FindOpenIssue(ctx context.Context, repo, title string) (entity.Created, bool, error)
+	// FindOpenPullRequest returns the open pull request from head into base
+	// (empty base: into any branch), so a retried step verifies whether an
+	// earlier attempt already opened it before writing again.
+	FindOpenPullRequest(ctx context.Context, repo, head, base string) (entity.Created, bool, error)
 	// CreatePullRequest opens a pull request. If one is already open for the
 	// same head and base, it returns that one with Existing set.
 	CreatePullRequest(ctx context.Context, repo string, pr entity.NewPullRequest) (entity.Created, error)

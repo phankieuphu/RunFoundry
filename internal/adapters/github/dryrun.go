@@ -21,6 +21,10 @@ func (DryRun) FindOpenIssue(context.Context, string, string) (entity.Created, bo
 	return entity.Created{}, false, nil
 }
 
+func (DryRun) FindOpenPullRequest(context.Context, string, string, string) (entity.Created, bool, error) {
+	return entity.Created{}, false, nil
+}
+
 func (DryRun) CreatePullRequest(context.Context, string, entity.NewPullRequest) (entity.Created, error) {
 	return entity.Created{DryRun: true}, nil
 }

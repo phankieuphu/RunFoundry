@@ -109,9 +109,17 @@ export interface ElseIfBranch {
   then: RuleAction[]
 }
 
+/**
+ * When a rule is evaluated: 'failure' (the default) decides how to recover
+ * from a failed step; 'success' runs after each step succeeds and may only
+ * stop, pause or continue.
+ */
+export type RuleTrigger = 'failure' | 'success'
+
 export interface ConditionalRule {
   id: string
   type: 'if'
+  on?: RuleTrigger
   condition: ConditionExpression
   then: RuleAction[]
   elseIf?: ElseIfBranch[]

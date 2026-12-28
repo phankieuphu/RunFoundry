@@ -491,6 +491,46 @@ func (c CLI) FindOpenIssue(ctx context.Context, repo, title string) (entity.Crea
 	return entity.Created{}, false, nil
 }
 
+// FindOpenPullRequest implements ports.GitHub. It only reads.
+func (c CLI) FindOpenPullRequest(ctx context.Context, repo, head, base string) (entity.Created, bool, error) {
+	if err := checkRepo(repo); err != nil {
+		return entity.Created{}, false, err
+	}
+	// gh matches --head by branch name; a fork's "owner:branch" is
+	// compared by its branch.
+	branch := head
+	if i := strings.LastIndex(branch, ":"); i >= 0 {
+		branch = branch[i+1:]
+	}
+	if strings.TrimSpace(branch) == "" {
+		return entity.Created{}, false, fmt.Errorf("a pull request needs a head branch")
+	}
+	args := []string{"pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--limit", "20",
+		"--json", "number,url,headRefName,baseRefName"}
+	if base != "" {
+		args = append(args, "--base", base)
+	}
+	out, err := c.run(ctx, maxJSONBytes, args...)
+	if err != nil {
+		return entity.Created{}, false, err
+	}
+	var pulls []struct {
+		Number      int
+		URL         string
+		HeadRefName string
+		BaseRefName string
+	}
+	if err := json.Unmarshal(out, &pulls); err != nil {
+		return entity.Created{}, false, fmt.Errorf("read gh pr list: %w", err)
+	}
+	for _, pull := range pulls {
+		if pull.HeadRefName == branch && (base == "" || pull.BaseRefName == base) {
+			return entity.Created{Number: pull.Number, URL: pull.URL}, true, nil
+		}
+	}
+	return entity.Created{}, false, nil
+}
+
 func (c CLI) CreatePullRequest(ctx context.Context, repo string, pr entity.NewPullRequest) (entity.Created, error) {
 	if err := checkRepo(repo); err != nil {
 		return entity.Created{}, err

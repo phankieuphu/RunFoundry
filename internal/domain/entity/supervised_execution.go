@@ -99,6 +99,35 @@ type ExecutionCheckpoint struct {
 	// the agent step the correction changed.
 	VerifyingCorrections map[string]string `json:"verifyingCorrections,omitempty"`
 	VerifyingTargets     map[string]string `json:"verifyingTargets,omitempty"`
+	// Dispatch is the engine call a scheduled job is about to make. It is
+	// stored before the call and cleared with the call's outcome, so a
+	// restart in between reconciles (the run shows whether the call
+	// happened) instead of losing or repeating the dispatch.
+	Dispatch *DispatchIntent `json:"dispatch,omitempty"`
+	// PendingCompletions maps a step to the output it is completed with,
+	// without running it again, when its scheduled dispatch runs: an
+	// optional step continued past, or an outcome verified on GitHub.
+	PendingCompletions map[string]string `json:"pendingCompletions,omitempty"`
+	// SkippableStep is the optional failed step a person may continue
+	// past while the execution is paused.
+	SkippableStep string `json:"skippableStep,omitempty"`
+	// SuccessHandled is, per step, the attempt count whose success the
+	// success rules already evaluated.
+	SuccessHandled map[string]int `json:"successHandled,omitempty"`
+}
+
+// DispatchIntent is a stored, not yet confirmed engine dispatch.
+type DispatchIntent struct {
+	// JobID is the job carrying out the dispatch; StepID the step ("" for
+	// the whole run).
+	JobID  string `json:"jobId"`
+	StepID string `json:"stepId"`
+	// Attempts is the run's number of attempts (of StepID, or of the whole
+	// run) before the dispatch: more attempts afterwards prove it happened.
+	Attempts int `json:"attempts"`
+	// RunState is the run's state before the dispatch.
+	RunState State     `json:"runState"`
+	At       time.Time `json:"at"`
 }
 
 // FailureRecord is a classified, sanitized failure kept in a checkpoint.
@@ -165,6 +194,11 @@ func (e SupervisedExecution) AllowedCommands() []string {
 		commands := []string{CommandResume, CommandRetry}
 		if e.Intervention != nil {
 			commands = append(commands, CommandResolve)
+		}
+		if e.Checkpoint.SkippableStep != "" {
+			// An optional step's failure does not block: continuing past it
+			// is allowed.
+			commands = append(commands, CommandContinue)
 		}
 		return append(commands, CommandStop)
 	case ExecutionFailed:

@@ -669,3 +669,76 @@ func TestHybridWarningOnlyWithoutDiagnoser(t *testing.T) {
 		t.Fatalf("hybrid warning: without diagnoser %v, with diagnoser %v", hasWarning(without), hasWarning(with))
 	}
 }
+
+// ---- Reconciling GitHub writes ----
+
+func prCreationDefinition() entity.Definition {
+	return entity.Definition{Version: 1, ID: "pr", Steps: []entity.Step{
+		{ID: "open", Provider: "github", Action: entity.ActionCreatePullRequest, Repo: "org/lib", Head: "feature", Base: "master",
+			Title: "Add search", Needs: needs()},
+	}}
+}
+
+func TestRetryAfterAmbiguousTimeoutReusesThePullRequestWithOneWrite(t *testing.T) {
+	// GitHub opened the pull request but the reply was lost.
+	gh := &fakeGitHub{lostPullReply: 1}
+	runs := newGitHubRunService(t, gh, map[string]ports.Provider{})
+	s, _ := extendedService(t, runs, SupervisedExecutionOptions{})
+	id := attachRun(t, runs, s, prCreationDefinition(), entity.RunInput{}, testPolicy(nil))
+	waitExecution(t, s, id, status(entity.ExecutionCompleted))
+	gh.mu.Lock()
+	writes, finds := len(gh.pulls), gh.finds
+	gh.mu.Unlock()
+	if writes != 1 || finds != 1 {
+		t.Fatalf("pull request writes %d, verifications %d", writes, finds)
+	}
+	run, _ := runs.Get(id)
+	if output := run.Outputs()["open"]; !strings.Contains(output, "so it was not created again") || !strings.Contains(output, "/pull/9") {
+		t.Fatalf("output = %q", output)
+	}
+	decisions := allDecisions(t, s, id)
+	if first := decisions[0]; first.Action != entity.ActionRetry || first.ErrorCategory != CategoryNetworkTimeout {
+		t.Fatalf("decisions = %v", actions(decisions))
+	}
+}
+
+func TestRetryThatCannotVerifyGitHubStateWritesNothingAndPauses(t *testing.T) {
+	gh := &fakeGitHub{lostPullReply: 1, findPullErr: errors.New("gh: unexpected response from the API")}
+	runs := newGitHubRunService(t, gh, map[string]ports.Provider{})
+	s, _ := extendedService(t, runs, SupervisedExecutionOptions{})
+	id := attachRun(t, runs, s, prCreationDefinition(), entity.RunInput{}, testPolicy(nil))
+	execution := waitExecution(t, s, id, status(entity.ExecutionPaused))
+	gh.mu.Lock()
+	writes := len(gh.pulls)
+	gh.mu.Unlock()
+	if writes != 1 || execution.Intervention == nil || !strings.Contains(execution.Intervention.Details["error"], "could not verify") {
+		t.Fatalf("writes %d, intervention %+v", writes, execution.Intervention)
+	}
+}
+
+func TestAlreadyMergedNeedsVerificationAndIsNeverRetried(t *testing.T) {
+	merger := &failing{failures: 100, message: "the pull request was already merged"}
+	for name, tc := range map[string]struct {
+		state  entity.PullRequestState
+		want   entity.ExecutionStatus
+		merged bool
+	}{
+		"verified merged": {entity.PullRequestState{Status: entity.PullRequestMerged, Merged: true}, entity.ExecutionCompleted, true},
+		"not merged":      {entity.PullRequestState{Status: entity.PullRequestOpen}, entity.ExecutionPaused, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			merger.calls.Store(0)
+			runs := newGitHubRunService(t, &fakeGitHub{}, map[string]ports.Provider{"builder": merger})
+			s, _ := extendedService(t, runs, SupervisedExecutionOptions{PullRequests: &fakePullRequests{state: tc.state}})
+			id := attachRun(t, runs, s, prDefinition(), entity.RunInput{}, testPolicy(nil))
+			waitExecution(t, s, id, status(tc.want))
+			if merger.calls.Load() != 1 {
+				t.Fatalf("the merge step ran %d times", merger.calls.Load())
+			}
+			last := allDecisions(t, s, id)
+			if d := last[len(last)-1]; tc.merged && d.Action != entity.ActionContinue || !tc.merged && d.Action != entity.ActionPause {
+				t.Fatalf("decisions = %v", actions(last))
+			}
+		})
+	}
+}

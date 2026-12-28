@@ -164,7 +164,7 @@ var policyKeys = map[string][]string{
 	"config":      {"schemaVersion", "enabled", "instructions", "decisionMode", "rules", "retryPolicy", "limits", "requestedCapabilities"},
 	"retryPolicy": {"maxRetries", "initialDelaySeconds", "maxDelaySeconds", "backoff", "eligibleErrors", "fallback"},
 	"limits":      {"maxLoopIterations", "executionTimeoutSeconds", "interventionTimeoutSeconds"},
-	"rule":        {"id", "type", "condition", "then", "elseIf", "else", "body", "maxIterations", "timeoutSeconds"},
+	"rule":        {"id", "type", "on", "condition", "then", "elseIf", "else", "body", "maxIterations", "timeoutSeconds"},
 	"branch":      {"condition", "then"},
 	"action":      {"action", "seconds"},
 	"expression":  {"all", "any", "not", "field", "operator", "value"},
@@ -373,6 +373,24 @@ func (v *policyValidator) rule(rule entity.SupervisionRule, path string, limits 
 		v.fail(path+".id", entity.IssueDuplicateID, "Another rule has this ID.")
 	}
 	seen[rule.ID] = true
+	switch rule.On {
+	case "", entity.TriggerFailure:
+	case entity.TriggerSuccess:
+		// A step that succeeded has nothing to retry, correct or wait for:
+		// success rules only stop, pause or let the workflow continue.
+		if rule.Type == entity.RuleWhile {
+			v.fail(path+".on", entity.IssueInvalidValue, "Loops recover from failures; use an if rule on success.")
+		}
+		for _, branch := range append(append([][]entity.RuleAction{rule.Then, rule.Else}, branchActions(rule.ElseIf)...), rule.Body) {
+			for _, action := range branch {
+				if !slices.Contains(successActions, action.Action) {
+					v.fail(path+".on", entity.IssueInvalidValue, "Rules on success may only stop, pause or continue.")
+				}
+			}
+		}
+	default:
+		v.fail(path+".on", entity.IssueInvalidValue, "Choose failure or success.")
+	}
 	if rule.Condition == nil {
 		v.fail(path+".condition", entity.IssueRequired, "Add a condition.")
 	} else {
@@ -429,6 +447,17 @@ func (v *policyValidator) rule(rule entity.SupervisionRule, path string, limits 
 	default:
 		v.fail(path+".type", entity.IssueInvalidValue, "Choose if or while.")
 	}
+}
+
+// successActions are the actions a rule on success may take.
+var successActions = []string{entity.ActionStop, entity.ActionPause, entity.ActionContinue}
+
+func branchActions(branches []entity.RuleBranch) [][]entity.RuleAction {
+	actions := make([][]entity.RuleAction, len(branches))
+	for i, branch := range branches {
+		actions[i] = branch.Then
+	}
+	return actions
 }
 
 func (v *policyValidator) actions(actions []entity.RuleAction, path string, loop bool) {

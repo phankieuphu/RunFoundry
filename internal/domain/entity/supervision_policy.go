@@ -64,10 +64,23 @@ const (
 	RuleWhile = "while"
 )
 
+// Rule triggers: when a rule is evaluated.
+const (
+	// TriggerFailure rules decide how to recover from a failed step (the
+	// default).
+	TriggerFailure = "failure"
+	// TriggerSuccess rules are evaluated after each step succeeds, during
+	// normal execution; they may stop or pause the workflow, or continue.
+	TriggerSuccess = "success"
+)
+
 // SupervisionRule is a conditional (if) or loop (while) block.
 type SupervisionRule struct {
-	ID             string       `json:"id"`
-	Type           string       `json:"type"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// On is when the rule is evaluated: "failure" (default, also when
+	// empty) or "success".
+	On             string       `json:"on,omitempty"`
 	Condition      *Expression  `json:"condition,omitempty"`
 	Then           []RuleAction `json:"then,omitempty"`
 	ElseIf         []RuleBranch `json:"elseIf,omitempty"`
@@ -75,6 +88,14 @@ type SupervisionRule struct {
 	Body           []RuleAction `json:"body,omitempty"`
 	MaxIterations  int          `json:"maxIterations,omitempty"`
 	TimeoutSeconds int          `json:"timeoutSeconds,omitempty"`
+}
+
+// Trigger returns when the rule is evaluated.
+func (r SupervisionRule) Trigger() string {
+	if r.On == TriggerSuccess {
+		return TriggerSuccess
+	}
+	return TriggerFailure
 }
 
 // RuleBranch is one else-if branch of a conditional rule.
