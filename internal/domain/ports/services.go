@@ -6,8 +6,9 @@ import (
 	"runfoundry/internal/domain/entity"
 )
 
-// RunService executes workflow definitions one run at a time. Within a run,
-// steps whose prerequisites have succeeded run concurrently.
+// RunService executes workflow definitions, allowing multiple runs at the
+// same time. Within each run, steps whose prerequisites have succeeded run
+// concurrently.
 type RunService interface {
 	// Validate checks def, including the workflows its Run workflow steps
 	// run, as saved in the catalog.

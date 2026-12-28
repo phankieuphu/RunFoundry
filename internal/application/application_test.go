@@ -229,13 +229,26 @@ func TestWorkflowCancelTimeoutAndRecovery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("provider did not start")
 	}
-	if _, err := service.Start(definition, "other", ""); !errors.Is(err, entity.ErrBusy) {
+	other, err := service.Start(definition, "other", "")
+	if err != nil {
 		t.Fatalf("concurrent start returned %v", err)
+	}
+	select {
+	case <-began:
+	case <-time.After(time.Second):
+		t.Fatal("second provider did not start concurrently")
 	}
 	if err := service.Cancel(id); err != nil {
 		t.Fatal(err)
 	}
 	waitState(t, service, id, entity.Canceled)
+	if run, err := service.Get(other); err != nil || run.State != entity.Running {
+		t.Fatalf("second run affected by cancel of first: run=%+v err=%v", run, err)
+	}
+	if err := service.Cancel(other); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, service, other, entity.Canceled)
 
 	definition.Steps[0].Timeout = "10ms"
 	timed, err := service.Start(definition, "brief", "")
