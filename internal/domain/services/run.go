@@ -79,22 +79,26 @@ type RunService struct {
 	// defaultSupervisor supervises runs that do not opt out.
 	defaultSupervisor bool
 	mu                sync.Mutex
-	active            string
-	cancel            context.CancelFunc
-	done              chan struct{}
-	// retryNow asks the active run to retry one of its failed steps while
-	// its other steps keep running.
-	retryNow chan retryRequest
-	// superviseNow asks the active run to turn its supervisor on.
-	superviseNow chan chan error
+	active            map[string]*activeRun
 	// library holds the skills and scripts steps may use; toolsDir is where
 	// they are written for the CLIs.
-	library  ports.Library
-	toolsDir string
-	// pausing makes the active run stop as paused instead of canceled.
-	pausing    bool
+	library    ports.Library
+	toolsDir   string
 	closed     bool
 	storageErr error
+}
+
+// activeRun holds the runtime controls of one executing run.
+type activeRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	// retryNow asks the run to retry one of its failed steps while its
+	// other steps keep running.
+	retryNow chan retryRequest
+	// superviseNow asks the run to turn its supervisor on.
+	superviseNow chan chan error
+	// pausing makes the run stop as paused instead of canceled.
+	pausing bool
 }
 
 // RunOption configures a RunService.
@@ -161,7 +165,7 @@ func NewRunService(runner *Runner, repository ports.RunRepository, logger *slog.
 		return nil, err
 	}
 	service := &RunService{runner: runner, log: logger, feed: newFeed(), repository: repository, maxParallel: DefaultMaxParallel, retryDelay: defaultRetryDelay,
-		titles: make(map[string]string)}
+		titles: make(map[string]string), active: make(map[string]*activeRun)}
 	for _, option := range options {
 		option(service)
 	}
@@ -665,7 +669,7 @@ func (s *RunService) SetTitle(id, title string) error {
 	if err != nil {
 		return err
 	}
-	if s.active == id {
+	if _, ok := s.active[id]; ok {
 		s.titles[id] = title
 	}
 	run.Title = title
@@ -745,10 +749,10 @@ func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 		return err
 	}
 	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
-	if run.State == entity.Running && s.active == id && index >= 0 {
+	if entry, ok := s.active[id]; run.State == entity.Running && ok && index >= 0 {
 		// Parallel steps are still running: the failed step joins them.
 		request := retryRequest{index: index, resendSignal: resendSignal, reply: make(chan error, 1)}
-		retryNow, done := s.retryNow, s.done
+		retryNow, done := entry.retryNow, entry.done
 		s.mu.Unlock()
 		defer s.mu.Lock()
 		select {
@@ -902,7 +906,10 @@ func (s *RunService) launch(run entity.Run, resume map[int]string, only map[int]
 // attempts of the steps in supervise, which have stopped.
 func (s *RunService) launchWith(run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
 	sent map[int]bool, supervise []int) error {
-	if s.active != "" || s.closed {
+	if s.closed {
+		return entity.ErrBusy
+	}
+	if _, running := s.active[run.ID]; running {
 		return entity.ErrBusy
 	}
 	// A run from before run folders, or started without one, gets its kept
@@ -942,21 +949,26 @@ func (s *RunService) launchWith(run entity.Run, resume map[int]string, only map[
 			"continued_steps", len(resume), "continue_bytes", continued)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.active, s.cancel, s.done = run.ID, cancel, make(chan struct{})
-	s.retryNow = make(chan retryRequest)
-	s.superviseNow = make(chan chan error)
-	go s.execute(ctx, run, resume, only, revise, sent, supervise, s.retryNow, s.superviseNow)
+	entry := &activeRun{
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		retryNow:     make(chan retryRequest),
+		superviseNow: make(chan chan error),
+	}
+	s.active[run.ID] = entry
+	go s.execute(ctx, run, resume, only, revise, sent, supervise, entry)
 	return nil
 }
 
 func (s *RunService) Cancel(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cancel == nil || s.active != id {
+	entry, ok := s.active[id]
+	if !ok {
 		return entity.ErrState
 	}
 	s.log.Info("run cancel requested", "run", id)
-	s.cancel()
+	entry.cancel()
 	return nil
 }
 
@@ -969,12 +981,13 @@ func resumable(state entity.State) bool {
 func (s *RunService) Pause(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cancel == nil || s.active != id {
+	entry, ok := s.active[id]
+	if !ok {
 		return entity.ErrState
 	}
 	s.log.Info("run pause requested", "run", id)
-	s.pausing = true
-	s.cancel()
+	entry.pausing = true
+	entry.cancel()
 	return nil
 }
 
@@ -1003,14 +1016,15 @@ func (s *RunService) Resume(id string) error {
 func (s *RunService) Close() error {
 	s.mu.Lock()
 	s.closed = true
-	done := s.done
-	if s.cancel != nil {
-		s.log.Info("stopping active run for shutdown", "run", s.active)
-		s.cancel()
+	done := make([]chan struct{}, 0, len(s.active))
+	for id, entry := range s.active {
+		s.log.Info("stopping active run for shutdown", "run", id)
+		entry.cancel()
+		done = append(done, entry.done)
 	}
 	s.mu.Unlock()
-	if done != nil {
-		<-done
+	for _, ch := range done {
+		<-ch
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1148,7 +1162,7 @@ type retryRequest struct {
 }
 
 func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int]string, only map[int]bool, revise map[int]revision,
-	sent map[int]bool, supervise []int, retryNow <-chan retryRequest, superviseNow <-chan chan error) {
+	sent map[int]bool, supervise []int, entry *activeRun) {
 	started := time.Now()
 	runLog := s.runLog(run)
 	defer func() {
@@ -1298,12 +1312,12 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			status[i] = stepWaiting
 			s.mu.Unlock()
 			continue
-		case request := <-retryNow:
+		case request := <-entry.retryNow:
 			s.mu.Lock()
 			request.reply <- s.retryWhileRunning(run, request.index, request.resendSignal, status, prerequisites, only, resume)
 			s.mu.Unlock()
 			continue
-		case reply := <-superviseNow:
+		case reply := <-entry.superviseNow:
 			s.mu.Lock()
 			reply <- s.superviseWhileRunning(&run, status, askSupervisor, &broken, stopSteps)
 			s.mu.Unlock()
@@ -1333,7 +1347,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		sentSignal := step.IsSignal() && result.err == nil && result.output != ""
 		switch {
 		case stepCtx.Err() != nil && !sentSignal:
-			stopped := s.cancellationState()
+			stopped := s.cancellationState(entry)
 			run.AppendLog(result.attempt, "warn", fmt.Sprintf("Step stopped (%s) after %s%s", stopped, elapsed, keptNote(len(result.partial))))
 			run.FinishAttempt(result.attempt, stopped, result.partial, stepCtx.Err().Error())
 			if deliveryUnknown(step, result.err) {
@@ -1432,7 +1446,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		}
 		switch {
 		case ctx.Err() != nil:
-			run.State = s.cancellationState()
+			run.State = s.cancellationState(entry)
 		case done:
 			run.State = entity.Succeeded
 		default:
@@ -1445,7 +1459,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		}
 		s.save(run)
 	}
-	s.finishRun()
+	s.finishRun(run.ID, entry)
 }
 
 // isAgentStep reports whether step asks an AI.
@@ -1916,18 +1930,18 @@ func modelNote(step entity.Step) string {
 	return note
 }
 
-func (s *RunService) finishRun() {
-	delete(s.titles, s.active)
-	s.cancel()
-	close(s.done)
-	s.active, s.cancel, s.done, s.retryNow, s.superviseNow, s.pausing = "", nil, nil, nil, nil, false
+func (s *RunService) finishRun(id string, entry *activeRun) {
+	delete(s.titles, id)
+	entry.cancel()
+	close(entry.done)
+	delete(s.active, id)
 }
 
-func (s *RunService) cancellationState() entity.State {
+func (s *RunService) cancellationState(entry *activeRun) entity.State {
 	switch {
 	case s.closed:
 		return entity.Interrupted
-	case s.pausing:
+	case entry.pausing:
 		return entity.Paused
 	}
 	return entity.Canceled
