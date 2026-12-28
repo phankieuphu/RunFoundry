@@ -15,6 +15,9 @@ import (
 type apiErrorJSON struct {
 	Error string `json:"error"`
 	Code  string `json:"code"`
+	// Details lists policy validation findings for INVALID_POLICY and
+	// UNSAFE_EXPRESSION; omitted otherwise.
+	Details []entity.PolicyIssue `json:"details,omitempty"`
 }
 
 // Error codes of the shared API contract.
@@ -31,6 +34,12 @@ const (
 	codeModelIncompatible   = "MODEL_INCOMPATIBLE"
 	codeProviderUnavailable = "PROVIDER_UNAVAILABLE"
 	codeInternal            = "INTERNAL_ERROR"
+	codeActionForbidden     = "ACTION_FORBIDDEN"
+	codeInvalidTransition   = "INVALID_TRANSITION"
+	codeIdempotency         = "IDEMPOTENCY_CONFLICT"
+	codeInvalidPolicy       = "INVALID_POLICY"
+	codeUnsafeExpression    = "UNSAFE_EXPRESSION"
+	codeSupervisionNotFound = "SUPERVISION_NOT_FOUND"
 )
 
 func writeAPIError(w http.ResponseWriter, status int, code, message string) {
@@ -41,7 +50,26 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string) {
 // logged and reported without detail, so nothing internal leaks.
 func apiError(w http.ResponseWriter, err error) {
 	status, code := http.StatusInternalServerError, codeInternal
+	var details []entity.PolicyIssue
+	var policyErr *entity.PolicyError
+	if errors.As(err, &policyErr) {
+		details = policyErr.Issues
+	}
 	switch {
+	case errors.Is(err, entity.ErrUnsafeExpression):
+		status, code = http.StatusUnprocessableEntity, codeUnsafeExpression
+	case errors.Is(err, entity.ErrInvalidPolicy):
+		status, code = http.StatusUnprocessableEntity, codeInvalidPolicy
+	case errors.Is(err, entity.ErrActionForbidden):
+		status, code = http.StatusForbidden, codeActionForbidden
+	case errors.Is(err, entity.ErrInvalidTransition):
+		status, code = http.StatusConflict, codeInvalidTransition
+	case errors.Is(err, entity.ErrIdempotencyConflict):
+		status, code = http.StatusConflict, codeIdempotency
+	case errors.Is(err, entity.ErrExecutionNotFound), errors.Is(err, entity.ErrSupervisionConfigNotFound):
+		status, code = http.StatusNotFound, codeSupervisionNotFound
+	case errors.Is(err, entity.ErrChatNotFound):
+		status, code = http.StatusNotFound, codeChatNotFound
 	case errors.Is(err, entity.ErrUnauthenticated):
 		status, code = http.StatusUnauthorized, codeUnauthorized
 	case errors.Is(err, entity.ErrForbidden):
@@ -71,7 +99,7 @@ func apiError(w http.ResponseWriter, err error) {
 		log.Print(err)
 		message = "unexpected server error"
 	}
-	writeAPIError(w, status, code, message)
+	writeJSON(w, status, apiErrorJSON{Error: message, Code: code, Details: details})
 }
 
 // isModelError reports whether err is about the chosen model.

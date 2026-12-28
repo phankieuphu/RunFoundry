@@ -87,6 +87,11 @@ func (s *ChatService) Providers() []string {
 }
 
 func (s *ChatService) Create(provider, content string) (string, error) {
+	return s.CreateWith(provider, content, nil)
+}
+
+// CreateWith implements ports.ChatService.
+func (s *ChatService) CreateWith(provider, content string, prepare func(chatID string) error) (string, error) {
 	if s.runner.providers[provider] == nil {
 		return "", fmt.Errorf("%w: unknown provider %q", entity.ErrInvalid, provider)
 	}
@@ -96,6 +101,11 @@ func (s *ChatService) Create(provider, content string) (string, error) {
 	chat, err := newChat(provider, content)
 	if err != nil {
 		return "", err
+	}
+	if prepare != nil {
+		if err := prepare(chat.ID); err != nil {
+			return "", err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

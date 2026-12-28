@@ -34,3 +34,13 @@ func (DryRun) ClosePullRequest(_ context.Context, _ string, pr entity.Created) (
 	pr.DryRun = true
 	return pr, nil
 }
+
+// PullRequestState reads, so demo mode reads real state when the wrapped
+// client can.
+func (d DryRun) PullRequestState(ctx context.Context, repo string, number int) (entity.PullRequestState, error) {
+	status, ok := d.GitHub.(ports.PullRequestStatus)
+	if !ok {
+		return entity.PullRequestState{}, entity.ErrGitHubUnavailable
+	}
+	return status.PullRequestState(ctx, repo, number)
+}

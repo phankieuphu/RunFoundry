@@ -56,6 +56,14 @@ type Options struct {
 	// Supervision is optional; nil leaves out the /api/runs/{id}/supervise
 	// and /api/runs/{id}/supervision endpoints.
 	Supervision ports.SupervisionService
+	// Executions is optional; nil leaves out supervise mode: chat policies,
+	// /api/supervision/validate and the /api/runs/{id}/supervision/
+	// execution, decisions and commands endpoints.
+	Executions ports.SupervisedExecutionService
+	// SupervisionMetrics records live event delivery; Metrics, when set, is
+	// served at GET /api/metrics (behind the auth token like all of /api).
+	SupervisionMetrics ports.SupervisionMetrics
+	Metrics            http.Handler
 	// FullAccess reports that provider CLIs run without sandbox or
 	// permission checks; /api/info shows it.
 	FullAccess bool
@@ -77,6 +85,8 @@ type handler struct {
 	models         ports.ModelCatalog
 	preferences    ports.ModelPreferenceService
 	supervision    ports.SupervisionService
+	executions     ports.SupervisedExecutionService
+	metrics        ports.SupervisionMetrics
 	providerStatus func(context.Context) []ports.ProviderStatus
 	profiles       ProfileManager
 	profileCheck   profileCheck
@@ -98,6 +108,8 @@ func New(host string, options Options) http.Handler {
 		models:         options.Models,
 		preferences:    options.Preferences,
 		supervision:    options.Supervision,
+		executions:     options.Executions,
+		metrics:        options.SupervisionMetrics,
 		providerStatus: options.ProviderStatus,
 		profiles:       options.Profiles,
 		profileCheck:   options.ProfileStatus,
@@ -176,6 +188,23 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("GET /api/runs/{id}/supervision", h.getSupervision)
 		mux.HandleFunc("POST /api/runs/{id}/supervision/retry", h.retrySupervision)
 	}
+	if options.Metrics != nil {
+		mux.Handle("GET /api/metrics", options.Metrics)
+	}
+	if h.metrics == nil {
+		h.metrics = ports.NopSupervisionMetrics{}
+	}
+	if h.executions != nil {
+		mux.HandleFunc("POST /api/supervision/validate", h.validateSupervision)
+		mux.HandleFunc("GET /api/runs/{id}/supervision/execution", h.getExecution)
+		mux.HandleFunc("GET /api/runs/{id}/supervision/decisions", h.listDecisions)
+		mux.HandleFunc("POST /api/runs/{id}/supervision/commands", h.executionCommand)
+		if h.supervision == nil {
+			// Starting a supervised execution of an existing run needs the
+			// supervise endpoint even without activation sessions.
+			mux.HandleFunc("POST /api/runs/{id}/supervise", h.supervise)
+		}
+	}
 	if h.chats != nil {
 		mux.HandleFunc("GET /api/chats", h.listChats)
 		mux.HandleFunc("POST /api/chats", h.createChat)
@@ -185,6 +214,10 @@ func New(host string, options Options) http.Handler {
 		mux.HandleFunc("POST /api/chats/{id}/cancel", h.cancelReply)
 		mux.HandleFunc("PUT /api/chats/{id}/run", h.linkChatRun)
 		mux.HandleFunc("DELETE /api/chats/{id}/run", h.linkChatRun)
+		if h.executions != nil {
+			mux.HandleFunc("GET /api/chats/{id}/supervision", h.getChatSupervision)
+			mux.HandleFunc("PUT /api/chats/{id}/supervision", h.putChatSupervision)
+		}
 	}
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown API endpoint")

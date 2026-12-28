@@ -194,6 +194,11 @@ type startRequest struct {
 	// ModelID is an optional public model ID from /api/models; absent uses
 	// the caller's saved preference.
 	ModelID string `json:"modelId"`
+	// ChatID with Supervise true runs the chat's supervision policy: the
+	// backend snapshots it (SupervisionConfigRevision, when set, must be
+	// the chat's current revision) and supervises the run with it.
+	ChatID                    string `json:"chatId"`
+	SupervisionConfigRevision *int64 `json:"supervisionConfigRevision"`
 }
 
 // startResponse keeps the original {"id"} envelope and adds the run's
@@ -204,6 +209,9 @@ type startResponse struct {
 	SelectedModelID string            `json:"selectedModelId,omitempty"`
 	EffectiveModels map[string]string `json:"effectiveModels,omitempty"`
 	Supervision     *supervisionJSON  `json:"supervision,omitempty"`
+	// Execution is the supervised execution of a run started with a chat's
+	// supervision policy.
+	Execution *executionJSON `json:"execution,omitempty"`
 }
 
 func (h *handler) info(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +265,39 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnprocessableEntity, codeInvalidModel, "model selection is not available")
 		return
 	}
+	// A chat's supervision policy is resolved and checked against the
+	// workflow before the run starts, and replaces the AI supervisor.
+	var policy *entity.StoredSupervisionConfig
+	supervise := request.Supervise != nil && *request.Supervise
+	if request.ChatID != "" || request.SupervisionConfigRevision != nil {
+		switch {
+		case h.executions == nil || h.chats == nil:
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervise mode is not available")
+			return
+		case request.ChatID == "":
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervisionConfigRevision needs chatId")
+			return
+		case !supervise && request.SupervisionConfigRevision != nil:
+			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervisionConfigRevision needs supervise: true")
+			return
+		}
+		if supervise {
+			if _, err := h.chats.Get(request.ChatID); err != nil {
+				apiError(w, err)
+				return
+			}
+			revision := int64(0)
+			if request.SupervisionConfigRevision != nil {
+				revision = *request.SupervisionConfigRevision
+			}
+			stored, err := h.executions.ResolveRunConfig(r.Context(), principalOf(r), request.ChatID, revision, definition)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			policy = &stored
+		}
+	}
 	id, err := h.service.StartWith(definition, entity.RunInput{
 		Model: model,
 		Brief: brief, Workspace: request.Workspace,
@@ -264,8 +305,8 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		JiraProject: request.JiraProject, JiraIssues: request.JiraIssues,
 		GitHubAccount: request.GitHubAccount, Profiles: request.Profiles,
 		SignalGroups: request.SignalGroups, SignalAllowWrites: request.SignalAllowWrites,
-		Supervise:    request.Supervise != nil && *request.Supervise,
-		Unsupervised: request.Supervise != nil && !*request.Supervise,
+		Supervise:    supervise && policy == nil,
+		Unsupervised: (request.Supervise != nil && !*request.Supervise) || policy != nil,
 	})
 	if err != nil {
 		if isModelError(err) {
@@ -276,7 +317,24 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := startResponse{ID: id}
-	if h.preferences == nil && h.supervision == nil {
+	if policy != nil {
+		execution, _, err := h.executions.Attach(r.Context(), principalOf(r), id, *policy)
+		if err != nil {
+			// Never leave a run going without the supervision it was
+			// started with.
+			if cerr := h.service.Cancel(id); cerr != nil && !errors.Is(cerr, entity.ErrState) {
+				log.Printf("cancel run %s after its supervision failed to start: %v", id, cerr)
+			}
+			apiError(w, err)
+			return
+		}
+		result := toExecutionJSON(execution)
+		response.Execution = &result
+		if err := h.chats.LinkRun(request.ChatID, id); err != nil {
+			log.Printf("link chat %s to supervised run %s: %v", request.ChatID, id, err)
+		}
+	}
+	if h.preferences == nil && h.supervision == nil && policy == nil {
 		writeJSON(w, http.StatusCreated, response)
 		return
 	}
@@ -300,6 +358,9 @@ func (h *handler) getRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) cancelRun(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "cancel") {
+		return
+	}
 	if err := h.service.Cancel(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
@@ -308,6 +369,9 @@ func (h *handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) pauseRun(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "pause") {
+		return
+	}
 	if err := h.service.Pause(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
@@ -316,6 +380,9 @@ func (h *handler) pauseRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) resumeRun(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "resume") {
+		return
+	}
 	if err := h.service.Resume(r.PathValue("id")); err != nil {
 		actionError(w, err)
 		return
@@ -324,6 +391,9 @@ func (h *handler) resumeRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) retryRun(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "retry") {
+		return
+	}
 	// ?step= retries that one step and the steps that need it; without it,
 	// every unfinished step. ?resendSignal=true confirms sending a Signal
 	// message again that was, or may have been, delivered already.
@@ -360,6 +430,9 @@ type reviseRequest struct {
 // reviseStep asks a succeeded agent step to change its output as the message
 // says; the steps that need it run again after it.
 func (h *handler) reviseStep(w http.ResponseWriter, r *http.Request) {
+	if h.guardRunControl(w, r, "revise") {
+		return
+	}
 	var request reviseRequest
 	if !decodeJSON(w, r, &request) {
 		return

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -36,6 +37,9 @@ type chatJSON struct {
 type createChatRequest struct {
 	Provider string `json:"provider"`
 	Content  string `json:"content"`
+	// Supervision is an optional supervise-mode policy; omitted keeps the
+	// original request and {"id"} response.
+	Supervision json.RawMessage `json:"supervision"`
 }
 
 type sendMessageRequest struct {
@@ -63,6 +67,10 @@ func (h *handler) listChats(w http.ResponseWriter, r *http.Request) {
 func (h *handler) createChat(w http.ResponseWriter, r *http.Request) {
 	var request createChatRequest
 	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if present(request.Supervision) {
+		h.createSupervisedChat(w, r, request)
 		return
 	}
 	id, err := h.chats.Create(request.Provider, request.Content)

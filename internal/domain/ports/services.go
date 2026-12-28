@@ -40,6 +40,11 @@ type RunService interface {
 	// may have sent, its message is only sent again with resendSignal;
 	// otherwise it returns entity.ErrSignalResendUnconfirmed.
 	RetryStep(id, step string, resendSignal bool) error
+	// CorrectStep runs agent step of a stopped run again with a correction
+	// instruction (in its CLI session when it kept one), then every step
+	// that needs it, as the AI supervisor's retry does. Only agent steps
+	// can be corrected; the step's prerequisites must have succeeded.
+	CorrectStep(id, step, instruction string) error
 	// Revise asks an agent step that already succeeded to change its output
 	// as message says, then runs every step after it that needs it again.
 	// The step resumes its CLI session when it kept one; otherwise it gets
@@ -88,6 +93,10 @@ type ChatService interface {
 	Providers() []string
 	// Create starts a chat with its first message and returns its ID.
 	Create(provider, content string) (string, error)
+	// CreateWith is Create that first calls prepare with the new chat's ID;
+	// when prepare fails nothing is created. It lets data that belongs to
+	// the chat, such as its supervision policy, be stored first.
+	CreateWith(provider, content string, prepare func(chatID string) error) (string, error)
 	// RecordExchange saves an already generated workflow assistant reply.
 	RecordExchange(id, provider, content, reply string) (string, error)
 	// Send adds a user message and starts generating the reply.

@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: RunFoundry model selection and supervision API
-  version: 1.2.0
+  version: 1.3.0
   description: >
     Contract for the model catalog, model preferences, run model snapshots,
-    run supervision and runtime info endpoints. Other RunFoundry endpoints are
+    run supervision, supervise mode (chat supervision policies, supervised
+    execution, decisions and commands) and runtime info endpoints. Other RunFoundry endpoints are
     described in docs/api.md. All responses use Cache-Control no-store. All
     timestamps are UTC RFC 3339. Model identifiers are opaque.
 servers:
@@ -97,6 +98,17 @@ paths:
                   additionalProperties: { type: string }
                 modelId: { type: string, description: "Optional; absent uses the saved preference" }
                 supervise: { type: boolean }
+                chatId:
+                  type: string
+                  description: >
+                    With supervise true, run the chat's supervision policy: it is
+                    checked against the workflow's steps, snapshotted immutably
+                    for the run, replaces the AI supervisor, and the chat is
+                    linked to the run. Requires a signed-in principal.
+                supervisionConfigRevision:
+                  type: integer
+                  minimum: 1
+                  description: Optional; must be the chat's current policy revision (409 STALE_REVISION otherwise). Needs chatId and supervise true.
       responses:
         "201":
           description: Run started
@@ -113,8 +125,13 @@ paths:
                     type: object
                     additionalProperties: { type: string }
                   supervision: { $ref: "#/components/schemas/Supervision" }
-        "400": { description: "Invalid request (legacy error body without code)" }
-        "409": { description: "Another run is executing (legacy error body without code)" }
+                  execution:
+                    $ref: "#/components/schemas/SupervisedExecution"
+                    description: Present when the run was started with a chat's supervision policy.
+        "400": { description: "Invalid request (legacy error body without code; chatId errors use APIError)" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "Another run is executing (legacy error body), or STALE_REVISION (APIError)" }
         "422": { $ref: "#/components/responses/Error" }
   /api/runs/{id}:
     parameters:
@@ -141,22 +158,36 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string } }
     post:
       summary: Turn the supervisor on for an existing run
+      description: >
+        An empty body activates the AI supervisor (activation sessions). A body
+        with chatId (and optionally supervisionConfigRevision) or an inline
+        config instead starts a supervised execution of the run with that
+        policy; the response then also carries the execution. Linking a chat
+        to a run never does this on its own.
       requestBody:
         required: false
         content:
           application/json:
-            schema: { type: object, additionalProperties: false }
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                chatId: { type: string }
+                supervisionConfigRevision: { type: integer, minimum: 1 }
+                config: { $ref: "#/components/schemas/SupervisionConfigDraft" }
       responses:
         "200":
-          description: Repeated request; the existing session
+          description: Repeated request; the existing session (and execution)
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Supervision" }
+              schema: { $ref: "#/components/schemas/SuperviseResponse" }
         "202":
-          description: New session
+          description: New session, or new supervised execution
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Supervision" }
+              schema: { $ref: "#/components/schemas/SuperviseResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -198,6 +229,207 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+  /api/chats:
+    post:
+      summary: Create a chat (supervision extension; see docs/api.md for the rest)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, content]
+              properties:
+                provider: { type: string }
+                content: { type: string }
+                supervision:
+                  $ref: "#/components/schemas/SupervisionConfigDraft"
+                  description: >
+                    Optional. Validated before the chat exists and stored with it;
+                    when refused, no chat is created. An enabled policy needs a
+                    signed-in principal. Omitted keeps the original {"id"} response.
+      responses:
+        "201":
+          description: Chat created. Without supervision the body is {"id"}.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [id]
+                    properties:
+                      id: { type: string }
+                  - $ref: "#/components/schemas/SupervisedChat"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/chats/{id}/supervision:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: The chat's newest supervision policy
+      responses:
+        "200":
+          description: Policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChatSupervision" }
+        "404":
+          description: CHAT_NOT_FOUND, or SUPERVISION_NOT_FOUND when the chat has no policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
+    put:
+      summary: Store the next revision of the chat's policy (for runs started afterwards)
+      description: Runs already started keep their immutable snapshot. Requires a signed-in principal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedRevision, config]
+              properties:
+                expectedRevision: { type: integer, minimum: 0, description: "The current revision; 0 when the chat has none" }
+                config: { $ref: "#/components/schemas/SupervisionConfigDraft" }
+      responses:
+        "200":
+          description: Stored revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChatSupervision" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/supervision/validate:
+    post:
+      summary: Validate a policy draft without storing or running it
+      description: >
+        Partial drafts get the documented defaults. With workflowId, step
+        references (steps.<id>.*) are checked against the workflow. Needs no
+        sign-in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                workflowId: { type: string }
+                config: { $ref: "#/components/schemas/SupervisionConfigDraft" }
+      responses:
+        "200":
+          description: Validation result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationResult" }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}/supervision/execution:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      summary: The run's supervised execution
+      responses:
+        "200":
+          description: Execution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupervisedExecution" }
+        "404":
+          description: RUN_NOT_FOUND, or SUPERVISION_NOT_FOUND for a run without a supervised execution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIError" }
+  /api/runs/{id}/supervision/decisions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      - { name: cursor, in: query, schema: { type: string }, description: "nextCursor of the previous page" }
+    get:
+      summary: Decision history, newest first (stable cursor pagination on time and ID)
+      responses:
+        "200":
+          description: A page of decisions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SupervisorDecision" }
+                  nextCursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/runs/{id}/supervision/commands:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Stop, continue, retry, resume, or resolve an intervention
+      description: >
+        Requires a principal allowed to manage the run, the current revision
+        and a unique requestId. Repeating an identical request returns the
+        original result; reusing a requestId with other content is refused
+        with IDEMPOTENCY_CONFLICT. resolve needs interventionId and one of the
+        intervention's availableResolutions. continue is only available inside
+        a while loop: workflow steps are all required, so it never skips one.
+        Manual retries do not use the automatic retry budget.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command, expectedRevision, requestId]
+              properties:
+                command: { $ref: "#/components/schemas/ExecutionCommand" }
+                stepId: { type: string, description: "retry: the step (default: the current step)" }
+                expectedRevision: { type: integer, minimum: 1 }
+                requestId: { type: string, maxLength: 128 }
+                reason: { type: string, maxLength: 1000 }
+                interventionId: { type: string }
+                resolution: { type: string, enum: [retry_step, recheck, recheck_approval, skip_step, stop] }
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, requestId, execution]
+                properties:
+                  accepted: { type: boolean }
+                  requestId: { type: string }
+                  execution: { $ref: "#/components/schemas/SupervisedExecution" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/metrics:
+    get:
+      summary: Prometheus metrics (text exposition format 0.0.4)
+      description: >
+        supervision_decisions_total, supervision_decision_duration_seconds,
+        supervision_retries_total, supervision_retry_exhausted_total,
+        supervision_interventions_total, supervision_intervention_duration_seconds,
+        supervision_recovery_total, supervision_duplicate_operations_prevented_total,
+        supervision_safety_blocks_total, supervision_jobs_pending and
+        supervision_event_delivery_duration_seconds. Protected by the auth token like the rest of /api.
+      responses:
+        "200":
+          description: Metrics
+          content:
+            text/plain:
+              schema: { type: string }
+        "401": { description: "Missing or wrong bearer token" }
   /api/runs/{id}/events:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -205,7 +437,15 @@ paths:
       summary: >
         SSE stream. Events: snapshot (the run, including supervision), text,
         and supervision.updated (a Supervision object) after each snapshot
-        whose supervision changed.
+        whose supervision changed. For a run with a supervised execution, also
+        supervision.execution.updated (data: SupervisedExecution, once per
+        revision), supervision.retry.scheduled, supervision.intervention.required
+        (data: Intervention), supervision.intervention.resolved (data: {id}),
+        supervision.decision.created and supervision.decision.updated (data:
+        SupervisorDecision), each wrapped in a SupervisionEvent envelope.
+        Decisions that existed when the stream opened are not sent: fetch the
+        execution and decisions after (re)connecting, drop stale revisions and
+        deduplicate by eventId.
       responses:
         "200":
           description: text/event-stream
@@ -258,6 +498,273 @@ components:
         revision: { type: integer, minimum: 0 }
         updatedAt: { type: [string, "null"], format: date-time }
         errorCode: { type: string }
+    SupervisionConfigDraft:
+      type: object
+      additionalProperties: false
+      description: >
+        A supervision policy. Every field is optional in a draft: missing
+        fields get the defaults shown. Unknown keys are refused (keys that ask
+        for code, such as script or eval, as UNSAFE_EXPRESSION).
+      properties:
+        schemaVersion: { type: integer, enum: [1], default: 1 }
+        enabled: { type: boolean, default: false }
+        instructions: { type: string, maxLength: 4000, default: "" }
+        decisionMode:
+          type: string
+          enum: [rules, hybrid]
+          default: rules
+          description: >
+            hybrid asks the AI supervisor's provider to diagnose failures that neither
+            safety restrictions, rules nor defaults resolve; only an inconclusive
+            diagnosis (an error, an invalid or low-confidence answer) or one that
+            concludes a person must act pauses. The safety guard checks every proposal.
+        rules:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/SupervisionRule" }
+          default: []
+        retryPolicy: { $ref: "#/components/schemas/RetryPolicy" }
+        limits: { $ref: "#/components/schemas/ExecutionLimits" }
+        requestedCapabilities:
+          type: array
+          items: { type: string, enum: [auto_fix, metadata_fix, conflict_resolution] }
+          default: []
+          description: >
+            User intent. The effective capabilities are the requested ones the
+            deployment grants (RUNFOUNDRY_SUPERVISION_CAPABILITIES; by default
+            auto_fix and metadata_fix, none with live full-access providers;
+            conflict_resolution never). fix_and_retry needs auto_fix (agent
+            steps) or metadata_fix (rejected pull request or issue text).
+    SupervisionConfig:
+      allOf:
+        - $ref: "#/components/schemas/SupervisionConfigDraft"
+        - type: object
+          required: [schemaVersion, enabled, instructions, decisionMode, rules, retryPolicy, limits, requestedCapabilities]
+    RetryPolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        maxRetries: { type: integer, minimum: 0, maximum: 10, default: 3, description: "Retries after the first attempt" }
+        initialDelaySeconds: { type: integer, minimum: 0, default: 5 }
+        maxDelaySeconds: { type: integer, maximum: 3600, default: 300, description: "At least initialDelaySeconds; provider-mandated waits may exceed it" }
+        backoff: { type: string, enum: [fixed, linear, exponential], default: exponential }
+        eligibleErrors:
+          type: array
+          items: { type: string, enum: [network_timeout, rate_limited, server_error] }
+          default: [network_timeout, rate_limited, server_error]
+        fallback: { type: string, enum: [pause, stop], default: pause }
+    ExecutionLimits:
+      type: object
+      additionalProperties: false
+      properties:
+        maxLoopIterations: { type: integer, minimum: 1, maximum: 1000, default: 100, description: "Aggregate budget across all loops" }
+        executionTimeoutSeconds: { type: integer, minimum: 60, maximum: 86400, default: 3600 }
+        interventionTimeoutSeconds: { type: integer, minimum: 60, maximum: 604800, default: 86400 }
+    SupervisionRule:
+      oneOf:
+        - $ref: "#/components/schemas/ConditionalRule"
+        - $ref: "#/components/schemas/LoopRule"
+      discriminator:
+        propertyName: type
+        mapping:
+          if: "#/components/schemas/ConditionalRule"
+          while: "#/components/schemas/LoopRule"
+    ConditionalRule:
+      type: object
+      additionalProperties: false
+      required: [id, type, condition, then]
+      properties:
+        id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+        type: { type: string, const: if }
+        condition: { $ref: "#/components/schemas/Expression" }
+        then: { $ref: "#/components/schemas/RuleActions" }
+        elseIf:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required: [condition, then]
+            properties:
+              condition: { $ref: "#/components/schemas/Expression" }
+              then: { $ref: "#/components/schemas/RuleActions" }
+        else: { $ref: "#/components/schemas/RuleActions" }
+    LoopRule:
+      type: object
+      additionalProperties: false
+      required: [id, type, condition, maxIterations, timeoutSeconds, body]
+      description: The body must contain a wait.
+      properties:
+        id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+        type: { type: string, const: while }
+        condition: { $ref: "#/components/schemas/Expression" }
+        maxIterations: { type: integer, minimum: 1, description: "At most limits.maxLoopIterations" }
+        timeoutSeconds: { type: integer, minimum: 1, description: "At most limits.executionTimeoutSeconds" }
+        body: { $ref: "#/components/schemas/RuleActions" }
+    RuleActions:
+      type: array
+      maxItems: 10
+      items:
+        type: object
+        additionalProperties: false
+        required: [action]
+        properties:
+          action:
+            type: string
+            enum: [retry, fix_and_retry, continue, wait, pause, stop, refreshChecks]
+            description: refreshChecks is only allowed in a while body.
+          seconds: { type: integer, minimum: 1, maximum: 3600, description: "wait only" }
+    Expression:
+      description: >
+        Exactly one of all, any, not, or a comparison. At most 8 levels and 64
+        parts. Fields: step.id, step.status, step.output, step.required,
+        error.category, error.message, retry.count, retry.max, loop.iteration,
+        pr.number, pr.status (open, closed, merged), pr.mergeable, pr.merged,
+        pr.reviewDecision (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or
+        empty), ci.status (pending, success, failure, none), ci.failedChecks,
+        steps.<stepId>.status, steps.<stepId>.output. pr.* and ci.* are read
+        (read-only, gh pr view) for the run's pull request: the one a
+        create_pull_request step opened, else the one a read_pull_request
+        step reads. A field without a value (no pull request, or the read
+        failed) makes the supervisor pause instead of guessing; exists tests
+        presence.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [all]
+          properties:
+            all: { type: array, minItems: 1, items: { $ref: "#/components/schemas/Expression" } }
+        - type: object
+          additionalProperties: false
+          required: [any]
+          properties:
+            any: { type: array, minItems: 1, items: { $ref: "#/components/schemas/Expression" } }
+        - type: object
+          additionalProperties: false
+          required: [not]
+          properties:
+            not: { $ref: "#/components/schemas/Expression" }
+        - type: object
+          additionalProperties: false
+          required: [field, operator]
+          properties:
+            field: { type: string }
+            operator: { type: string, enum: [eq, ne, gt, gte, lt, lte, contains, startsWith, endsWith, in, exists] }
+            value:
+              description: String, number, boolean, or (for in) a list of them; at most 1024 bytes.
+    PolicyIssue:
+      type: object
+      required: [path, code, message]
+      properties:
+        path: { type: string, example: "rules[0].condition.field" }
+        code:
+          type: string
+          enum: [REQUIRED, UNKNOWN_FIELD, UNKNOWN_OPERATOR, TYPE_MISMATCH, UNKNOWN_ACTION, UNKNOWN_STEP, OUT_OF_RANGE,
+            TOO_COMPLEX, UNSAFE_EXPRESSION, UNSUPPORTED_SCHEMA_VERSION, INVALID_VALUE, DUPLICATE_ID]
+        message: { type: string }
+    ValidationResult:
+      type: object
+      required: [valid, errors, warnings]
+      properties:
+        valid: { type: boolean }
+        errors: { type: array, items: { $ref: "#/components/schemas/PolicyIssue" } }
+        warnings: { type: array, items: { $ref: "#/components/schemas/PolicyIssue" } }
+    SupervisedChat:
+      type: object
+      required: [id, provider, runId, supervision]
+      properties:
+        id: { type: string }
+        provider: { type: string }
+        runId: { type: [string, "null"] }
+        supervision:
+          type: object
+          required: [enabled, configId, revision]
+          properties:
+            enabled: { type: boolean }
+            configId: { type: string, format: uuid }
+            revision: { type: integer, minimum: 1 }
+    ChatSupervision:
+      type: object
+      required: [chatId, configId, revision, config, createdBy, createdAt]
+      properties:
+        chatId: { type: string }
+        configId: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        config: { $ref: "#/components/schemas/SupervisionConfig" }
+        createdBy: { type: string, description: "The principal (shared-token principals cannot be told apart), or anonymous for a disabled policy" }
+        createdAt: { type: string, format: date-time }
+    ExecutionStatus:
+      type: string
+      enum: [pending, running, retrying, waiting, paused, stopped, completed, failed]
+    ExecutionCommand:
+      type: string
+      enum: [stop, continue, retry, resume, resolve]
+    SupervisorAction:
+      type: string
+      enum: [retry, fix_and_retry, continue, wait, pause, stop]
+    Intervention:
+      type: object
+      required: [id, reason, message, availableResolutions, deadlineAt]
+      properties:
+        id: { type: string }
+        reason: { type: string, description: "A failure category, retry_exhausted, execution_timeout, loop_limit, retry_rejected or run_paused" }
+        createdAt: { type: string, format: date-time }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: { type: string }
+          description: Sanitized evidence (stepId, errorCategory, error).
+        availableResolutions:
+          type: array
+          items: { type: string, enum: [retry_step, recheck, recheck_approval, skip_step, stop] }
+        deadlineAt: { type: string, format: date-time, description: "When it passes unresolved, the workflow stops" }
+    SupervisedExecution:
+      type: object
+      required: [runId, status, revision, currentStepId, retryCount, loopIteration, nextAttemptAt, allowedCommands, intervention, updatedAt]
+      properties:
+        runId: { type: string }
+        status: { $ref: "#/components/schemas/ExecutionStatus" }
+        revision: { type: integer, minimum: 1 }
+        currentStepId: { type: [string, "null"] }
+        retryCount: { type: integer, minimum: 0 }
+        loopIteration: { type: integer, minimum: 0 }
+        nextAttemptAt: { type: [string, "null"], format: date-time }
+        allowedCommands:
+          type: array
+          items: { $ref: "#/components/schemas/ExecutionCommand" }
+        intervention:
+          oneOf:
+            - $ref: "#/components/schemas/Intervention"
+            - type: "null"
+        updatedAt: { type: string, format: date-time }
+    SupervisorDecision:
+      type: object
+      required: [id, runId, stepId, action, source, explanation, errorCategory, outcome, createdAt]
+      properties:
+        id: { type: string }
+        runId: { type: string }
+        stepId: { type: [string, "null"] }
+        action: { $ref: "#/components/schemas/SupervisorAction" }
+        source: { type: string, enum: [rule, default, ai, human, safety] }
+        explanation: { type: string }
+        errorCategory: { type: [string, "null"] }
+        outcome: { type: string, enum: [pending, succeeded, failed, blocked] }
+        createdAt: { type: string, format: date-time }
+    SuperviseResponse:
+      allOf:
+        - $ref: "#/components/schemas/Supervision"
+        - type: object
+          properties:
+            execution: { $ref: "#/components/schemas/SupervisedExecution" }
+    SupervisionEvent:
+      type: object
+      required: [eventId, runId, revision, occurredAt, data]
+      properties:
+        eventId: { type: string }
+        runId: { type: string }
+        revision: { type: integer }
+        occurredAt: { type: string, format: date-time }
+        data: {}
     RuntimeInfo:
       type: object
       required: [live, fullAccess, providers, signedIn]
@@ -277,6 +784,11 @@ components:
         error: { type: string }
         code:
           type: string
-          enum: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, RUN_NOT_FOUND, RUN_NOT_ELIGIBLE, STALE_REVISION,
-            INVALID_MODEL, MODEL_UNAVAILABLE, MODEL_INCOMPATIBLE, PROVIDER_UNAVAILABLE, INTERNAL_ERROR]
+          enum: [INVALID_REQUEST, UNAUTHORIZED, FORBIDDEN, RUN_NOT_FOUND, CHAT_NOT_FOUND, RUN_NOT_ELIGIBLE, STALE_REVISION,
+            INVALID_MODEL, MODEL_UNAVAILABLE, MODEL_INCOMPATIBLE, PROVIDER_UNAVAILABLE, INTERNAL_ERROR,
+            ACTION_FORBIDDEN, INVALID_TRANSITION, IDEMPOTENCY_CONFLICT, INVALID_POLICY, UNSAFE_EXPRESSION, SUPERVISION_NOT_FOUND]
         requestId: { type: string }
+        details:
+          type: array
+          items: { $ref: "#/components/schemas/PolicyIssue" }
+          description: Validation findings for INVALID_POLICY and UNSAFE_EXPRESSION.

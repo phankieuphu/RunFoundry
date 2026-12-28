@@ -789,6 +789,51 @@ func (s *RunService) RetryStep(id, step string, resendSignal bool) error {
 	return s.launch(run, nil, only, nil, sentSignals(run, index))
 }
 
+// CorrectStep implements ports.RunService: it runs an agent step of a
+// stopped run again with a correction instruction, the same way the AI
+// supervisor's retry does, then every step that needs it.
+func (s *RunService) CorrectStep(id, step, instruction string) error {
+	instruction = strings.TrimSpace(instruction)
+	if instruction == "" || len(instruction) > maxInstructionBytes {
+		return fmt.Errorf("%w: a correction needs an instruction of at most 4 KiB", entity.ErrInvalid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	if !resumable(run.State) {
+		return fmt.Errorf("%w: only a stopped run can be corrected", entity.ErrState)
+	}
+	index := slices.IndexFunc(run.Definition.Steps, func(candidate entity.Step) bool { return candidate.ID == step })
+	if index < 0 {
+		return fmt.Errorf("%w: run has no step %q", entity.ErrInvalid, step)
+	}
+	target := run.Definition.Steps[index]
+	if target.Uses != "" || target.IsGitHub() || target.IsJira() || target.IsSignal() {
+		return fmt.Errorf("%w: only agent steps can be corrected", entity.ErrInvalid)
+	}
+	outputs := run.Outputs()
+	for _, need := range run.Definition.Prerequisites(index) {
+		if _, done := outputs[need]; !done {
+			return fmt.Errorf("%w: step %q needs %q, which has not succeeded", entity.ErrState, step, need)
+		}
+	}
+	if err := s.validateSteps(run.Definition, true); err != nil {
+		return err
+	}
+	only := downstream(run.Definition, index)
+	if err := uncertainError(signalUncertain(run, only, index)); err != nil {
+		return err
+	}
+	previous := ""
+	if last := lastAttemptIndex(run, index); last >= 0 {
+		previous = run.Attempts[last].Output
+	}
+	return s.launch(run, nil, only, map[int]revision{index: {instruction: instruction, output: previous}}, sentSignals(run, index))
+}
+
 // Revise runs succeeded agent step again with the user's message, so the
 // step changes its output instead of starting over, then reruns every step
 // that needs it.
