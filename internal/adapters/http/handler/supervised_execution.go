@@ -95,6 +95,10 @@ type decisionJSON struct {
 	ErrorCategory *string   `json:"errorCategory"`
 	Outcome       string    `json:"outcome"`
 	CreatedAt     time.Time `json:"createdAt"`
+	// Actor is who decided (a person, or the supervisor); InitiatedBy the
+	// person on whose authority the execution ran. Both are optional.
+	Actor       *auditActorJSON `json:"actor,omitempty"`
+	InitiatedBy *auditActorJSON `json:"initiatedBy,omitempty"`
 }
 
 type decisionsJSON struct {
@@ -157,6 +161,90 @@ func toExecutionJSON(e entity.SupervisedExecution) executionJSON {
 	return result
 }
 
+// executionFor is the execution as caller sees it: the commands and
+// resolutions offered are those the caller's permissions allow. Without a
+// caller (no identities) the state alone decides.
+func executionFor(caller *entity.Principal, e entity.SupervisedExecution) executionJSON {
+	result := toExecutionJSON(e)
+	if caller == nil {
+		return result
+	}
+	result.AllowedCommands = entity.PermittedCommands(*caller, e)
+	if result.Intervention != nil {
+		result.Intervention.AvailableResolutions = entity.PermittedResolutions(*caller, e)
+	}
+	return result
+}
+
+func (h *handler) executionView(r *http.Request, e entity.SupervisedExecution) executionJSON {
+	if caller, ok := callerOf(r); ok {
+		return executionFor(&caller, e)
+	}
+	return executionFor(nil, e)
+}
+
+// actorLabels names the actors that are not individual users.
+func actorLabel(id string) string {
+	switch entity.PrincipalKindOf(id) {
+	case entity.PrincipalLocal:
+		return "Local user"
+	case entity.PrincipalSharedToken:
+		return "Shared token"
+	case entity.PrincipalUser:
+		return "Unknown user"
+	}
+	switch id {
+	case "supervisor", "system:supervisor":
+		return "Supervisor"
+	case "run-controls":
+		return "Run controls"
+	case "system:scheduler":
+		return "Scheduler"
+	}
+	return "System"
+}
+
+// actorNames resolves stored actor IDs to display attribution, once per
+// ID. Historical actors keep their original identity.
+type actorNames struct {
+	identity ports.IdentityService
+	cache    map[string]auditActorJSON
+}
+
+func (n *actorNames) actor(ctx context.Context, id string, snapshot *entity.AuditActor) *auditActorJSON {
+	if id == "" {
+		return nil
+	}
+	if snapshot != nil {
+		result := toAuditActorJSON(*snapshot)
+		return &result
+	}
+	if cached, ok := n.cache[id]; ok {
+		return &cached
+	}
+	actor := entity.AuditActor{ID: id, Type: entity.PrincipalKindOf(id), DisplayName: actorLabel(id)}
+	if n.identity != nil && actor.Type == entity.PrincipalUser {
+		if named, err := n.identity.ActorName(ctx, id); err == nil {
+			actor = named
+		}
+	}
+	result := toAuditActorJSON(actor)
+	if n.cache == nil {
+		n.cache = make(map[string]auditActorJSON)
+	}
+	n.cache[id] = result
+	return &result
+}
+
+func (n *actorNames) decision(ctx context.Context, d entity.SupervisorDecision) decisionJSON {
+	result := toDecisionJSON(d)
+	result.Actor = n.actor(ctx, d.Actor, d.ActorSnapshot)
+	if d.InitiatedBy != "" && d.InitiatedBy != d.Actor {
+		result.InitiatedBy = n.actor(ctx, d.InitiatedBy, nil)
+	}
+	return result
+}
+
 func toDecisionJSON(d entity.SupervisorDecision) decisionJSON {
 	return decisionJSON{ID: d.ID, RunID: d.RunID, StepID: optional(d.StepID), Action: d.Action, Source: d.Source,
 		Explanation: d.Explanation, ErrorCategory: optional(d.ErrorCategory), Outcome: d.Outcome, CreatedAt: d.CreatedAt.UTC()}
@@ -176,6 +264,9 @@ func present(raw json.RawMessage) bool {
 // validated first, then the chat and the policy are stored in one
 // transaction, so neither exists without the other.
 func (h *handler) createSupervisedChat(w http.ResponseWriter, r *http.Request, request createChatRequest) {
+	if !h.permit(w, r, entity.PermPolicyWrite, "chat", "") {
+		return
+	}
 	if h.executions == nil {
 		writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervise mode is not available")
 		return
@@ -283,7 +374,7 @@ func (h *handler) getExecution(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toExecutionJSON(execution))
+	writeJSON(w, http.StatusOK, h.executionView(r, execution))
 }
 
 func (h *handler) listDecisions(w http.ResponseWriter, r *http.Request) {
@@ -303,8 +394,9 @@ func (h *handler) listDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := decisionsJSON{Items: make([]decisionJSON, 0, len(items)), NextCursor: optional(next)}
+	names := &actorNames{identity: h.identity}
 	for _, item := range items {
-		result.Items = append(result.Items, toDecisionJSON(item))
+		result.Items = append(result.Items, names.decision(r.Context(), item))
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -322,11 +414,21 @@ func (h *handler) executionCommand(w http.ResponseWriter, r *http.Request) {
 		Command: request.Command, StepID: strings.TrimSpace(request.StepID), ExpectedRevision: *request.ExpectedRevision,
 		RequestID: strings.TrimSpace(request.RequestID), Reason: request.Reason, InterventionID: request.InterventionID, Resolution: request.Resolution,
 	})
+	caller, identified := callerOf(r)
 	if err != nil {
+		if identified && h.identity != nil && errors.Is(err, entity.ErrPermissionDenied) {
+			// The service refused on the execution's current state; the
+			// denial is audited like a route denial.
+			h.identity.RecordDenied(r.Context(), caller, "supervision."+request.Command, "run", r.PathValue("id"), "permission_denied")
+		}
 		apiError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, commandResponse{Accepted: result.Accepted, RequestID: result.RequestID, Execution: toExecutionJSON(result.Execution)})
+	if identified && h.identity != nil {
+		h.identity.RecordAllowed(r.Context(), caller, "supervision."+request.Command, "run", r.PathValue("id"),
+			map[string]string{"revision": strconv.FormatInt(result.Execution.Revision, 10), "requestId": result.RequestID})
+	}
+	writeJSON(w, http.StatusAccepted, commandResponse{Accepted: result.Accepted, RequestID: result.RequestID, Execution: h.executionView(r, result.Execution)})
 }
 
 // superviseWithPolicy starts a supervised execution of an existing run
@@ -364,6 +466,11 @@ func (h *handler) superviseWithPolicy(w http.ResponseWriter, r *http.Request, re
 			writeAPIError(w, http.StatusBadRequest, codeInvalidRequest, "supervisionConfigRevision needs chatId")
 			return
 		}
+		// An inline policy is new policy: operators use approved (saved)
+		// chat policies instead.
+		if !h.permit(w, r, entity.PermPolicyWrite, "run", runID) {
+			return
+		}
 		var config entity.SupervisionConfig
 		config, err = h.executions.PrepareChatConfig(r.Context(), principal, request.Config)
 		stored = entity.StoredSupervisionConfig{Config: config}
@@ -381,7 +488,7 @@ func (h *handler) superviseWithPolicy(w http.ResponseWriter, r *http.Request, re
 	if current := h.supervisionOf(r, runID); current != nil {
 		response.supervisionJSON = *current
 	}
-	result := toExecutionJSON(execution)
+	result := h.executionView(r, execution)
 	response.Execution = &result
 	status := http.StatusOK
 	if created {
@@ -440,6 +547,17 @@ type executionEvents struct {
 	// metrics, when set, records how long a change took to reach the
 	// stream.
 	metrics ports.SupervisionMetrics
+	// caller, when set, narrows the offered commands; the stream's
+	// identity check updates it when the caller's permissions change.
+	caller *entity.Principal
+	names  *actorNames
+}
+
+func (e *executionEvents) decision(ctx context.Context, d entity.SupervisorDecision) decisionJSON {
+	if e.names == nil {
+		e.names = &actorNames{}
+	}
+	return e.names.decision(ctx, d)
 }
 
 func (e *executionEvents) next(ctx context.Context) []namedEvent {
@@ -454,7 +572,7 @@ func (e *executionEvents) next(ctx context.Context) []namedEvent {
 	revisionID := e.runID + ":" + strconv.FormatInt(execution.Revision, 10)
 	if e.last == nil || execution.Revision > e.last.Revision {
 		prev := e.last
-		events = append(events, namedEvent{"supervision.execution.updated", envelope("execution:"+revisionID, toExecutionJSON(execution))})
+		events = append(events, namedEvent{"supervision.execution.updated", envelope("execution:"+revisionID, executionFor(e.caller, execution))})
 		if e.metrics != nil && prev != nil {
 			e.metrics.EventDelivered("supervision.execution.updated", time.Since(execution.UpdatedAt))
 		}
@@ -463,7 +581,7 @@ func (e *executionEvents) next(ctx context.Context) []namedEvent {
 			events = append(events, namedEvent{"supervision.retry.scheduled", envelope("retry:"+revisionID, data)})
 		}
 		if i := execution.Intervention; i != nil && (prev == nil || prev.Intervention == nil || prev.Intervention.ID != i.ID) {
-			events = append(events, namedEvent{"supervision.intervention.required", envelope("intervention:"+i.ID+":required", toExecutionJSON(execution).Intervention)})
+			events = append(events, namedEvent{"supervision.intervention.required", envelope("intervention:"+i.ID+":required", executionFor(e.caller, execution).Intervention)})
 		}
 		if prev != nil && prev.Intervention != nil && (execution.Intervention == nil || execution.Intervention.ID != prev.Intervention.ID) {
 			id := prev.Intervention.ID
@@ -487,9 +605,9 @@ func (e *executionEvents) next(ctx context.Context) []namedEvent {
 		}
 		switch {
 		case !known:
-			events = append(events, namedEvent{"supervision.decision.created", envelope("decision:"+d.ID+":created", toDecisionJSON(d))})
+			events = append(events, namedEvent{"supervision.decision.created", envelope("decision:"+d.ID+":created", e.decision(ctx, d))})
 		case outcome != d.Outcome:
-			events = append(events, namedEvent{"supervision.decision.updated", envelope("decision:"+d.ID+":"+d.Outcome, toDecisionJSON(d))})
+			events = append(events, namedEvent{"supervision.decision.updated", envelope("decision:"+d.ID+":"+d.Outcome, e.decision(ctx, d))})
 		}
 	}
 	e.primed = true

@@ -75,3 +75,32 @@ func (p *Postgres) Close() error {
 	}
 	return errors.Join(unlockErr, p.lock.Close(), p.DB.Close())
 }
+
+// OpenAdmin connects to dsn for local administration (the users command)
+// without taking the instance lock, so it works while RunFoundry runs. It
+// applies pending migrations, which are idempotent. The caller closes the
+// returned pool.
+func OpenAdmin(ctx context.Context, dsn, schema string) (*sql.DB, error) {
+	if !schemaName.MatchString(schema) {
+		return nil, fmt.Errorf("invalid schema name %q", schema)
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse database URL: %w", err)
+	}
+	cfg.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*cfg)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+pgx.Identifier{schema}.Sanitize()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create schema: %w", err)
+	}
+	if err := runMigrations(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	return db, nil
+}

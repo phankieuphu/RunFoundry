@@ -34,9 +34,14 @@ type SupervisedExecutionOptions struct {
 	// workflow-specific checks on the validation endpoint.
 	Workflow  func(id string) (entity.Definition, error)
 	Authorize RunAuthorizer
-	Logger    *slog.Logger
-	Now       func() time.Time
-	Jitter    func() float64
+	// Reauthorize checks, before scheduled work is dispatched, that the
+	// execution's initiator still holds permission. A permission error
+	// pauses the execution for an eligible person (authorization_revoked);
+	// any other error leaves the work for later. Nil allows everything.
+	Reauthorize func(ctx context.Context, initiator string, permission entity.Permission) error
+	Logger      *slog.Logger
+	Now         func() time.Time
+	Jitter      func() float64
 	// PollInterval is how often due jobs are looked for; LeaseTTL how long
 	// a claimed execution or job stays owned without renewal; BusyDelay
 	// how long a retry waits when the engine is busy with another run.
@@ -493,6 +498,7 @@ func (s *SupervisedExecutionService) Attach(ctx context.Context, principal, runI
 	deadline := now.Add(time.Duration(config.Config.Limits.ExecutionTimeoutSeconds) * time.Second)
 	execution := entity.SupervisedExecution{RunID: runID, ConfigID: snapshotID, Status: entity.ExecutionPending,
 		ExecutionDeadline: deadline, LeaseOwner: s.opts.Owner, LeaseExpiresAt: now.Add(s.opts.LeaseTTL)}
+	execution.Checkpoint.Initiator = principal
 	jobID, err := newUUID()
 	if err != nil {
 		return entity.SupervisedExecution{}, false, err
@@ -1191,6 +1197,14 @@ func (s *SupervisedExecutionService) pauseFor(plan *executionPlan, next *entity.
 			next.Checkpoint.SkippableStep = failure.StepID
 		}
 	}
+	if rec.Blocked != nil && rec.Blocked.Action == entity.ActionFixAndRetry {
+		// A refused correction needs supervision.remediation.authorize
+		// to proceed.
+		if intervention.Details == nil {
+			intervention.Details = map[string]string{}
+		}
+		intervention.Details["blockedAction"] = entity.ActionFixAndRetry
+	}
 	moveTo(next, entity.ExecutionPaused)
 	next.Intervention = intervention
 	next.NextActionAt = time.Time{}
@@ -1207,6 +1221,8 @@ func (s *SupervisedExecutionService) pauseFor(plan *executionPlan, next *entity.
 
 func resolutionsFor(reason string) []string {
 	switch reason {
+	case entity.CategoryAuthorizationRevoked:
+		return []string{entity.ResolutionRetry, entity.ResolutionStop}
 	case CategoryApprovalRequired:
 		return []string{entity.ResolutionRecheckApprove, entity.ResolutionStop}
 	case CategoryMergeConflict, CategoryPermissionDenied, CategoryBranchProtection, CategoryCIFailed, CategoryInvalidPRMetadata,
@@ -1485,6 +1501,27 @@ func (s *SupervisedExecutionService) runJob(ctx context.Context, job entity.Supe
 				Category: "execution_timeout", Explanation: "The execution reached its time limit; a person must decide how to continue."}, s.now())
 			plan.change.Execution = next
 			plan.pauseRun = run.State == entity.Running
+		}
+	}
+	if dispatch && s.opts.Reauthorize != nil {
+		initiator := cmpOr(execution.Checkpoint.Initiator, stored.CreatedBy)
+		if err := s.opts.Reauthorize(ctx, initiator, entity.PermSupervisionRetry); err != nil {
+			if !errors.Is(err, entity.ErrActionForbidden) {
+				// Authority cannot be established now: the job stays
+				// claimed and is retried when its lease expires.
+				unlock()
+				return err
+			}
+			next := cloneExecution(execution)
+			plan = &executionPlan{change: ports.ExecutionChange{ExpectedRevision: execution.Revision}}
+			s.pauseFor(plan, &next, run, stored, Recommendation{Action: entity.ActionPause, Source: entity.DecisionSourceSafety,
+				Category: entity.CategoryAuthorizationRevoked, Explanation: "The scheduled operation was not dispatched: " +
+					strings.TrimPrefix(err.Error(), entity.ErrPermissionDenied.Error()+": ") +
+					". A supervisor or administrator must review it and take responsibility to continue."}, s.now())
+			plan.change.Execution = next
+			plan.pauseRun = run.State == entity.Running
+			dispatch = false
+			s.log.Warn("supervised execution paused: initiator lacks authority", "run", job.RunID, "initiator", initiator)
 		}
 	}
 	if dispatch {
@@ -1832,7 +1869,7 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	unlock := s.locks.lock(runID)
 	defer unlock()
 	fingerprint := commandFingerprint(request)
-	if result, done, err := s.repeated(ctx, runID, request.RequestID, fingerprint); done || err != nil {
+	if result, done, err := s.repeated(ctx, principal, runID, request.RequestID, fingerprint); done || err != nil {
 		return result, err
 	}
 	execution, found, err := s.repo.GetExecution(ctx, runID)
@@ -1841,6 +1878,12 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	}
 	if !found {
 		return ports.SupervisionCommandResult{}, entity.ErrExecutionNotFound
+	}
+	// The caller's permission is checked against the current state, on
+	// every command (never cached from the page that offered it).
+	caller, identified := entity.PrincipalFrom(ctx)
+	if identified && !caller.Can(entity.CommandPermission(request.Command, request.Resolution, execution)) {
+		return ports.SupervisionCommandResult{}, entity.ErrPermissionDenied
 	}
 	if execution.Revision != request.ExpectedRevision {
 		return ports.SupervisionCommandResult{}, entity.ErrStaleRevision
@@ -1852,6 +1895,19 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	plan, err := s.planCommand(run, execution, stored, principal, request, external)
 	if err != nil {
 		return ports.SupervisionCommandResult{}, err
+	}
+	if identified {
+		snapshot := entity.ActorOf(caller)
+		for i := range plan.change.Decisions {
+			if plan.change.Decisions[i].Actor == principal {
+				plan.change.Decisions[i].ActorSnapshot = &snapshot
+			}
+		}
+	}
+	if plan.change.Execution.Status != entity.ExecutionStopped {
+		// The person who lets the execution continue takes responsibility
+		// for the scheduled work that follows.
+		plan.change.Execution.Checkpoint.Initiator = principal
 	}
 	predicted := plan.change.Execution
 	predicted.Revision, predicted.UpdatedAt = execution.Revision+1, s.now()
@@ -1865,7 +1921,7 @@ func (s *SupervisedExecutionService) Command(ctx context.Context, principal, run
 	updated, err := s.repo.Apply(ctx, plan.change)
 	if errors.Is(err, entity.ErrIdempotencyConflict) {
 		// The same request arrived concurrently from elsewhere.
-		if result, done, rerr := s.repeated(ctx, runID, request.RequestID, fingerprint); done || rerr != nil {
+		if result, done, rerr := s.repeated(ctx, principal, runID, request.RequestID, fingerprint); done || rerr != nil {
 			return result, rerr
 		}
 	}
@@ -1923,13 +1979,15 @@ func storedResult(r ports.SupervisionCommandResult) commandResultJSON {
 		LoopIteration: e.LoopIteration, NextActionAt: e.NextActionAt, Intervention: e.Intervention, Checkpoint: e.Checkpoint, UpdatedAt: e.UpdatedAt}}
 }
 
-// repeated returns the stored result of a request ID already accepted.
-func (s *SupervisedExecutionService) repeated(ctx context.Context, runID, requestID, fingerprint string) (ports.SupervisionCommandResult, bool, error) {
+// repeated returns the stored result of a request ID the same principal
+// already sent. Another principal reusing the request ID gets a conflict,
+// never the original result.
+func (s *SupervisedExecutionService) repeated(ctx context.Context, principal, runID, requestID, fingerprint string) (ports.SupervisionCommandResult, bool, error) {
 	stored, found, err := s.repo.Command(ctx, runID, requestID)
 	if err != nil || !found {
 		return ports.SupervisionCommandResult{}, false, err
 	}
-	if stored.Fingerprint != fingerprint {
+	if stored.Fingerprint != fingerprint || stored.Actor != principal {
 		return ports.SupervisionCommandResult{}, true, entity.ErrIdempotencyConflict
 	}
 	var saved commandResultJSON
@@ -2098,7 +2156,7 @@ func (s *SupervisedExecutionService) GuardRunControl(ctx context.Context, princi
 		return false, err
 	}
 	request := entity.ExecutionCommandRequest{ExpectedRevision: execution.Revision,
-		RequestID: fmt.Sprintf("run-controls-%s-%d", action, execution.Revision), Reason: "Requested through the run controls."}
+		RequestID: fmt.Sprintf("run-controls-%s-%d-%s", action, execution.Revision, principal), Reason: "Requested through the run controls."}
 	switch action {
 	case "cancel":
 		request.Command = entity.CommandStop

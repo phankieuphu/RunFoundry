@@ -40,6 +40,17 @@ const (
 	codeInvalidPolicy       = "INVALID_POLICY"
 	codeUnsafeExpression    = "UNSAFE_EXPRESSION"
 	codeSupervisionNotFound = "SUPERVISION_NOT_FOUND"
+
+	codeInvalidCredentials = "INVALID_CREDENTIALS"
+	codeSessionExpired     = "SESSION_EXPIRED"
+	codeCSRFInvalid        = "CSRF_INVALID"
+	codeUserNotFound       = "USER_NOT_FOUND"
+	codeUsernameExists     = "USERNAME_EXISTS"
+	codeLastAdminRequired  = "LAST_ADMIN_REQUIRED"
+	codeInvalidRole        = "INVALID_ROLE"
+	codeInvalidTokenScope  = "INVALID_TOKEN_SCOPE"
+	codeAuthRateLimited    = "AUTH_RATE_LIMITED"
+	codeAuthUnavailable    = "AUTH_UNAVAILABLE"
 )
 
 func writeAPIError(w http.ResponseWriter, status int, code, message string) {
@@ -55,7 +66,33 @@ func apiError(w http.ResponseWriter, err error) {
 	if errors.As(err, &policyErr) {
 		details = policyErr.Issues
 	}
+	if limited, ok := asRateLimit(err); ok {
+		rateLimited(w, limited)
+		return
+	}
 	switch {
+	case errors.Is(err, entity.ErrInvalidCredentials):
+		status, code = http.StatusUnauthorized, codeInvalidCredentials
+	case errors.Is(err, entity.ErrSessionExpired):
+		status, code = http.StatusUnauthorized, codeSessionExpired
+	case errors.Is(err, entity.ErrCSRFInvalid):
+		status, code = http.StatusForbidden, codeCSRFInvalid
+	case errors.Is(err, entity.ErrUserNotFound):
+		status, code = http.StatusNotFound, codeUserNotFound
+	case errors.Is(err, entity.ErrUsernameExists):
+		status, code = http.StatusConflict, codeUsernameExists
+	case errors.Is(err, entity.ErrLastAdmin):
+		status, code = http.StatusConflict, codeLastAdminRequired
+	case errors.Is(err, entity.ErrBootstrapRefused):
+		status, code = http.StatusConflict, codeInvalidRequest
+	case errors.Is(err, entity.ErrInvalidRole):
+		status, code = http.StatusUnprocessableEntity, codeInvalidRole
+	case errors.Is(err, entity.ErrInvalidTokenScope):
+		status, code = http.StatusUnprocessableEntity, codeInvalidTokenScope
+	case errors.Is(err, entity.ErrSetupTokenInvalid):
+		status, code = http.StatusBadRequest, codeInvalidRequest
+	case errors.Is(err, entity.ErrAuthUnavailable):
+		status, code = http.StatusServiceUnavailable, codeAuthUnavailable
 	case errors.Is(err, entity.ErrUnsafeExpression):
 		status, code = http.StatusUnprocessableEntity, codeUnsafeExpression
 	case errors.Is(err, entity.ErrInvalidPolicy):
@@ -94,6 +131,10 @@ func apiError(w http.ResponseWriter, err error) {
 	message := err.Error()
 	if code == codeUnauthorized {
 		message = "sign in first: run `runfoundry open` in a terminal and open the link it prints (or send the API's bearer token)"
+	}
+	if code == codeAuthUnavailable {
+		log.Print(err)
+		message = entity.ErrAuthUnavailable.Error()
 	}
 	if code == codeInternal {
 		log.Print(err)

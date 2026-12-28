@@ -230,11 +230,12 @@ func (r *SupervisedExecutionRepository) StartExecution(ctx context.Context, snap
 	}
 	created, err := scanExecution(tx.QueryRowContext(ctx, `
         INSERT INTO workflow_execution_states (run_id, config_id, status, current_step_id, checkpoint, retry_count, loop_iteration,
-            revision, next_action_at, execution_deadline, lease_owner, lease_expires_at)
-        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, 1, $8, $9, NULLIF($10, ''), $11)
+            revision, next_action_at, execution_deadline, lease_owner, lease_expires_at, initiated_by)
+        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, 1, $8, $9, NULLIF($10, ''), $11, $12)
         RETURNING `+executionColumns,
 		execution.RunID, snapshot.ID, string(execution.Status), execution.CurrentStepID, checkpoint, execution.RetryCount, execution.LoopIteration,
-		nullTime(execution.NextActionAt), nullTime(execution.ExecutionDeadline), execution.LeaseOwner, nullTime(execution.LeaseExpiresAt)))
+		nullTime(execution.NextActionAt), nullTime(execution.ExecutionDeadline), execution.LeaseOwner, nullTime(execution.LeaseExpiresAt),
+		execution.Checkpoint.Initiator))
 	if err != nil {
 		return entity.SupervisedExecution{}, false, err
 	}
@@ -280,11 +281,11 @@ func (r *SupervisedExecutionRepository) Apply(ctx context.Context, change ports.
         UPDATE workflow_execution_states SET
             status = $3, current_step_id = $4, checkpoint = $5, retry_count = $6, loop_iteration = $7,
             next_action_at = $8, intervention = $9, execution_deadline = COALESCE($10, execution_deadline),
-            revision = revision + 1, updated_at = NOW()
+            initiated_by = $11, revision = revision + 1, updated_at = NOW()
         WHERE run_id = $1 AND revision = $2
         RETURNING `+executionColumns,
 		e.RunID, change.ExpectedRevision, string(e.Status), e.CurrentStepID, checkpoint, e.RetryCount, e.LoopIteration,
-		nullTime(e.NextActionAt), intervention, nullTime(e.ExecutionDeadline)))
+		nullTime(e.NextActionAt), intervention, nullTime(e.ExecutionDeadline), e.Checkpoint.Initiator))
 	if errors.Is(err, sql.ErrNoRows) {
 		return entity.SupervisedExecution{}, entity.ErrStaleRevision
 	}
@@ -305,12 +306,22 @@ func (r *SupervisedExecutionRepository) Apply(ctx context.Context, change ports.
 		if err != nil {
 			return entity.SupervisedExecution{}, err
 		}
+		var snapshot any
+		if d.ActorSnapshot != nil {
+			if snapshot, err = json.Marshal(d.ActorSnapshot); err != nil {
+				return entity.SupervisedExecution{}, err
+			}
+		}
+		initiatedBy := d.InitiatedBy
+		if initiatedBy == "" {
+			initiatedBy = e.Checkpoint.Initiator
+		}
 		if _, err := tx.ExecContext(ctx, `
             INSERT INTO supervisor_decisions (id, run_id, step_id, config_id, rule_id, source, action, error_category, error_details,
-                explanation, outcome, actor, created_at, resolved_at)
-            VALUES ($1::uuid, $2, $3, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+                explanation, outcome, actor, created_at, resolved_at, actor_snapshot, initiated_by)
+            VALUES ($1::uuid, $2, $3, NULLIF($4, '')::uuid, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 			d.ID, d.RunID, d.StepID, d.ConfigID, d.RuleID, d.Source, d.Action, d.ErrorCategory, details, d.Explanation, d.Outcome, d.Actor,
-			d.CreatedAt, nullTime(d.ResolvedAt)); err != nil {
+			d.CreatedAt, nullTime(d.ResolvedAt), snapshot, initiatedBy); err != nil {
 			return entity.SupervisedExecution{}, err
 		}
 	}
@@ -446,7 +457,7 @@ func (r *SupervisedExecutionRepository) FinishJob(ctx context.Context, id, owner
 }
 
 const decisionColumns = `id::text, run_id, step_id, COALESCE(config_id::text, ''), rule_id, source, action, error_category, error_details,
-    explanation, outcome, actor, created_at, resolved_at`
+    explanation, outcome, actor, created_at, resolved_at, actor_snapshot, initiated_by`
 
 // Decisions implements ports.SupervisedExecutionRepository with keyset
 // pagination on (created_at, id), newest first.
@@ -468,9 +479,16 @@ func (r *SupervisedExecutionRepository) Decisions(ctx context.Context, runID str
 		var d entity.SupervisorDecision
 		var details []byte
 		var resolved sql.NullTime
+		var snapshot []byte
 		if err := rows.Scan(&d.ID, &d.RunID, &d.StepID, &d.ConfigID, &d.RuleID, &d.Source, &d.Action, &d.ErrorCategory, &details,
-			&d.Explanation, &d.Outcome, &d.Actor, &d.CreatedAt, &resolved); err != nil {
+			&d.Explanation, &d.Outcome, &d.Actor, &d.CreatedAt, &resolved, &snapshot, &d.InitiatedBy); err != nil {
 			return nil, err
+		}
+		if len(snapshot) > 0 {
+			d.ActorSnapshot = &entity.AuditActor{}
+			if err := json.Unmarshal(snapshot, d.ActorSnapshot); err != nil {
+				return nil, err
+			}
 		}
 		d.CreatedAt = d.CreatedAt.UTC()
 		if resolved.Valid {

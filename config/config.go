@@ -27,6 +27,23 @@ const (
 	CommandCheckProviders = "check-providers" // -check-providers, in the foreground
 	CommandService        = "service"         // native systemd / launchd management; see ServiceAction
 	CommandUpdate         = "update"          // update the binary via Homebrew or GitHub Releases
+	CommandUsers          = "users"           // local account administration; see UsersAction
+)
+
+// Actions of the users command (runfoundry users <action>). They run
+// locally against the database, never through the API.
+const (
+	UsersBootstrapAdmin = "bootstrap-admin"
+	UsersRecoverAdmin   = "recover-admin"
+)
+
+// Authentication modes (-auth-mode, RUNFOUNDRY_AUTH_MODE). Empty selects
+// the legacy mode automatically: shared_token with an auth token, else
+// local.
+const (
+	AuthModeLocal       = "local"
+	AuthModeSharedToken = "shared_token"
+	AuthModeMultiUser   = "multi_user"
 )
 
 // Actions of the service command (runfoundry service <action>).
@@ -53,6 +70,7 @@ const (
 	EnvLive       = "RUNFOUNDRY_LIVE"
 	EnvFullAccess = "RUNFOUNDRY_FULL_ACCESS"
 	EnvAuthToken  = "RUNFOUNDRY_AUTH_TOKEN"
+	EnvAuthMode   = "RUNFOUNDRY_AUTH_MODE"
 )
 
 type Config struct {
@@ -73,15 +91,18 @@ type Config struct {
 	URL string `json:"url"`
 
 	// Provider runs one stdin prompt with this provider instead of serving.
-	Provider       string        `json:"provider"`
-	Timeout        time.Duration `json:"timeout"`
-	Bind           string        `json:"bind"`
-	Port           int           `json:"port"`
-	AuthToken      string        `json:"authToken"`
-	WorkflowsDir   string        `json:"workflowsDir"`
-	Database       string        `json:"database"`
-	Live           bool          `json:"live"`
-	CheckProviders bool          `json:"checkProviders"`
+	Provider  string        `json:"provider"`
+	Timeout   time.Duration `json:"timeout"`
+	Bind      string        `json:"bind"`
+	Port      int           `json:"port"`
+	AuthToken string        `json:"authToken"`
+	// AuthMode is one of the AuthMode constants; empty selects the legacy
+	// mode automatically.
+	AuthMode       string `json:"authMode,omitempty"`
+	WorkflowsDir   string `json:"workflowsDir"`
+	Database       string `json:"database"`
+	Live           bool   `json:"live"`
+	CheckProviders bool   `json:"checkProviders"`
 	// FullAccess runs the provider CLIs without sandbox or permission
 	// checks, so agents can edit files and run commands.
 	FullAccess bool `json:"fullAccess"`
@@ -101,6 +122,11 @@ type Config struct {
 
 	// ServiceAction is the action of CommandService.
 	ServiceAction string `json:"serviceAction,omitempty"`
+	// UsersAction, Username, DisplayName and Email configure CommandUsers.
+	UsersAction string `json:"usersAction,omitempty"`
+	Username    string `json:"username,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	Email       string `json:"email,omitempty"`
 	// AtLogin asks service install to start RunFoundry at login. It only
 	// counts when Explicit("at-login") is true.
 	AtLogin bool `json:"atLogin,omitempty"`
@@ -158,13 +184,45 @@ type ServiceSettings struct {
 	// storing its URL (which may hold a password), so a restart without
 	// -db cannot silently switch to another database.
 	DatabaseFingerprint string `json:"databaseFingerprint,omitempty"`
+	// AuthMode is the explicitly chosen authentication mode, so a restart
+	// never silently leaves multi-user mode.
+	AuthMode string `json:"authMode,omitempty"`
 }
 
 // Settings returns the persistable part of cfg.
 func (c Config) Settings() ServiceSettings {
 	return ServiceSettings{Live: c.Live, FullAccess: c.FullAccess, Bind: c.Bind, Port: c.Port,
 		WorkflowsDir: c.WorkflowsDir, MaxParallel: c.MaxParallel, Timeout: c.Timeout,
-		AuthRequired: c.EffectiveAuthToken() != "", DatabaseFingerprint: DatabaseFingerprint(c.EffectiveDatabase())}
+		AuthRequired: c.EffectiveAuthToken() != "", DatabaseFingerprint: DatabaseFingerprint(c.EffectiveDatabase()), AuthMode: c.AuthMode}
+}
+
+// ResolvedAuthMode returns the authentication mode the server runs in,
+// given its effective auth token.
+func (c Config) ResolvedAuthMode(authToken string) (string, error) {
+	switch c.AuthMode {
+	case "":
+		if authToken != "" {
+			return AuthModeSharedToken, nil
+		}
+		return AuthModeLocal, nil
+	case AuthModeLocal:
+		if authToken != "" {
+			return "", errors.New("-auth-mode local cannot be combined with an auth token; use shared_token or remove the token")
+		}
+		return AuthModeLocal, nil
+	case AuthModeSharedToken:
+		if authToken == "" {
+			return "", fmt.Errorf("-auth-mode shared_token needs -auth-token or %s", EnvAuthToken)
+		}
+		return AuthModeSharedToken, nil
+	case AuthModeMultiUser:
+		return AuthModeMultiUser, nil
+	}
+	return "", fmt.Errorf("unknown auth mode %q (want local, shared_token or multi_user)", c.AuthMode)
+}
+
+func validAuthMode(mode string) bool {
+	return mode == "" || mode == AuthModeLocal || mode == AuthModeSharedToken || mode == AuthModeMultiUser
 }
 
 // DefaultDatabaseURL is used when neither -db nor RUNFOUNDRY_DATABASE_URL /
@@ -214,6 +272,12 @@ const usageText = `Usage:
   runfoundry service uninstall      stop and remove the native registration (keeps data and settings)
   runfoundry update [--check] [--version vX.Y.Z] [--force] [--no-restart]
                                     update RunFoundry via Homebrew or GitHub Releases
+  runfoundry users bootstrap-admin -username NAME [-display-name N] [-email E] [-db URL] [-live=false]
+                                    create the first administrator for -auth-mode multi_user (asks for
+                                    the password; refuses when an active administrator exists)
+  runfoundry users recover-admin -username NAME [-db URL] [-live=false]
+                                    lockout recovery: make NAME an active administrator and print a
+                                    one-time password reset secret
   runfoundry -provider codex < prompt.txt
                                     run one prompt with a provider CLI, in the foreground
   runfoundry -check-providers       report installed provider CLIs and their sign-in status
@@ -245,6 +309,18 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		switch command {
 		case CommandStart, CommandStop, CommandRestart, CommandStatus, CommandLogs, CommandOpen, CommandUpdate:
 			cfg.Command = command
+		case CommandUsers:
+			cfg.Command = command
+			if len(args) == 0 || (args[0] != UsersBootstrapAdmin && args[0] != UsersRecoverAdmin) {
+				if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help") {
+					fmt.Fprint(output, usageText)
+					return cfg, flag.ErrHelp
+				}
+				fmt.Fprintf(output, "error: runfoundry users needs an action: bootstrap-admin or recover-admin\n\n")
+				fmt.Fprint(output, usageText)
+				return cfg, ErrUsage
+			}
+			cfg.UsersAction, args = args[0], args[1:]
 		case CommandService:
 			cfg.Command = command
 			if len(args) == 0 || strings.HasPrefix(args[0], "-") {
@@ -274,7 +350,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 			return cfg, ErrUsage
 		}
 	}
-	flags := flag.NewFlagSet(strings.TrimSpace(name+" "+command+" "+cfg.ServiceAction), flag.ContinueOnError)
+	flags := flag.NewFlagSet(strings.TrimSpace(name+" "+command+" "+cfg.ServiceAction+cfg.UsersAction), flag.ContinueOnError)
 	flags.SetOutput(output)
 	usage := func() {
 		fmt.Fprint(output, usageText)
@@ -303,6 +379,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		flags.BoolVar(&cfg.FullAccess, "full-access", false, "let provider CLIs edit files and run any command unattended (dangerous; a new installation defaults to off)")
 		flags.BoolVar(&noFullAccess, "no-full-access", false, "keep provider CLIs sandboxed")
 		flags.IntVar(&cfg.MaxParallel, "max-parallel", 4, "maximum steps of one run that call providers at the same time")
+		flags.StringVar(&cfg.AuthMode, "auth-mode", "", "authentication: local, shared_token or multi_user (individual accounts); empty picks local or shared_token")
 		flags.BoolVar(&cfg.AtLogin, "at-login", false, "also start RunFoundry when this user logs in")
 		flags.BoolVar(&noAtLogin, "no-at-login", false, "do not start RunFoundry at login (same as -at-login=false)")
 		flags.DurationVar(&cfg.ReadyTimeout, "ready-timeout", DefaultReadyTimeout, "how long to wait for the service to become ready")
@@ -314,6 +391,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		flags.StringVar(&cfg.Bind, "bind", "127.0.0.1", "network interface to bind to (defaults to localhost; set explicitly for LAN access)")
 		flags.IntVar(&cfg.Port, "port", 7340, "local web server port (0 picks a free port)")
 		flags.StringVar(&cfg.AuthToken, "auth-token", "", "optional bearer token required for /api/* requests (or set "+EnvAuthToken+")")
+		flags.StringVar(&cfg.AuthMode, "auth-mode", "", "authentication: local, shared_token or multi_user (individual accounts; or set "+EnvAuthMode+"); empty picks local or shared_token")
 		flags.StringVar(&cfg.WorkflowsDir, "workflows", "", "directory of YAML workflows (defaults to bundled workflows)")
 		flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $RUNFOUNDRY_DATABASE_URL, $DATABASE_URL, then postgres://localhost:5432/runfoundry)")
 		flags.BoolVar(&cfg.Live, "live", true, "use signed-in provider CLIs; -live=false runs demo providers (or set "+EnvLive+")")
@@ -328,6 +406,14 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		if command == "" {
 			flags.StringVar(&cfg.Provider, "provider", "", "run one stdin prompt with codex, claude, or antigravity, in the foreground")
 			flags.BoolVar(&cfg.CheckProviders, "check-providers", false, "report installed versions and available login status")
+		}
+	case cfg.Command == CommandUsers:
+		flags.StringVar(&cfg.Database, "db", "", "Postgres connection URL (defaults to $RUNFOUNDRY_DATABASE_URL, $DATABASE_URL, then postgres://localhost:5432/runfoundry)")
+		flags.BoolVar(&cfg.Live, "live", true, "administer the live accounts; -live=false the demo database schema")
+		flags.StringVar(&cfg.Username, "username", "", "the account's username")
+		if cfg.UsersAction == UsersBootstrapAdmin {
+			flags.StringVar(&cfg.DisplayName, "display-name", "", "the administrator's display name (defaults to the username)")
+			flags.StringVar(&cfg.Email, "email", "", "the administrator's email address (optional)")
 		}
 	case cfg.Command == CommandStop:
 		flags.DurationVar(&cfg.StopTimeout, "stop-timeout", DefaultStopTimeout, "how long to wait for a graceful shutdown")
@@ -364,6 +450,12 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 	if cfg.ReadyTimeout <= 0 || cfg.StopTimeout <= 0 {
 		return fail("timeouts must be positive")
 	}
+	if cfg.Command == CommandUsers && strings.TrimSpace(cfg.Username) == "" {
+		return fail("-username is required")
+	}
+	if !validAuthMode(cfg.AuthMode) {
+		return fail("unknown -auth-mode %q (want local, shared_token or multi_user)", cfg.AuthMode)
+	}
 	if !serverFlags {
 		return cfg, nil
 	}
@@ -389,7 +481,7 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		return cfg, nil
 	}
 
-	for _, name := range []string{"bind", "port", "workflows", "max-parallel", "timeout", "live", "full-access", "auth-token", "db"} {
+	for _, name := range []string{"bind", "port", "workflows", "max-parallel", "timeout", "live", "full-access", "auth-token", "db", "auth-mode"} {
 		if set[name] {
 			cfg.sources[name] = "flag"
 		}
@@ -440,6 +532,15 @@ func Load(name string, args []string, output io.Writer) (Config, error) {
 		} else if ok {
 			cfg.FullAccess = value
 			cfg.sources["full-access"] = "env"
+		}
+	}
+	if !set["auth-mode"] {
+		if mode := strings.TrimSpace(os.Getenv(EnvAuthMode)); mode != "" {
+			if !validAuthMode(mode) {
+				return fail("unknown %s %q (want local, shared_token or multi_user)", EnvAuthMode, mode)
+			}
+			cfg.AuthMode = mode
+			cfg.sources["auth-mode"] = "env"
 		}
 	}
 	if err := cfg.reconcileAccess(); err != nil {
@@ -500,6 +601,9 @@ func (c *Config) ApplySettings(previous *ServiceSettings) error {
 	}
 	if unset("timeout") && previous.Timeout > 0 {
 		c.Timeout = previous.Timeout
+	}
+	if unset("auth-mode") && previous.AuthMode != "" {
+		c.AuthMode = previous.AuthMode
 	}
 	// Credentials are never saved, so a restart cannot reuse them; refuse
 	// to quietly drop the token or switch databases instead.

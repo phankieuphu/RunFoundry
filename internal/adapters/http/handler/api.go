@@ -276,6 +276,12 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 	// workflow before the run starts, and replaces the AI supervisor.
 	var policy *entity.StoredSupervisionConfig
 	supervise := request.Supervise != nil && *request.Supervise
+	if present(request.Supervision) && !h.permit(w, r, entity.PermPolicyWrite, "run", "") {
+		return // an inline policy is new policy, not an approved one
+	}
+	if supervise && !h.permit(w, r, entity.PermSupervisionActivate, "run", "") {
+		return
+	}
 	if present(request.Supervision) {
 		switch {
 		case h.executions == nil:
@@ -383,7 +389,7 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		result := toExecutionJSON(execution)
+		result := h.executionView(r, execution)
 		response.Execution = &result
 		if request.ChatID != "" && h.chats != nil {
 			if err := h.chats.LinkRun(request.ChatID, id); err != nil {

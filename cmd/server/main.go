@@ -35,7 +35,7 @@ func main() {
 	defer stop()
 
 	switch cfg.Command {
-	case config.CommandProvider, config.CommandCheckProviders:
+	case config.CommandProvider, config.CommandCheckProviders, config.CommandUsers:
 		err = application.Run(ctx, cfg, os.Stdin, os.Stdout)
 		stop()
 		if err != nil {

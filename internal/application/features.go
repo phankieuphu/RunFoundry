@@ -23,14 +23,14 @@ type modelFeatures struct {
 // newModelFeatures wires the model catalog (configDir/runfoundry/models.json
 // when present, else the built-in catalog), preferences and supervision,
 // and settles supervision sessions a previous process left open.
-func newModelFeatures(ctx context.Context, db *sql.DB, configDir string, live bool, runs ports.RunService) (*modelFeatures, error) {
+func newModelFeatures(ctx context.Context, db *sql.DB, configDir string, live bool, runs ports.RunService, managers services.RunAuthorizer) (*modelFeatures, error) {
 	models, err := aiprovider.LoadModels(filepath.Join(configDir, "runfoundry", "models.json"))
 	if err != nil {
 		return nil, err
 	}
 	catalog := services.NewModelCatalog(models, providerAvailability(live), 0)
 	supervision := services.NewSupervisionService(runs, repository.NewSupervisionRepository(db),
-		services.AuthenticatedRunManagers, slog.Default())
+		managers, slog.Default())
 	if err := supervision.Recover(ctx); err != nil {
 		supervision.Close()
 		return nil, err
