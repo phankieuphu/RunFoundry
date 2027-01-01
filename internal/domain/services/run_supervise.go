@@ -3,6 +3,7 @@ package services
 import (
 	"cmp"
 	"fmt"
+	"slices"
 
 	"runfoundry/internal/domain/entity"
 )
@@ -25,11 +26,11 @@ func (s *RunService) Supervisable(run entity.Run) error {
 	}
 	outputs := run.Outputs()
 	for _, step := range run.Definition.Steps {
-		if _, done := outputs[step.ID]; !done && isAgentStep(step) {
+		if _, done := outputs[step.ID]; !done && isSupervised(step) {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: the run has no unfinished agent steps to supervise", entity.ErrRunNotEligible)
+	return fmt.Errorf("%w: the run has no unfinished steps to supervise", entity.ErrRunNotEligible)
 }
 
 func finishedVerb(state entity.State) string {
@@ -137,7 +138,7 @@ func (s *RunService) superviseWhileRunning(run *entity.Run, status []int, ask fu
 	return nil
 }
 
-// supervisionSeeds returns the agent steps of a stopped run whose latest
+// supervisionSeeds returns the supervised steps of a stopped run whose latest
 // attempt failed or was interrupted and that are not blocked: the steps the
 // supervisor decides about when it is turned on.
 func supervisionSeeds(run entity.Run) []int {
@@ -145,7 +146,7 @@ func supervisionSeeds(run entity.Run) []int {
 	blocked := run.Blocked()
 	var seeds []int
 	for i, step := range run.Definition.Steps {
-		if _, done := outputs[step.ID]; done || blocked[i] || !isAgentStep(step) {
+		if _, done := outputs[step.ID]; done || blocked[i] || !isSupervised(step) {
 			continue
 		}
 		if last := lastAttemptIndex(run, i); last >= 0 {
@@ -207,4 +208,35 @@ func applyModel(def *entity.Definition, selection *entity.ModelSelection) (map[s
 		return nil, nil
 	}
 	return effective, nil
+}
+
+// MarkFixesPromoted implements ports.RunService.
+func (s *RunService) MarkFixesPromoted(id string, steps []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, running := s.active[id]; running {
+		return fmt.Errorf("%w: the run is still running; save its fix steps once it stops", entity.ErrState)
+	}
+	run, err := s.repository.Get(id)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i := range run.Fixes {
+		if !run.Fixes[i].Promoted && slices.Contains(steps, run.Fixes[i].Step) {
+			run.Fixes[i].Promoted = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if s.storageErr != nil {
+		return s.storageErr
+	}
+	if err := s.repository.Save(s.withTitle(run)); err != nil {
+		return err
+	}
+	s.feed.changed(runKey(id))
+	return nil
 }

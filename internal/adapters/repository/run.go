@@ -260,3 +260,25 @@ func toAttemptDomain(model models.Attempt) entity.Attempt {
 		DeliveryUnknown: model.DeliveryUnknown,
 	}
 }
+
+func toFixModels(fixes []entity.RunFix) []models.RunFix {
+	if len(fixes) == 0 {
+		return nil
+	}
+	out := make([]models.RunFix, len(fixes))
+	for i, fix := range fixes {
+		out[i] = models.RunFix(fix)
+	}
+	return out
+}
+
+func toFixDomain(fixes []models.RunFix) []entity.RunFix {
+	if len(fixes) == 0 {
+		return nil
+	}
+	out := make([]entity.RunFix, len(fixes))
+	for i, fix := range fixes {
+		out[i] = entity.RunFix(fix)
+	}
+	return out
+}

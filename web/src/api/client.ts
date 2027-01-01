@@ -574,6 +574,22 @@ export interface StepEstimate {
   samples: number
 }
 
+/** A temporary step the supervisor added to a run: step runs before for. */
+export interface RunFix {
+  step: string
+  for: string
+  reason?: string
+  /** True once the step was saved into the workflow. */
+  promoted?: boolean
+}
+
+/** What saving a run's fix steps into its workflow did. */
+export interface FixPromotion {
+  workflow: string
+  promoted: string[]
+  skipped: { step: string; reason: string }[]
+}
+
 export interface Run extends RunSummary {
   brief: string
   /** Local folder every step ran in, when one was chosen. */
@@ -598,6 +614,8 @@ export interface Run extends RunSummary {
   effectiveModels?: Record<string, string>
   /** Live supervision session state for this run. */
   supervision?: Supervision
+  /** Temporary steps the supervisor added to this run, each before the step it repairs. */
+  fixes?: RunFix[]
   steps: Step[]
   attempts: Attempt[]
   /** Step IDs that cannot start because a step they need stopped without succeeding. */
@@ -967,6 +985,12 @@ export const api = {
       'POST',
       `/runs/${encodeURIComponent(id)}/continue${step ? `?step=${encodeURIComponent(step)}` : ''}`,
     ),
+  /**
+   * Save the fix steps the supervisor added to a stopped run into the
+   * workflow the run came from, each before the step it repaired.
+   */
+  promoteRunFixes: (id: string) =>
+    request<FixPromotion>('POST', `/runs/${encodeURIComponent(id)}/fixes/promote`),
   /**
    * Ask a succeeded agent step to change its output as message says; the
    * steps that need it run again after it.

@@ -42,6 +42,7 @@ const {
   canResumeSupervision,
   canRetrySupervision,
   canContinueSupervision,
+  canEditSupervisionPolicy,
 } = usePermissions()
 const {
   applySupervision,
@@ -547,6 +548,22 @@ async function retryStep(stepId: string) {
   if (!needsConfirm && !stopWatching) await load()
 }
 
+// Fix steps the supervisor added; the user may save them into the workflow
+// once the run stops.
+const runFixes = computed(() => run.value?.fixes ?? [])
+const unsavedFixes = computed(() => runFixes.value.filter((fix) => !fix.promoted))
+const fixNotice = ref('')
+async function saveFixes() {
+  fixNotice.value = ''
+  await act(async (id) => {
+    const result = await api.promoteRunFixes(id)
+    const parts: string[] = []
+    if (result.promoted.length) parts.push(`Saved ${result.promoted.join(', ')} into workflow ${result.workflow}.`)
+    for (const skip of result.skipped) parts.push(`Not saved: ${skip.step} (${skip.reason}).`)
+    fixNotice.value = parts.join(' ')
+  })
+}
+
 async function act(action: (id: string) => Promise<void>) {
   if (acting.value) return
   acting.value = true
@@ -969,6 +986,32 @@ onBeforeUnmount(() => {
 
       <div v-if="actionError" role="alert" class="alert-box" data-testid="run-action-error">{{ actionError }}</div>
       <div v-if="loadError" role="alert" class="notice-box" data-testid="run-refresh-error">Refresh failed: {{ loadError }}</div>
+
+      <section v-if="runFixes.length" class="notice-box fix-steps" data-testid="run-fixes" aria-label="Fix steps">
+        <p>
+          The supervisor added {{ runFixes.length === 1 ? 'a fix step' : `${runFixes.length} fix steps` }} to this run.
+          Workflow <strong>{{ run.workflow }}</strong> is unchanged.
+        </p>
+        <ul>
+          <li v-for="fix in runFixes" :key="fix.step">
+            <code>{{ fix.step }}</code> before <code>{{ fix.for }}</code><span v-if="fix.reason">: {{ fix.reason }}</span>
+            <span v-if="fix.promoted" class="fix-saved"> (saved to the workflow)</span>
+          </li>
+        </ul>
+        <button
+          v-if="unsavedFixes.length && canEditSupervisionPolicy"
+          type="button"
+          class="btn-secondary"
+          data-testid="run-fixes-save"
+          :title="run.state === 'running' ? 'Wait until the run stops' : 'Add these steps to the workflow, each before the step it repairs'"
+          :aria-busy="acting"
+          :disabled="acting || run.state === 'running'"
+          @click="saveFixes"
+        >
+          Save to workflow
+        </button>
+        <p v-if="fixNotice" role="status" data-testid="run-fixes-result">{{ fixNotice }}</p>
+      </section>
 
       <SupervisionStatus :run-id="run.id" :supervision="run.supervision" class="supervision-banner" />
 
@@ -2165,5 +2208,14 @@ onBeforeUnmount(() => {
   text-align: center;
   color: var(--app-muted);
   font-size: 0.85rem;
+}
+
+.fix-steps ul {
+  margin: 0.4rem 0 0.6rem;
+  padding-left: 1.2rem;
+}
+
+.fix-steps .fix-saved {
+  opacity: 0.7;
 }
 </style>

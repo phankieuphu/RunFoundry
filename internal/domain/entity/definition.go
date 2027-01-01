@@ -72,6 +72,11 @@ const (
 	SuperviseFail = "fail"
 	// SuperviseAskHuman leaves the step failed with a question for the user.
 	SuperviseAskHuman = "ask_human"
+	// SuperviseFix adds a temporary agent step to the run that repairs what
+	// stopped the step (a missing branch, label or setting), then runs the
+	// step again. Only the run's copy of the workflow changes; the user may
+	// save the fix step into the workflow later (see RunFix).
+	SuperviseFix = "fix"
 )
 
 // OnWarningOf returns what step i does with a warning.

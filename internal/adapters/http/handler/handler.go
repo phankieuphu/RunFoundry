@@ -195,6 +195,7 @@ func newHandler(host string, options Options) (*handler, http.Handler) {
 		mux.HandleFunc("GET /api/workflows/{id}/definition", h.getWorkflowDefinition)
 		mux.HandleFunc("GET /api/workflows/{id}/estimates", h.getEstimates)
 		mux.HandleFunc("PUT /api/workflows/{id}/definition", h.updateWorkflowDefinition)
+		mux.HandleFunc("POST /api/runs/{id}/fixes/promote", h.promoteRunFixes)
 	}
 	mux.HandleFunc("GET /api/folders", listFolders)
 	if h.profiles != nil {

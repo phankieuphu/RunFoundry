@@ -164,6 +164,16 @@ type runJSON struct {
 	SelectedModelID string            `json:"selectedModelId,omitempty"`
 	EffectiveModels map[string]string `json:"effectiveModels,omitempty"`
 	Supervision     *supervisionJSON  `json:"supervision,omitempty"`
+	// Fixes are the temporary steps the supervisor added to this run.
+	Fixes []runFixJSON `json:"fixes,omitempty"`
+}
+
+// runFixJSON is a fix step the supervisor added: Step runs before For.
+type runFixJSON struct {
+	Step     string `json:"step"`
+	For      string `json:"for"`
+	Reason   string `json:"reason,omitempty"`
+	Promoted bool   `json:"promoted,omitempty"`
 }
 
 type startRequest struct {
@@ -637,6 +647,7 @@ func toRunJSON(run entity.Run) runJSON {
 		SignalAllowWrites: run.SignalAllowWrites,
 		SelectedModelID:   run.SelectedModelID,
 		EffectiveModels:   run.EffectiveModels,
+		Fixes:             toRunFixesJSON(run.Fixes),
 	}
 }
 
@@ -690,4 +701,12 @@ func actionError(w http.ResponseWriter, err error) {
 		log.Print(err)
 		writeError(w, http.StatusInternalServerError, "workflow operation failed")
 	}
+}
+
+func toRunFixesJSON(fixes []entity.RunFix) []runFixJSON {
+	out := make([]runFixJSON, len(fixes))
+	for i, fix := range fixes {
+		out[i] = runFixJSON(fix)
+	}
+	return out
 }

@@ -1292,10 +1292,16 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	sent map[int]bool, supervise []int, entry *activeRun) {
 	started := time.Now()
 	runLog := s.runLog(run)
+	// relaunched is set when the run goes on in a new execution, with the
+	// supervisor's fix steps.
+	relaunched := false
 	defer func() {
 		s.mu.Lock()
 		state := run.State
 		s.mu.Unlock()
+		if relaunched {
+			return
+		}
 		attrs := []any{"state", state, "duration", time.Since(started).Round(time.Millisecond)}
 		if state == entity.Running {
 			// Only a storage failure leaves the run unfinished; save logged it.
@@ -1357,6 +1363,9 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	// history count and describe them per step.
 	decisions := make(chan supervisorDecision)
 	supervising := 0
+	// pendingFixes are fix steps the supervisor asked for. They are added
+	// to the run once no step runs, and the run goes on from them.
+	var pendingFixes []pendingFix
 	interventions := make([]int, len(steps))
 	history := make([][]string, len(steps))
 	// askSupervisor hands step i's stopped attempt to the supervisor when
@@ -1364,7 +1373,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 	// s.mu.
 	askSupervisor := func(i, attempt int) bool {
 		supervisor := run.EffectiveSupervisor()
-		if supervisor == nil || broken || stepCtx.Err() != nil || !isAgentStep(steps[i]) ||
+		if supervisor == nil || broken || stepCtx.Err() != nil || !isSupervised(steps[i]) ||
 			interventions[i] >= maxInterventionsOf(*supervisor) {
 			return false
 		}
@@ -1452,7 +1461,18 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 		case decision := <-decisions:
 			s.mu.Lock()
 			supervising--
-			if s.applyDecision(&run, decision, status, outputs, &resume, &revise, stepCtx.Err() != nil || broken) {
+			stopping := stepCtx.Err() != nil || broken
+			if decision.err == nil && decision.Action == entity.SuperviseFix && !stopping {
+				// Check the fix step now; it is added once no step runs.
+				trial := run
+				trial.Attempts, trial.Fixes = slices.Clone(run.Attempts), slices.Clone(run.Fixes)
+				if _, err := s.insertFixStep(&trial, steps[decision.step].ID, decision); err != nil {
+					decision.err = fmt.Errorf("could not add the fix step: %w", err)
+				} else {
+					pendingFixes = append(pendingFixes, pendingFix{target: steps[decision.step].ID, decision: decision})
+				}
+			}
+			if s.applyDecision(&run, decision, status, outputs, &resume, &revise, stopping) {
 				failed = true
 			}
 			history[decision.step] = append(history[decision.step], decision.describe())
@@ -1533,7 +1553,7 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 			}
 			status[result.step] = stepStopped
 			if supervisor := run.EffectiveSupervisor(); supervisor != nil && !broken && stepCtx.Err() == nil &&
-				isAgentStep(step) && interventions[result.step] < maxInterventionsOf(*supervisor) {
+				isSupervised(step) && interventions[result.step] < maxInterventionsOf(*supervisor) {
 				interventions[result.step]++
 				job := s.supervisorJobFor(run, *supervisor, result.step, result.attempt, history[result.step])
 				run.AppendLog(result.attempt, "info", fmt.Sprintf("Asking the supervisor (%s) what to do (%d of %d)",
@@ -1566,6 +1586,14 @@ func (s *RunService) execute(ctx context.Context, run entity.Run, resume map[int
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !broken && ctx.Err() == nil && len(pendingFixes) > 0 {
+		if s.relaunchWithFixes(&run, entry, pendingFixes, runLog) {
+			relaunched = true
+			return
+		}
+		// No fix step could be added: the steps that asked for one failed.
+		failed = true
+	}
 	if !broken {
 		done := true
 		for _, state := range status {
@@ -1620,7 +1648,19 @@ func (s *RunService) applyDecision(run *entity.Run, decision supervisorDecision,
 		return true
 	}
 	switch decision.Action {
+	case entity.SuperviseFix:
+		// The execute loop adds the fix step once no step runs; until
+		// then the step and what needs it wait.
+		run.AppendLog(attempt, "info", "A fix step will be added before this step once the steps running now finish; then this step runs again")
+		status[i] = stepStopped
 	case entity.SuperviseRetry:
+		if !isAgentStep(step) {
+			// A GitHub or Jira step runs again as it is.
+			delete(*revise, i)
+			delete(*resume, i)
+			status[i] = stepWaiting
+			break
+		}
 		if *revise == nil {
 			*revise = make(map[int]revision)
 		}
