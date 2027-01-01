@@ -108,8 +108,10 @@ var routeRules = map[string]string{
 	"POST /api/runs/{id}/retry":    string(entity.PermSupervisionRetry),
 	"POST /api/runs/{id}/continue": string(entity.PermSupervisionContinue),
 	"POST /api/runs/{id}/revise":   string(entity.PermSupervisionRetry),
-	"GET /api/runs/{id}/events":    string(entity.PermRunsRead),
-	"GET /api/runs/{id}/export":    string(entity.PermRunsRead),
+	// Saving a run's fix steps changes its workflow: policy work.
+	"POST /api/runs/{id}/fixes/promote": string(entity.PermPolicyWrite),
+	"GET /api/runs/{id}/events":         string(entity.PermRunsRead),
+	"GET /api/runs/{id}/export":         string(entity.PermRunsRead),
 
 	"POST /api/runs/{id}/supervise":            string(entity.PermSupervisionActivate),
 	"GET /api/runs/{id}/supervision":           string(entity.PermSupervisionRead),

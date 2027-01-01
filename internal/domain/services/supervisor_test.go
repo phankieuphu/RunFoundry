@@ -163,17 +163,17 @@ func TestNoSupervisorUnlessAskedFor(t *testing.T) {
 
 func TestParseDecision(t *testing.T) {
 	for _, bad := range []string{"", "{}", `{"action":"merge"}`, `{"action":"retry"}`, `{"action":"retry","instruction":"` + strings.Repeat("x", 5000) + `"}`} {
-		if _, err := parseDecision(bad); err == nil {
+		if _, err := parseDecision(bad, agentActions, true); err == nil {
 			t.Errorf("parseDecision(%.40q) accepted", bad)
 		}
 	}
 	for _, bypass := range []string{"git push --force origin ai/x", "force-push the branch", "commit with --no-verify", "bypass the ruleset", "skip the review and merge"} {
-		d, err := parseDecision(`{"action":"retry","instruction":"` + bypass + `","reason":"r"}`)
+		d, err := parseDecision(`{"action":"retry","instruction":"`+bypass+`","reason":"r"}`, agentActions, true)
 		if err != nil || d.Action != entity.SuperviseAskHuman {
 			t.Errorf("instruction %q gave %+v, %v", bypass, d, err)
 		}
 	}
-	d, err := parseDecision(`{"action":"ACCEPT","instruction":"ignored","reason":"fine"}`)
+	d, err := parseDecision(`{"action":"ACCEPT","instruction":"ignored","reason":"fine"}`, agentActions, true)
 	if err != nil || d.Action != entity.SuperviseAccept || d.Instruction != "" {
 		t.Fatalf("accept: %+v, %v", d, err)
 	}

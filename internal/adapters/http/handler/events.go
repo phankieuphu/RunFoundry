@@ -230,3 +230,43 @@ func (h *handler) continueRun(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// fixPromotionJSON is what saving a run's fix steps into its workflow did.
+type fixPromotionJSON struct {
+	Workflow string        `json:"workflow"`
+	Promoted []string      `json:"promoted"`
+	Skipped  []fixSkipJSON `json:"skipped"`
+}
+
+type fixSkipJSON struct {
+	Step   string `json:"step"`
+	Reason string `json:"reason"`
+}
+
+// promoteRunFixes saves the fix steps the supervisor added to a stopped run
+// into the workflow the run came from. The user asks for it on the run page.
+func (h *handler) promoteRunFixes(w http.ResponseWriter, r *http.Request) {
+	run, err := h.service.Get(r.PathValue("id"))
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	if run.State == entity.Running {
+		writeError(w, http.StatusConflict, "the run is still running; save its fix steps once it stops")
+		return
+	}
+	result, err := h.workflows.SaveRunFixes(run)
+	if err != nil {
+		actionError(w, err)
+		return
+	}
+	if err := h.service.MarkFixesPromoted(run.ID, result.Promoted); err != nil {
+		actionError(w, err)
+		return
+	}
+	out := fixPromotionJSON{Workflow: result.Workflow, Promoted: append([]string{}, result.Promoted...), Skipped: []fixSkipJSON{}}
+	for _, skip := range result.Skipped {
+		out.Skipped = append(out.Skipped, fixSkipJSON(skip))
+	}
+	writeJSON(w, http.StatusOK, out)
+}

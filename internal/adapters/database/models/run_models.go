@@ -31,12 +31,22 @@ type Run struct {
 	// Unsupervised when it was turned off.
 	Supervise    bool `json:",omitempty"`
 	Unsupervised bool `json:",omitempty"`
+	// Fixes are the temporary steps the supervisor added; absent for runs
+	// without any.
+	Fixes []RunFix `json:",omitempty"`
 	// SelectedModelID and EffectiveModels are the model snapshot taken
 	// when the run started; absent for older runs.
 	SelectedModelID string            `json:",omitempty"`
 	EffectiveModels map[string]string `json:",omitempty"`
 	State           string
 	Created         time.Time
+}
+
+type RunFix struct {
+	Step     string
+	For      string
+	Reason   string `json:",omitempty"`
+	Promoted bool   `json:",omitempty"`
 }
 
 type Definition struct {

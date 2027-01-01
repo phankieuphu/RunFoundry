@@ -63,6 +63,9 @@ type Run struct {
 	// SignalAllowWrites is true when the user confirmed that Signal steps
 	// may really send. It only counts while the app runs live.
 	SignalAllowWrites bool
+	// Fixes are the temporary steps the supervisor added to this run's copy
+	// of the workflow, in the order it added them.
+	Fixes []RunFix
 	// Supervise turns the supervisor on for this run even when its
 	// workflow has none; Unsupervised turns it off even when the workflow
 	// has one (see EffectiveSupervisor).
@@ -305,6 +308,35 @@ func (r Run) Markdown() (string, error) {
 	}
 	return document.String(), nil
 }
+
+// RunFix is a temporary step the supervisor added to a run: Step runs
+// before For, the step it repairs. The workflow the run came from is not
+// changed until the user saves the fix into it, which sets Promoted.
+type RunFix struct {
+	Step   string
+	For    string
+	Reason string
+	// Promoted is true once the step was saved into the workflow.
+	Promoted bool
+}
+
+// FixPromotion is what saving a run's fix steps into its workflow did:
+// Promoted are the fix steps now in the workflow, Skipped the ones that
+// could not be saved, with why.
+type FixPromotion struct {
+	Workflow string
+	Promoted []string
+	Skipped  []FixSkip
+}
+
+// FixSkip is a fix step that was not saved into the workflow.
+type FixSkip struct {
+	Step   string
+	Reason string
+}
+
+// MaxRunFixes bounds the fix steps the supervisor may add to one run.
+const MaxRunFixes = 10
 
 // EffectiveSupervisor returns the supervisor of the run: its workflow's, or
 // the default (claude) when the run was started with Supervise. nil means

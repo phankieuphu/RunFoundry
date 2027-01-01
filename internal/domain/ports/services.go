@@ -90,6 +90,9 @@ type RunService interface {
 	// the supervisor deciding first about its stopped agent steps; a
 	// paused run keeps it for when it resumes.
 	EnableSupervision(id string) error
+	// MarkFixesPromoted records that the named fix steps of a stopped run
+	// were saved into its workflow.
+	MarkFixesPromoted(id string, steps []string) error
 	// Notify tells the run's watchers that something about it changed.
 	Notify(id string)
 }
@@ -138,4 +141,8 @@ type WorkflowService interface {
 	Update(id string, def entity.Definition) error
 	// Delete returns entity.ErrWorkflowReadOnly for a bundled workflow.
 	Delete(id string) error
+	// SaveRunFixes adds the fix steps the supervisor added to run, and not
+	// saved yet, to the workflow the run came from, each before the step it
+	// repaired.
+	SaveRunFixes(run entity.Run) (entity.FixPromotion, error)
 }
